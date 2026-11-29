@@ -23,7 +23,8 @@ Torch `cell_list` 当前通过 `backend="torch_reference", method="cell_list"` �
 `cell_list` 只通过显式 `backend="hip"` 覆盖 periodic/Batch/full/MATRIX+COO，允许调用间 full-PBC 变胞并完整重建。两者的
 `max_neighbors=None` active neighbor 集合已验证，但 HIP 本地 doubling capacity policy 不承诺
 上游最小 16/16 对齐 padded shape。当前晶胞快照见 [M1报告](../reports/g2-hip-current-cell-neighbor-m1.md)。
-旧 plan 变胞复用、性能准入、skin/rebuild lifecycle、HIP FIRE/FIRE2 和更宽 public capability
+正 skin 缓存及局部重建由 [framework Hook](HIP_NEIGHBOR_SKIN_CONTRACT.md) 管理。
+旧 plan 变胞复用、性能准入和更宽 public capability
 仍未完成验证。
 
 M2 已准入显式 HIP MATRIX 核心加设备内 Torch COO 打包，HCU4 ops26/framework17项通过；

@@ -57,14 +57,11 @@ cutoff + skin well below the shortest cell dimension throughout the run.
 
 from __future__ import annotations
 
+import math
 from enum import Enum
 
 import torch
-from nvalchemiops.backend import (
-    BackendSelection,
-    BackendUnavailableError,
-    validate_backend_name,
-)
+from nvalchemiops.backend import BackendSelection, validate_backend_name
 from nvalchemiops.dispatch import dispatch_neighbor_list
 from nvalchemiops.torch_reference import NeighborOverflowError
 
@@ -219,9 +216,9 @@ class NeighborListHook:
         requested features by :func:`nvalchemiops.backend.resolve_backend`;
         see :func:`nvalchemiops.backend.backend_capabilities` for the
         authoritative capability table. ``None`` preserves the upstream Warp
-        path. The current reference hook supports full periodic lists and a
-        small-input cached skin path; unsupported combinations fail
-        explicitly. ``auto`` does not choose an operation strategy in M1.
+        path. Explicit HIP uses the cell-list executor for full periodic
+        batches and caches candidates at positive skin. Unsupported
+        combinations fail explicitly. ``auto`` does not select HIP.
     """
 
     def __init__(
@@ -236,8 +233,8 @@ class NeighborListHook:
         validate_backend_name(backend)
         if backend in (None, "warp"):
             _initialize_warp_dependencies()
-        if skin < 0.0:
-            raise ValueError("skin must be non-negative")
+        if not math.isfinite(skin) or skin < 0.0:
+            raise ValueError("skin must be non-negative and finite")
 
         self.config = config
         self.skin = skin
@@ -255,6 +252,8 @@ class NeighborListHook:
         self._ref_pbc: torch.Tensor | None = None
         self._ref_batch_idx: torch.Tensor | None = None
         self._ref_batch_ptr: torch.Tensor | None = None
+        self._ref_system_ids: torch.Tensor | None = None
+        self._ref_cache_key: tuple[str, float, float] | None = None
 
         # Neighbor Matrix state: populated after the first build.
         self._neighbor_matrix: torch.Tensor | None = None
@@ -291,11 +290,9 @@ class NeighborListHook:
     def __call__(self, ctx: HookContext, stage: Enum) -> None:
         """Recompute the neighbor list if needed and write it to the batch.
 
-        When ``skin > 0``,
-        :func:`~nvalchemiops.torch.neighbors.rebuild_detection.batch_neighbor_list_needs_rebuild`,
-        the list is only rebuilt when at least one atom's raw Cartesian position
-        has moved more than ``skin / 2`` since the previous build.  The reference
-        positions are updated in-place on the GPU whenever a rebuild occurs.
+        With positive skin, Cartesian displacement beyond ``skin / 2``
+        invalidates the cached list of the affected system. The explicit HIP
+        hook also checks cell, PBC, system IDs and Batch layout.
         """
         pbc = getattr(ctx.batch, "pbc", None)
         if pbc is not None and not bool(pbc.any()):
@@ -309,15 +306,11 @@ class NeighborListHook:
             matrix_output=self.config.format == NeighborListFormat.MATRIX,
             method=self.method,
         )
-        if selection.family == "hip" and self.skin != 0.0:
-            raise BackendUnavailableError(
-                "native HIP neighbor executor does not support skin/rebuild; "
-                "use skin=0 or the Torch reference backend"
-            )
         if selection.family != "warp":
             self._rebuild_reference(ctx.batch, selection=selection)
             return
 
+        self._ref_cache_key = None
         self._rebuild(ctx.batch)
 
         # First build: initialise the skin-buffer reference (one-time clone).
@@ -328,38 +321,61 @@ class NeighborListHook:
     def _rebuild_reference(
         self, batch: Batch, *, selection: BackendSelection
     ) -> None:
-        """Run the restricted Warp-independent reference neighbor path."""
+        """Build or refresh cached neighbors for a Warp-independent backend."""
         pbc = getattr(batch, "pbc", None)
         cell = getattr(batch, "cell", None)
         if pbc is not None and not bool(pbc.any()):
             pbc = None
             cell = None
 
-        rebuild_flags = None
-        if self.skin > 0.0:
+        is_hip = selection.family == "hip"
+        system_ids = (
+            getattr(batch, "system_id", None) if is_hip and self.skin > 0.0 else None
+        )
+        if system_ids is not None:
+            system_ids = system_ids.reshape(batch.num_graphs)
+        cache_key = (selection.implementation_id, self.config.cutoff, self.skin)
+        if self.skin > 0.0 and self._ref_cache_key == cache_key:
             rebuild_flags = self._reference_rebuild_flags(
-                batch, cell=cell, pbc=pbc
+                batch, cell=cell, pbc=pbc, system_ids=system_ids
             )
             if rebuild_flags is not None:
-                if not bool(torch.any(rebuild_flags)):
+                if is_hip:
+                    stale_systems = rebuild_flags.nonzero().flatten()
+                    if stale_systems.numel() < batch.num_graphs:
+                        if stale_systems.numel():
+                            if cell is None or pbc is None:
+                                raise RuntimeError("HIP neighbor cache requires cell and PBC")
+                            self._rebuild_hip_systems(
+                                batch,
+                                cell=cell,
+                                pbc=pbc,
+                                system_ids=system_ids,
+                                stale_systems=stale_systems,
+                                rebuild_flags=rebuild_flags,
+                                selection=selection,
+                            )
+                        self._write_reference_cache(batch)
+                        return
+                else:
+                    if bool(torch.any(rebuild_flags)):
+                        self._rebuild_reference_systems(
+                            batch,
+                            cell=cell,
+                            pbc=pbc,
+                            rebuild_flags=rebuild_flags,
+                            selection=selection,
+                        )
                     self._write_reference_cache(batch)
                     return
-                self._rebuild_reference_systems(
-                    batch,
-                    cell=cell,
-                    pbc=pbc,
-                    rebuild_flags=rebuild_flags,
-                    selection=selection,
-                )
-                self._write_reference_cache(batch)
-                return
 
         shape_changed = (
             self._neighbor_matrix is None
             or self._neighbor_matrix.shape[0] != batch.num_nodes
         )
-        if shape_changed:
-            self._max_neighbors = self._max_neighbors_override
+        capacity = self._max_neighbors_override if shape_changed else self._max_neighbors
+        if is_hip and capacity == 0 and self._max_neighbors_override is None:
+            capacity = None
         result, capacity = self._dispatch_reference(
             positions=batch.positions,
             cutoff=self.config.cutoff + self.skin,
@@ -368,12 +384,13 @@ class NeighborListHook:
             batch_idx=batch.batch_idx,
             batch_ptr=batch.batch_ptr,
             fill_value=batch.num_nodes,
-            capacity=self._max_neighbors,
+            capacity=capacity,
             selection=selection,
         )
         neighbor_matrix, num_neighbors, neighbor_matrix_shifts = self._unpack_reference_result(
             result, pbc=pbc
         )
+        self._ref_cache_key = None
         self._max_neighbors = capacity
         self._neighbor_matrix = neighbor_matrix
         self._num_neighbors = num_neighbors
@@ -385,6 +402,8 @@ class NeighborListHook:
             self._ref_pbc = None if pbc is None else pbc.detach().clone()
             self._ref_batch_idx = batch.batch_idx.detach().clone()
             self._ref_batch_ptr = batch.batch_ptr.detach().clone()
+            self._ref_system_ids = None if system_ids is None else system_ids.clone()
+        self._ref_cache_key = cache_key if self.skin > 0.0 else None
         _write_neighbor_data_to_batch(
             batch=batch,
             neighbor_matrix=neighbor_matrix,
@@ -490,6 +509,9 @@ class NeighborListHook:
             _, counts, _ = self._unpack_reference_result(result, pbc=pbc)
             actual = int(counts.max().item()) if counts.numel() else 0
             capacity = self._round_reference_k(actual)
+            if selection.family == "hip" and self.skin > 0.0:
+                # A later selective HIP rebuild needs a positive staging width.
+                capacity = max(1, capacity)
             if actual > 0 and actual >= capacity:
                 capacity = self._reference_growth_capacity(actual, capacity)
             return (
@@ -543,22 +565,20 @@ class NeighborListHook:
         copy_width = min(old_capacity, capacity)
         if copy_width > 0:
             matrix[:, :copy_width].copy_(self._neighbor_matrix[:, :copy_width])
-        self._neighbor_matrix = matrix
-        if pbc is None:
-            self._neighbor_matrix_shifts = None
-        else:
+        shifts = None
+        if pbc is not None:
             shifts = torch.zeros(
-                N, capacity, 3, dtype=torch.int32, device=self._neighbor_matrix.device
+                N, capacity, 3, dtype=torch.int32, device=matrix.device
             )
             if self._neighbor_matrix_shifts is not None and copy_width > 0:
                 shifts[:, :copy_width].copy_(
                     self._neighbor_matrix_shifts[:, :copy_width]
                 )
-            self._neighbor_matrix_shifts = shifts
+        col_range = torch.arange(capacity, dtype=torch.int32, device=matrix.device)
+        self._neighbor_matrix = matrix
+        self._neighbor_matrix_shifts = shifts
+        self._col_range = col_range
         self._max_neighbors = capacity
-        self._col_range = torch.arange(
-            capacity, dtype=torch.int32, device=self._neighbor_matrix.device
-        )
 
     @torch.compiler.disable
     def _shrink_reference_capacity(
@@ -588,6 +608,59 @@ class NeighborListHook:
             cutoff=self.config.cutoff,
             backend=self.backend,
         )
+
+    @torch.no_grad()
+    def _rebuild_hip_systems(
+        self,
+        batch: Batch,
+        *,
+        cell: torch.Tensor,
+        pbc: torch.Tensor,
+        system_ids: torch.Tensor | None,
+        stale_systems: torch.Tensor,
+        rebuild_flags: torch.Tensor,
+        selection: BackendSelection,
+    ) -> None:
+        """Rebuild one compact HIP batch and merge it into the cached global rows."""
+        if (
+            self._neighbor_matrix is None
+            or self._num_neighbors is None
+            or self._neighbor_matrix_shifts is None
+            or self._ref_positions is None
+            or self._ref_cell is None
+            or self._ref_pbc is None
+        ):
+            raise RuntimeError("HIP neighbor cache is incomplete")
+        ptr = batch.batch_ptr
+        counts = (ptr[1:] - ptr[:-1])[stale_systems]
+        subset_ptr = torch.cat((ptr.new_zeros(1), counts.cumsum(0)))
+        atoms = rebuild_flags[batch.batch_idx.long()].nonzero().flatten()
+        positions = batch.positions[atoms]
+        cells, periodic = cell[stale_systems], pbc[stale_systems]
+        result, capacity = self._dispatch_reference(
+            positions=positions,
+            cutoff=self.config.cutoff + self.skin,
+            cell=cells,
+            pbc=periodic,
+            batch_idx=None,
+            batch_ptr=subset_ptr,
+            fill_value=atoms.numel(),
+            capacity=self._max_neighbors,
+            selection=selection,
+        )
+        matrix, num_neighbors, shifts = result
+        global_indices = torch.cat((atoms, atoms.new_full((1,), batch.num_nodes)))
+        global_matrix = global_indices[matrix.long()].to(matrix.dtype)
+        self._resize_reference_k(batch.num_nodes, capacity, pbc=pbc)
+        self._neighbor_matrix.index_copy_(0, atoms, global_matrix)
+        self._num_neighbors.index_copy_(0, atoms, num_neighbors)
+        self._neighbor_matrix_shifts.index_copy_(0, atoms, shifts)
+        self._ref_positions.index_copy_(0, atoms, positions)
+        self._ref_cell.index_copy_(0, stale_systems, cells)
+        self._ref_pbc.index_copy_(0, stale_systems, periodic)
+        if system_ids is not None and self._ref_system_ids is not None:
+            self._ref_system_ids.index_copy_(0, stale_systems, system_ids[stale_systems])
+        self._shrink_reference_capacity(batch.num_nodes, pbc=pbc)
 
     @torch.compiler.disable
     def _rebuild_reference_systems(
@@ -684,19 +757,24 @@ class NeighborListHook:
         flags = self._reference_rebuild_flags(batch, cell=cell, pbc=pbc)
         return flags is None or bool(torch.any(flags))
 
+    @torch.no_grad()
     def _reference_rebuild_flags(
         self,
         batch: Batch,
         *,
         cell: torch.Tensor | None,
         pbc: torch.Tensor | None,
+        system_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Return per-system stale flags, or ``None`` when a full rebuild is needed."""
         if self._ref_positions is None or self._neighbor_matrix is None:
             return None
         if self._ref_positions.shape != batch.positions.shape:
             return None
-        if self._ref_positions.device != batch.positions.device:
+        if (
+            self._ref_positions.device != batch.positions.device
+            or self._ref_positions.dtype != batch.positions.dtype
+        ):
             return None
         if self._ref_batch_idx is None or not torch.equal(
             self._ref_batch_idx, batch.batch_idx
@@ -710,22 +788,19 @@ class NeighborListHook:
             pbc is None
         ):
             return None
-        rebuild_flags = torch.zeros(
-            batch.num_graphs, dtype=torch.bool, device=batch.positions.device
-        )
+        if (self._ref_system_ids is None) != (system_ids is None):
+            return None
+        displacement = batch.positions - self._ref_positions
+        moved = displacement.square().sum(dim=1) > (self.skin / 2.0) ** 2
+        moved_counts = batch.batch_idx.new_zeros(batch.num_graphs, dtype=torch.int32)
+        moved_counts.index_add_(0, batch.batch_idx.long(), moved.to(torch.int32))
+        rebuild_flags = moved_counts != 0
         if cell is not None and self._ref_cell is not None:
             rebuild_flags |= torch.any(self._ref_cell != cell, dim=(1, 2))
         if pbc is not None and self._ref_pbc is not None:
             rebuild_flags |= torch.any(self._ref_pbc != pbc, dim=1)
-        displacement = batch.positions - self._ref_positions
-        threshold_sq = (self.skin / 2.0) ** 2
-        for system in range(batch.num_graphs):
-            start = int(batch.batch_ptr[system].item())
-            end = int(batch.batch_ptr[system + 1].item())
-            if end > start and bool(
-                torch.any(displacement[start:end].square().sum(dim=1) > threshold_sq)
-            ):
-                rebuild_flags[system] = True
+        if system_ids is not None and self._ref_system_ids is not None:
+            rebuild_flags |= self._ref_system_ids != system_ids
         return rebuild_flags
 
     @torch.compiler.disable

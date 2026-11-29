@@ -1,6 +1,6 @@
 # 项目背景、兼容性契约与当前交接
 
-更新时间：2026-11-06（本次仅更新集成交付状态）。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
+更新时间：2026-11-29。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
 [更早交接记录](history/PROJECT_HANDOFF.md)。当前支持范围以
 [`STATUS.md`](STATUS.md)、能力矩阵和真实报告为准。
 
@@ -35,7 +35,8 @@
   neighbor 不进入 `auto`。
 - `backend="triton"`：当前没有已登记生产 capability。
 - `backend="hip"`：当前登记 `hip.neighbor.cell_list-v1` 的 periodic/Batch/full-list/MATRIX/COO（Torch打包）、
-  FP32/FP64、`skin=0`；调用间晶胞可变，每次完整重建。不满足契约必须显式失败。
+  FP32/FP64。一次性调用和 `skin=0` 每次完整重建；正 `skin` 由 Hook 缓存和选择性重建。
+  不满足契约必须显式失败。
 
 后端选择必须按 operation、device、dtype、layout、PBC、full/half、梯度等级、stream、容量、
 确定性和分布式约束登记。framework 解析一次 `BackendSelection` 并传给 ops；dispatcher 不
@@ -60,11 +61,12 @@
 Torch reference 已覆盖 periodic/no-PBC、full/half、MATRIX/COO、mixed/triclinic Batch、
 image shift、分层 build/query、容量、selective rebuild 和连续 geometry 梯度。
 显式 HIP 邻居已登记 full-PBC/Batch/full-list/MATRIX + 设备内 Torch COO、FP32/64、
-`skin=0`；允许调用间晶胞变化但每次完整重建，不进入 `auto`。原 M1–M9 的窄范围
+支持当前胞构图与 [`NeighborListHook` 正 skin 缓存](HIP_NEIGHBOR_SKIN_CONTRACT.md)，不进入 `auto`。
+原 `skin=0` 的 M1–M9 窄范围
 开发与验证记录可在[整理前交接快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)
 和[报告索引](../reports/README.md)追溯；特别是 M9 已复跑两组受影响 FP32 FIRE2。
 
-HIP no-PBC/half、skin/selective rebuild、target/pair、旧 plan 变胞复用、native geometry
+HIP no-PBC/half、target/pair、旧 plan 变胞复用、native geometry
 backward、compile/opcheck、DomainParallel 与自动准入尚未覆盖。Torch geometry 仍是已有
 连续梯度路径；指定场景的实测性能不等于生产默认性能。
 

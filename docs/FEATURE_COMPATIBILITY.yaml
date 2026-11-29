@@ -1374,8 +1374,8 @@
       "limitations": [
         "源码保留不等于 DCU 运行支持",
         "原测试未在本基线运行",
-        "显式 Torch cell-list core 已在 CPU/HCU 覆盖 periodic/no-PBC full/half、method/scratch、分层 build/query 和 Batch selective rebuild；默认生产路径仍依赖 Warp；HIP 仅是显式 periodic/Batch/full/MATRIX+COO、调用间当前晶胞完整重建的功能窄边界，未接入 auto、no-PBC、half、skin/rebuild、target rows、pair callbacks/outputs、pair-centric/sorted query、compile/opcheck 或 DomainParallel ownership",
-        "Point39 在 fixed periodic/full/MATRIX、FP32、capacity=256 的 46x32 与 92x64 workload 上观察到 HIP/Torch public warm API median factor 0.09398x/0.07839x；Point40/41 又通过 FP32/FP64、empty、capacity overflow、unsupported request、repeated skin=0 Hook 和 max_neighbors=None 自动容量增长/上界 contract；当前 HIP 自动容量采用本地 doubling policy，不承诺上游 estimate_max_neighbors 的最小 16/16 对齐 padded shape；这些是窄范围 correctness/performance evidence，不是 auto 准入或全邻居性能结论；registry 继续保持 auto 不选 HIP，lifecycle reuse 和更宽 capability 仍未实现"
+        "显式 Torch cell-list core 已在 CPU/HCU 覆盖 periodic/no-PBC full/half、method/scratch、分层 build/query 和 Batch selective rebuild；默认生产路径仍依赖 Warp；HIP 显式支持 periodic/Batch/full/MATRIX+COO 当前晶胞快照和 framework Hook 正 skin，未接入 auto、no-PBC、half、target rows、pair callbacks/outputs、pair-centric/sorted query、compile/opcheck 或 DomainParallel ownership",
+        "Point39 在 fixed periodic/full/MATRIX、FP32、capacity=256 的 46x32 与 92x64 workload 上观察到 HIP/Torch public warm API median factor 0.09398x/0.07839x；Point40/41 又通过 FP32/FP64、empty、capacity overflow、unsupported request、repeated skin=0 Hook 和 max_neighbors=None 自动容量增长/上界 contract；当前 HIP 自动容量采用本地 doubling policy，不承诺上游 estimate_max_neighbors 的最小 16/16 对齐 padded shape；这些是窄范围 correctness/performance evidence，不是 auto 准入或全邻居性能结论；registry 继续保持 auto 不选 HIP；正 skin 由 framework Hook 管理，低层旧 plan 不复用"
       ],
       "release_gate": "G1"
     },
@@ -3786,10 +3786,10 @@
         }
       },
       "contract": {
-        "api": "explicit_backend_torch_reference_skin_cache",
-        "data": "full-list cutoff+skin cache; rebuild at raw displacement > skin/2, cell or batch layout change; physical cutoff filters energy",
-        "fallback": "unsupported half-list/method/scratch/production cell-list rebuild must fail explicitly",
-        "details": "Reference cache is a correctness slice; its NeighborListHook staging matrix owns 16-aligned grow-and-retry, idle trim and override-floor semantics. It does not define production cell-list capacity growth or asynchronous rebuild scheduling."
+        "api": "NeighborListHook(backend=hip or torch_reference, skin>0); docs/HIP_NEIGHBOR_SKIN_CONTRACT.md",
+        "data": "full-list cutoff+skin cache; rebuild at raw displacement > skin/2, cell/PBC or batch layout change; HIP also checks system_id. Model cutoff stays unchanged.",
+        "fallback": "explicit backend selection; unsupported modes fail without silent fallback",
+        "details": "Hook staging matrix owns grow-and-retry, idle trim and override-floor semantics. HIP compacts stale systems into one Batch and constructs a new snapshot via the existing stateless cell-list executor."
       },
       "dependencies": ["torch", "nvalchemi.data.Batch", "NeighborListHook"],
       "backends": {
@@ -3800,16 +3800,15 @@
       "verification": {
         "dcu_status": "partial",
         "upstream_tests": ["test/hooks/test_neighbor_list_hook.py", "test/interactions/test_lj.py"],
-      "dcu_tests": ["test/hooks/test_neighbor_list_torch_reference.py", "test/compatibility/test_fire2_skin_functional.py", "probes/skin_rebuild_batch_reference.py", "probes/neighbor_capacity_reference.py", "probes/pbc_lj_nve_reference.py", "probes/mace_wrapper_reference.py"],
-        "evidence": ["reports/g1-skin-rebuild-batch-reference.md", "reports/g1-neighbor-capacity-reference.md", "reports/g1-pbc-lj-nve-reference.md", "reports/g1-mace-wrapper-batch.md", "reports/g2-fire2-skin-functional.md"],
+      "dcu_tests": ["test/hooks/test_neighbor_list_torch_reference.py", "test/compatibility/test_fire2_skin_functional.py", "test/compatibility/test_hip_neighbor_skin.py", "probes/skin_rebuild_batch_reference.py", "probes/neighbor_capacity_reference.py", "probes/pbc_lj_nve_reference.py", "probes/mace_wrapper_reference.py"],
+        "evidence": ["reports/g1-skin-rebuild-batch-reference.md", "reports/g1-neighbor-capacity-reference.md", "reports/g1-pbc-lj-nve-reference.md", "reports/g1-mace-wrapper-batch.md", "reports/g2-fire2-skin-functional.md", "docs/HIP_NEIGHBOR_SKIN_CONTRACT.md"],
         "environments": ["project .venv + DTK 26.04 + BW200/gfx936", "exploration env + DTK 26.04 + BW200/gfx936"]
       },
       "limitations": [
-        "当前是 eager Torch reference：缓存仍是整批矩阵，但 skin 超阈值时只重建变化的 system；不是 per-system cell-list 生产路径",
-        "周期 half-list、method/scratch、PBC 容量压力和规模化长轨迹性能未验证",
-        "后续 G2 需独立完成 cell-list、生产容量策略和 Triton/HIP 基准"
+        "HIP 正 skin 仅在既有显式周期 Batch/full-list/FP32/64 范围；低层 executor 仍是无状态快照",
+        "正 skin 的规模化长轨迹性能、compile 和 DomainParallel 未验证"
       ],
-      "roadmap": ["G1 partial: reference cache, per-system eager rebuild and staging capacity contract", "G2 planned: cell-list and production rebuild/performance"],
+      "roadmap": ["G1: reference cache and staging capacity", "G2: explicit HIP cell-list snapshots with framework skin cache", "Production rebuild performance pending"],
       "release_gate": "G1"
     },
     {

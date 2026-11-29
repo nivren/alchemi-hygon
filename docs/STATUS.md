@@ -1,6 +1,6 @@
 # 当前开发状态
 
-更新：2026-11-07。此页汇总当前基线、已验证范围与限制；完整应用场景见
+更新：2026-11-29。此页汇总当前基线、已验证范围与限制；完整应用场景见
 [实现状态与应用能力矩阵](IMPLEMENTATION_STATUS_MATRIX.md)，逐特性条件见
 [特性契约](FEATURE_COMPATIBILITY.yaml)，原始日期的结果见[验证报告索引](../reports/README.md)。
 
@@ -17,7 +17,7 @@
 
 | 功能 | 已有窄范围 | 主要限制 |
 | --- | --- | --- |
-| 邻居与几何 | Torch reference 支持周期/非周期、full/half、MATRIX/COO、Batch 与连续几何梯度；显式 HIP 邻居有指定 HCU 证据 | HIP 仅 full-PBC/full-list、FP32/64、skin=0、当前胞完整重建；COO 用设备内 Torch 打包，不进入 auto；无 no-PBC/half、旧 plan 变胞复用或完整 DomainParallel |
+| 邻居与几何 | Torch reference 支持周期/非周期、full/half、MATRIX/COO、Batch 与连续几何梯度；显式 HIP 支持 periodic Batch/full-list、FP32/64、当前胞重建和 [Hook 正 skin 缓存](HIP_NEIGHBOR_SKIN_CONTRACT.md) | COO 用设备内 Torch 打包，不进入 auto；无全非周期/half、旧 plan 变胞复用或完整 DomainParallel；正 skin 的生产性能未验证 |
 | 真实模型与固定胞 dynamics | MACE/MPA-0 单点、NVE/FIRE/FIRE2 短流程、Langevin 与 NHC reference 有指定 CPU/HCU 证据 | 各模型、dtype 和输入需单独验证；长真实势轨迹、完整 checkpoint 及生产吞吐尚未普遍验收 |
 | 变胞弛豫 | stress/cell-force、晶胞工具和 FIRE/FIRE2 工作流有窄验证；HIP 邻居 FIRE2 的三种 Li/Na 结构在指定条件下联合收敛 | 不代表任意材料全目录收敛或 NPT/NPH；个别样本预算退出、精度敏感性需参见报告 |
 | ASE-compatible BFGS | 固定胞/UnitCellFilter 3N+9、异构 Batch、按 ID 状态及配对重启；显式 HIP Jacobi 在指定构建通过数值门 | 指定 FP64/eager/gfx936 构建；广义力阈值不同于物理原子力；其他设备、compile、梯度、多卡和生产规模未验收 |
