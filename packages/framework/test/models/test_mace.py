@@ -23,6 +23,8 @@ when it is not installed.  Install with::
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
 
@@ -1061,6 +1063,35 @@ class TestFromCheckpointErrors:
 
         assert converter_calls == []
 
+    def test_from_checkpoint_uses_existing_local_path(
+        self, monkeypatch, mock_model, tmp_path
+    ):
+        """An existing local checkpoint bypasses MACE's named-model downloader."""
+        checkpoint = tmp_path / "cached.model"
+        checkpoint.touch()
+        downloader_calls = []
+        load_paths = []
+
+        def unexpected_download(path):
+            downloader_calls.append(path)
+            raise AssertionError("local checkpoints must bypass the downloader")
+
+        def fake_load(path, **kwargs):
+            load_paths.append(path)
+            return mock_model
+
+        monkeypatch.setattr(
+            "mace.calculators.foundations_models.download_mace_mp_checkpoint",
+            unexpected_download,
+        )
+        monkeypatch.setattr("torch.load", fake_load)
+
+        wrapper = MACEWrapper.from_checkpoint(checkpoint, device="cpu")
+
+        assert wrapper.model is mock_model
+        assert downloader_calls == []
+        assert load_paths == [checkpoint]
+
     @pytest.mark.parametrize("device", ["cpu", torch.device("cpu")])
     def test_from_checkpoint_normalizes_load_device(
         self, monkeypatch, mock_model, device
@@ -1286,7 +1317,10 @@ def _labelled_water_batch(
 
 @pytest.fixture(scope="session")
 def small_checkpoint_path():
-    """Acquire the MACE-MP small checkpoint or skip on download failure."""
+    """Use a trusted local checkpoint when specified, otherwise fetch small-0b."""
+    if local := os.getenv("NVALCHEMI_TEST_MACE_CHECKPOINT"):
+        return Path(local).expanduser().resolve(strict=True)
+
     from mace.calculators.foundations_models import download_mace_mp_checkpoint
 
     try:
@@ -2015,3 +2049,34 @@ def test_forward_dtype_consistency(dtype):
     out = wrapper.forward(batch)
     assert out["energy"].dtype == dtype
     assert out["forces"].dtype == dtype
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(),
+    reason="requires a HIP device",
+)
+def test_local_checkpoint_hip_force_loss():
+    """Compare a precomputed water graph and exercise mixed derivatives on HIP."""
+    path = os.getenv("NVALCHEMI_TEST_MACE_CHECKPOINT")
+    if not path:
+        pytest.skip("requires a trusted local MACE checkpoint")
+    outputs = {}
+    for device in ("cpu", "cuda"):
+        wrapper = MACEWrapper.from_checkpoint(
+            Path(path), device=torch.device(device), dtype=torch.float32, train=True
+        )
+        out = wrapper.forward(_water_batch_with_energy(device=device))
+        for name in ("forces", "energy"):
+            assert out[name].device.type == device
+            if device == "cpu":
+                outputs[name] = out[name].detach()
+            else:
+                torch.testing.assert_close(
+                    out[name].detach().cpu(), outputs[name], rtol=1e-4, atol=1e-4
+                )
+        if device == "cuda":
+            out["forces"].square().mean().backward()
+            grads = [p.grad for p in wrapper.parameters() if p.grad is not None]
+            assert grads
+            norms = torch.stack([g.norm() for g in grads])
+            assert torch.isfinite(norms).all() and (norms > 0).any()
