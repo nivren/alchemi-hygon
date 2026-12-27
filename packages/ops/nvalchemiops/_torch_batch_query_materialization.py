@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import torch
 
+from nvalchemiops.torch_reference import _PairDistance
 from nvalchemiops.torch_reference_cell_list import _sort_pairs
 
 
@@ -272,9 +273,8 @@ def _materialize_canonical_geometry(
     pair_vectors = positions[columns] - positions[rows] + torch.einsum(
         "pi,pij->pj", pair_shifts.to(positions.dtype), geometry
     )
-    distance_sq = pair_vectors.square().sum(dim=-1)
     if distances is not None:
-        distances[rows, ranks] = distance_sq.sqrt()
+        distances[rows, ranks] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[rows, ranks] = pair_vectors
 
@@ -318,8 +318,6 @@ def materialize_batch_query_topology_geometry_into(
         positions.shape[0], device=positions.device
     )[:, None].expand_as(public_matrix)
     rows = rows_grid[active]
-    if rows.numel() == 0:
-        return
     columns = public_matrix[active].to(torch.long)
     pair_shifts = public_shifts[active]
     geometry = cells[batch_idx[rows].to(torch.long)]
@@ -327,7 +325,7 @@ def materialize_batch_query_topology_geometry_into(
         "pi,pij->pj", pair_shifts.to(positions.dtype), geometry
     )
     if distances is not None:
-        distances[active] = pair_vectors.square().sum(dim=-1).sqrt()
+        distances[active] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[active] = pair_vectors
 

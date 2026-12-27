@@ -81,4 +81,22 @@ IMPLEMENTATIONS: tuple[Implementation, ...] = (
         default_strategy=True,
         auto_enabled=False,
     ),
+    Implementation(
+        implementation_id="hip.neighbor.cell_list_torch_geometry-v1",
+        operation="neighbor_list",
+        family="hip",
+        strategy="cell_list_torch_geometry",
+        executor="nvalchemiops._hip_neighbor_geometry",
+        entrypoints=("neighbor_list",),
+        executor_owner="ops",
+        features=frozenset(
+            {"periodic", "full", "matrix", "coo", "variable_cell", "distances", "vectors"}
+        ),
+        dtypes=frozenset({"float32", "float64"}),
+        max_gradient_order=2,
+        devices=frozenset({"cuda"}),
+        evidence="reports/upstream-s35-2026-12.md",
+        auto_enabled=False,
+        default_strategy=False,
+    ),
 )

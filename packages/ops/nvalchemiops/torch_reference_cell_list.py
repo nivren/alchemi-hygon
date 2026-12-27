@@ -34,6 +34,7 @@ from nvalchemiops._cell_list_abi import (
 )
 from nvalchemiops.torch_reference import (
     NeighborOverflowError,
+    _PairDistance,
     _normalize_periodic_geometry,
     _prepare_batch_ptr,
     _validate_positions,
@@ -462,7 +463,7 @@ def _scatter(
     distances: torch.Tensor | None = None,
     vectors: torch.Tensor | None = None,
 ) -> None:
-    rows, columns, pair_shifts, distance_sq, pair_vectors = pairs
+    rows, columns, pair_shifts, _distance_sq, pair_vectors = pairs
     row_end = matrix.shape[0] if row_end is None else row_end
     matrix[row_start:row_end].fill_(fill_value)
     shifts[row_start:row_end].zero_()
@@ -486,7 +487,7 @@ def _scatter(
     matrix[rows, ranks] = columns.to(torch.int32)
     shifts[rows, ranks] = pair_shifts
     if distances is not None:
-        distances[rows, ranks] = distance_sq.sqrt()
+        distances[rows, ranks] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[rows, ranks] = pair_vectors
 

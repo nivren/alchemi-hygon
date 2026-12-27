@@ -28,6 +28,24 @@ import math
 import torch
 
 
+class _PairDistance(torch.autograd.Function):
+    """Ops 0.6 _autograd.py convention, keeping the exact forward norm."""
+
+    @staticmethod
+    def forward(ctx, vectors):
+        distances = vectors.norm(dim=-1)
+        # Save the output itself so double backward also differentiates its norm.
+        ctx.save_for_backward(vectors, distances)
+        return distances
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        vectors, distances = ctx.saved_tensors
+        eps = 1e-12 if vectors.dtype == torch.float64 else 1e-6
+        direction = vectors / distances.clamp_min(eps).unsqueeze(-1)
+        return grad_output.unsqueeze(-1) * direction
+
+
 class NeighborOverflowError(RuntimeError):
     """Raised when a caller-provided neighbor matrix is too small."""
 
@@ -190,7 +208,7 @@ def _neighbor_list_periodic(
         device=positions.device,
         dtype=positions.dtype,
     )
-    row_ids, col_ids, pair_shifts, pair_distance_sq, pair_vectors = (
+    row_ids, col_ids, pair_shifts, _pair_distance_sq, pair_vectors = (
         _periodic_neighbor_pairs(positions, ptr, cutoff, cells, periodic)
     )
     counts = torch.bincount(row_ids, minlength=positions.shape[0]).to(torch.int32)
@@ -228,7 +246,7 @@ def _neighbor_list_periodic(
         matrix[row_ids, ranks] = col_ids.to(torch.int32)
         shifts[row_ids, ranks] = pair_shifts
         if distances is not None:
-            distances[row_ids, ranks] = pair_distance_sq.sqrt()
+            distances[row_ids, ranks] = _PairDistance.apply(pair_vectors)
         if vectors is not None:
             vectors[row_ids, ranks] = pair_vectors
 
@@ -448,7 +466,7 @@ def neighbor_list(
         global_rows = local_rows + start
         matrix[global_rows, ranks] = (local_columns + start).to(torch.int32)
         if distances is not None:
-            distances[global_rows, ranks] = distance_sq[local_rows, local_columns].sqrt()
+            distances[global_rows, ranks] = _PairDistance.apply(vectors_local[local_rows, local_columns])
         if vectors is not None:
             vectors[global_rows, ranks] = vectors_local[local_rows, local_columns]
 

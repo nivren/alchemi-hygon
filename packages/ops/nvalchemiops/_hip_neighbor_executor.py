@@ -240,8 +240,6 @@ def _build_snapshot(
         target_indices,
         kwargs,
     )
-    if return_neighbor_list and (return_distances or return_vectors):
-        raise _unsupported("COO pair geometry is not admitted")
     assert cell is not None and pbc is not None
     # Native launches use getCurrentCUDAStream() on the current device.
     with torch.cuda.device(positions.device):
