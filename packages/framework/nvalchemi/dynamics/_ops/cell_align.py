@@ -35,7 +35,9 @@ from __future__ import annotations
 import torch
 import torch.library
 
-from nvalchemi.dynamics._ops._bridge import _mat_type, _vec_type
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
+from nvalchemi._backend import resolve_compute_backend
 
 __all__ = ["align_cell", "ALIGN_ATOL", "cell_alignment_offenders"]
 
@@ -78,18 +80,20 @@ def _align_cell_op(
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
     import warp as wp
+    from nvalchemi.dynamics._ops._bridge import _mat_type, _vec_type
     from nvalchemiops.dynamics.utils import align_cell as _align_cell
 
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     mat_t = _mat_type(dtype)
 
+    positions_c = positions.contiguous()
     cell_c = cell.contiguous()
     transform_c = transform.contiguous()
 
     wp_device = wp.device_from_torch(positions.device)
     _align_cell(
-        wp.from_torch(positions.contiguous(), dtype=vec_t),
+        wp.from_torch(positions_c, dtype=vec_t),
         wp.from_torch(cell_c, dtype=mat_t),
         wp.from_torch(transform_c, dtype=mat_t),
         batch_idx=wp.from_torch(
@@ -98,6 +102,7 @@ def _align_cell_op(
         device=wp_device,
     )
     # Write aligned cell and rotation back into the original tensors
+    positions.copy_(positions_c)
     cell.copy_(cell_c)
     transform.copy_(transform_c)
 
@@ -123,6 +128,8 @@ def align_cell(
     batch_idx: torch.Tensor | None = None,
     *,
     transform: torch.Tensor | None = None,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> torch.Tensor:
     """Align periodic cells to lower-triangular form and rotate positions.
 
@@ -154,6 +161,10 @@ def align_cell(
         The rotation matrices ``[M, 3, 3]`` applied to *cell* and
         *positions* (identity for systems that needed no rotation).
     """
+    selected = resolve_compute_backend(
+        backend, operation="cell_tools", device=positions.device, dtype=positions.dtype,
+        features={"row_cell"}, selection=selection,
+    )
     if batch_idx is None:
         batch_idx = torch.zeros(
             positions.shape[0], dtype=torch.int32, device=positions.device
@@ -164,7 +175,7 @@ def align_cell(
         )
     else:
         transform.copy_(torch.eye(3, dtype=cell.dtype, device=cell.device))
-    _align_cell_op(positions, cell, transform, batch_idx)
+    execute_selected(selected, "align_cell", _align_cell_op, positions, cell, transform, batch_idx)
     return transform
 
 

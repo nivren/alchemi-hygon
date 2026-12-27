@@ -55,6 +55,8 @@ from __future__ import annotations
 
 import inspect
 
+from nvalchemi.dynamics._ops.stress import stress_to_cell_force
+
 import torch
 import torch.library
 
@@ -869,60 +871,3 @@ def npt_cell_update(
 @npt_cell_update.register_fake
 def _npt_cell_update_fake(cell, cell_velocity, dt) -> None:
     pass
-
-
-@torch.library.custom_op("nvalchemi::stress_to_cell_force", mutates_args=())
-def stress_to_cell_force(
-    stress: torch.Tensor,
-    cell: torch.Tensor,
-    volume: torch.Tensor,
-    keep_aligned: bool = True,
-) -> torch.Tensor:
-    r"""Convert tensile-positive Cauchy stress to cell force.
-
-    .. math::
-
-        F_\mathrm{cell} = -V \sigma (h^{-1})^\mathrm{T}
-
-    Used by variable-cell FIRE/FIRE2 optimizers to obtain the force on
-    the cell degrees of freedom from the model's stress output.
-
-    Parameters
-    ----------
-    stress : torch.Tensor
-        Per-system tensile-positive Cauchy stress tensor ``[M, 3, 3]``,
-        float32 or float64.
-    cell : torch.Tensor
-        Per-system cell matrix ``[M, 3, 3]``, same dtype.
-    volume : torch.Tensor
-        Per-system cell volume ``[M]``, same dtype.
-    keep_aligned : bool, optional
-        If True, enforce lower-triangular symmetry on the cell force.
-        Default True.
-
-    Returns
-    -------
-    torch.Tensor
-        Cell force ``[M, 3, 3]``, same dtype as *stress*.
-    """
-    import warp as wp
-    from nvalchemiops.dynamics.utils.cell_filter import stress_to_cell_force as _stress_to_cell
-
-    dtype = stress.dtype
-    mat_t = _mat_type(dtype)
-    scl_t = _scalar_type(dtype)
-    M = stress.shape[0]
-    cell_force = torch.empty(M, 3, 3, dtype=dtype, device=stress.device)
-    _stress_to_cell(
-        wp.from_torch(stress, dtype=mat_t),
-        wp.from_torch(cell, dtype=mat_t),
-        wp.from_torch(volume, dtype=scl_t),
-        wp.from_torch(cell_force, dtype=mat_t),
-        keep_aligned=keep_aligned,
-    )
-    return cell_force
-
-
-@stress_to_cell_force.register_fake
-def _stress_to_cell_force_fake(stress, cell, volume, keep_aligned=True) -> torch.Tensor:
-    return stress.new_empty(stress.shape[0], 3, 3)

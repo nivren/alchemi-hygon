@@ -40,6 +40,10 @@ from nvalchemi.dynamics._ops._bridge import (
     _vec_type,
     _warp_launch_scope,
 )
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
+
+from nvalchemi._backend import resolve_compute_backend
 
 __all__ = ["vv_position_update", "vv_velocity_finalize"]
 
@@ -47,7 +51,7 @@ __all__ = ["vv_position_update", "vv_velocity_finalize"]
 @torch.library.custom_op(
     "nvalchemi::vv_position_update", mutates_args={"positions", "velocities"}
 )
-def vv_position_update(
+def _vv_position_update_warp(
     positions: torch.Tensor,
     velocities: torch.Tensor,
     forces: torch.Tensor,
@@ -93,7 +97,7 @@ def vv_position_update(
         )
 
 
-@vv_position_update.register_fake
+@_vv_position_update_warp.register_fake
 def _vv_position_update_fake(
     positions, velocities, forces, masses, dt, batch_idx
 ) -> None:
@@ -101,7 +105,7 @@ def _vv_position_update_fake(
 
 
 @torch.library.custom_op("nvalchemi::vv_velocity_finalize", mutates_args={"velocities"})
-def vv_velocity_finalize(
+def _vv_velocity_finalize_warp(
     velocities: torch.Tensor,
     forces_new: torch.Tensor,
     masses: torch.Tensor,
@@ -143,6 +147,72 @@ def vv_velocity_finalize(
         )
 
 
-@vv_velocity_finalize.register_fake
+@_vv_velocity_finalize_warp.register_fake
 def _vv_velocity_finalize_fake(velocities, forces_new, masses, dt, batch_idx) -> None:
     pass
+
+
+def vv_position_update(
+    positions: torch.Tensor,
+    velocities: torch.Tensor,
+    forces: torch.Tensor,
+    masses: torch.Tensor,
+    dt: torch.Tensor,
+    batch_idx: torch.Tensor,
+    *,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
+) -> None:
+    """Dispatch velocity-Verlet position update to the explicit backend."""
+    resolved = resolve_compute_backend(
+        backend,
+        operation="velocity_verlet",
+        device=positions.device,
+        dtype=positions.dtype,
+        gradient_order=1,
+        features={"fixed_cell"},
+        selection=selection,
+    )
+    return execute_selected(
+        resolved,
+        "vv_position_update",
+        _vv_position_update_warp,
+        positions,
+        velocities,
+        forces,
+        masses,
+        dt,
+        batch_idx,
+    )
+
+
+def vv_velocity_finalize(
+    velocities: torch.Tensor,
+    forces_new: torch.Tensor,
+    masses: torch.Tensor,
+    dt: torch.Tensor,
+    batch_idx: torch.Tensor,
+    *,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
+) -> None:
+    """Dispatch velocity-Verlet velocity finalize to the explicit backend."""
+    resolved = resolve_compute_backend(
+        backend,
+        operation="velocity_verlet",
+        device=velocities.device,
+        dtype=velocities.dtype,
+        gradient_order=1,
+        features={"fixed_cell"},
+        selection=selection,
+    )
+    return execute_selected(
+        resolved,
+        "vv_velocity_finalize",
+        _vv_velocity_finalize_warp,
+        velocities,
+        forces_new,
+        masses,
+        dt,
+        batch_idx,
+    )

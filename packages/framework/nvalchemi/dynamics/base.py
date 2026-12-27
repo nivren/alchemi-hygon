@@ -980,12 +980,17 @@ class _CommunicationMixin:
             This instance.
         """
         if self.device_type == "cuda" and torch.cuda.is_available():
-            import warp as wp
-
             if self._stream is None:
                 caller_stream = torch.cuda.current_stream(self.device)
                 self._stream = torch.cuda.Stream(device=self.device)
                 self._stream.wait_stream(caller_stream)
+            if torch.version.hip:
+                # HIP Torch uses the cuda stream API without a Warp counterpart.
+                self._stream_ctx = ExitStack()
+                self._stream_ctx.enter_context(torch.cuda.stream(self._stream))
+                return self
+            import warp as wp
+
             self._wp_stream = wp.stream_from_torch(self._stream)
             self._stream_ctx = self._enter_joint_stream_context(
                 self._stream, self._wp_stream
@@ -1059,7 +1064,7 @@ class _CommunicationMixin:
             The entered joint stream context (see
             ``_enter_joint_stream_context``), or a null context.
         """
-        if device.type != "cuda" or self._stream_ctx is not None:
+        if device.type != "cuda" or self._stream_ctx is not None or torch.version.hip:
             return nullcontext()
         import warp as wp
 
@@ -3481,33 +3486,13 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         # Prepare status-based active-graph filtering for this step.
         active_graph_mask = self.active_graph_mask(batch, self.exit_status)
 
-        saved: dict[str, torch.Tensor] = {}
-        if active_graph_mask is not None:
-            node_mask_occupied = torch.repeat_interleave(
-                active_graph_mask, batch.num_nodes_per_graph
-            )
-            node_mask = torch.zeros(
-                batch.num_nodes, dtype=torch.bool, device=batch.device
-            )
-            node_mask[: len(node_mask_occupied)] = node_mask_occupied
-            sys_mask = ~active_graph_mask
-            for field in self._mutable_fields:
-                val = getattr(batch, field, None)
-                if val is None:
-                    continue
-                if val.shape[0] == batch.num_nodes:
-                    saved[field] = val[~node_mask].clone()
-                elif val.shape[0] == batch.num_graphs:
-                    saved[field] = val[sys_mask].clone()
-
         # Prime once before the hook-wrapped step so the optimizer's first
         # pre_update sees the same valid forces/stress as subsequent steps.
         if not self._forces_primed:
             self._prime_forces(batch, active_graph_mask)
             self._forces_primed = True
 
-        # Only the step after a refill needs masked updates; other steps skip
-        # the masking cost even when the batch carries all-False flags.
+        # Skip both phases for pending arrivals and protect inactive state before hooks.
         pending = (
             getattr(batch, "reprime_pending", None) if self._refill_pending else None
         )
@@ -3527,7 +3512,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
                 batch,
                 update_mask,
             )
-            if pending is None:
+            if update_mask is None:
                 self.pre_update(batch)
             else:
                 self._masked_pre_update(batch, update_mask)
@@ -3547,7 +3532,7 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
                 batch,
                 update_mask,
             )
-            if pending is None:
+            if update_mask is None:
                 self.post_update(batch)
             else:
                 self._masked_post_update(batch, update_mask)
@@ -3556,15 +3541,6 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
                 batch,
                 update_mask,
             )
-        if active_graph_mask is not None:
-            with torch.no_grad():
-                for field, sv in saved.items():
-                    val = getattr(batch, field)
-                    if val.shape[0] == batch.num_nodes:
-                        val[~node_mask] = sv
-                    else:
-                        val[sys_mask] = sv
-
         self._call_hooks(DynamicsStage.AFTER_STEP, batch, active_graph_mask)
 
         converged = self._check_convergence(batch)
@@ -3978,34 +3954,9 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
         `batch.batch_idx` to correctly index per-node tensors like positions
         and velocities.
         """
-        # lazy init — FusedStage sub-stages never have step() called on them directly
-        self._ensure_state_initialized(batch)
-
-        node_mask_occupied = torch.repeat_interleave(mask, batch.num_nodes_per_graph)
-        node_mask = torch.zeros(batch.num_nodes, dtype=torch.bool, device=batch.device)
-        node_mask[: len(node_mask_occupied)] = node_mask_occupied
-        sys_mask = ~mask
-
-        saved: dict[str, torch.Tensor] = {}
-        for field in self._mutable_fields:
-            val = getattr(batch, field, None)
-            if val is None:
-                continue
-            if val.shape[0] == batch.num_nodes:
-                saved[field] = val[~node_mask].clone()
-            elif val.shape[0] == batch.num_graphs:
-                saved[field] = val[sys_mask].clone()
-
-        self.pre_update(batch)
-        self.post_update(batch)
-
-        with torch.no_grad():
-            for field, sv in saved.items():
-                val = getattr(batch, field)
-                if val.shape[0] == batch.num_nodes:
-                    val[~node_mask] = sv
-                else:
-                    val[sys_mask] = sv
+        # Use the same state protection and optimizer-specific masks as FusedStage.
+        self._masked_pre_update(batch, mask)
+        self._masked_post_update(batch, mask)
 
     def _masked_pre_update(
         self,

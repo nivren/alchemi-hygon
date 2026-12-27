@@ -26,6 +26,8 @@ _EXPORTS = {
     "DistributedPipeline": "nvalchemi.dynamics.base",
     "DynamicsStage": "nvalchemi.dynamics.base",
     "DynamicsStrategy": "nvalchemi.dynamics.strategy",
+    "ASECompatibleBFGS": "nvalchemi.dynamics.optimizers",
+    "ASECompatibleBFGSVariableCell": "nvalchemi.dynamics.optimizers",
     "FIRE": "nvalchemi.dynamics.optimizers",
     "FIRE2": "nvalchemi.dynamics.optimizers",
     "FIRE2VariableCell": "nvalchemi.dynamics.optimizers",
@@ -57,6 +59,9 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "ASECompatibleBFGS",
+    "ASECompatibleBFGSVariableCell",
+
     "BaseDynamics",
     "ConvergenceHook",
     "DataSink",

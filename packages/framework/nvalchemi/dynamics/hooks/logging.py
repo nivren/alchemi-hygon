@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 import torch
 from tensordict import TensorDict
 
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
 from nvalchemi.dynamics.base import DynamicsStage
 from nvalchemi.dynamics.hooks._utils import (
@@ -181,6 +182,7 @@ class LoggingHook:
         stage: Enum = DynamicsStage.AFTER_STEP,
         *,
         by_group: bool = False,
+        compute_backend: str | None = None,
     ) -> None:
         self.frequency = frequency
         self.stage = stage
@@ -205,6 +207,7 @@ class LoggingHook:
         self.backend = backend
         self.log_path = log_path
         self.by_group = by_group
+        self.compute_backend = compute_backend
         self.custom_scalars = custom_scalars
         self.writer_fn = writer_fn
 
@@ -372,12 +375,19 @@ class LoggingHook:
             # that mismatches the per-graph TensorDict batch size.
             td.set("energy", batch.energy.reshape(num_rows))
 
+        compute_backend = self.compute_backend
+        if compute_backend is None:
+            compute_backend = getattr(getattr(ctx, "workflow", None), "backend", None)
         if not self.by_group and batch.forces is not None:
             norms = torch.linalg.vector_norm(batch.forces, dim=-1)
             td.set(
                 "fmax",
                 scatter_reduce_per_graph(
-                    norms, batch.batch_idx, num_rows, reduce="amax"
+                    norms, batch.batch_idx, num_rows, reduce="amax",
+                    selection=resolve_compute_backend(
+                        compute_backend, operation="segmented_reduce",
+                        device=norms.device, dtype=norms.dtype, features={"per_graph"},
+                    ),
                 ),
             )
 
@@ -390,6 +400,10 @@ class LoggingHook:
                     batch.batch_idx,
                     num_rows,
                     batch.num_nodes_per_graph,
+                    selection=resolve_compute_backend(
+                        compute_backend, operation="kinetics", device=batch.device,
+                        dtype=batch.velocities.dtype, gradient_order=1, features={"per_graph"},
+                    ),
                 ),
             )
 

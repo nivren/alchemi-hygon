@@ -178,7 +178,7 @@ class EnergyDriftMonitorHook:
         self._reference_total_energy: torch.Tensor | None = None
 
     @torch.compiler.disable
-    def _check_drift(self, batch: Batch, step_count: int, global_rank: int) -> None:
+    def _check_drift(self, batch: Batch, step_count: int, global_rank: int, backend=None) -> None:
         """Compute energy drift and compare against the threshold.
 
         On the first firing, this method captures the reference total
@@ -208,7 +208,7 @@ class EnergyDriftMonitorHook:
                 batch.velocities,
                 batch.atomic_masses,
                 batch.batch_idx,
-                batch.num_graphs,
+                batch.num_graphs, backend=backend,
             ).squeeze(-1)  # (B,)
             total = energy + ke
         else:
@@ -247,7 +247,7 @@ class EnergyDriftMonitorHook:
                 "or inflight dynamics because reference energies and elapsed "
                 "steps must be tracked per system."
             )
-        self._check_drift(ctx.batch, ctx.step_count, ctx.global_rank or 0)
+        self._check_drift(ctx.batch, ctx.step_count, ctx.global_rank or 0, getattr(getattr(ctx, "workflow", None), "backend", None))
 
 
 def total_momentum(batch: Batch) -> Float[torch.Tensor, "G 3"]:
@@ -481,7 +481,7 @@ class StabilityMonitor:
         self._first_divergence_step: int | None = None
 
     @torch.compiler.disable
-    def _record(self, batch: Batch, step_count: int) -> None:
+    def _record(self, batch: Batch, step_count: int, backend=None) -> None:
         """Append one sample of the batch's total energy and momentum.
 
         A firing inside the warmup window is dropped whole, so the composition
@@ -547,7 +547,7 @@ class StabilityMonitor:
                 batch.velocities,
                 batch.atomic_masses,
                 batch.batch_idx,
-                batch.num_graphs,
+                batch.num_graphs, backend=backend,
             ).reshape(-1)
         self._steps.append(step_count)
         self._energies.append(energy.detach().to("cpu", torch.float64, copy=True))
@@ -568,7 +568,7 @@ class StabilityMonitor:
                 "dynamics in which some graphs are inactive, because the energy "
                 "and momentum series must be tracked per system."
             )
-        self._record(ctx.batch, ctx.step_count)
+        self._record(ctx.batch, ctx.step_count, getattr(getattr(ctx, "workflow", None), "backend", None))
 
     def metrics(self) -> StabilityMetrics:
         """Return the drift and conservation metrics of the recorded series.

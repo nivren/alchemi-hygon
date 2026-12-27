@@ -34,6 +34,10 @@ from typing import Literal
 
 import torch
 from jaxtyping import Float
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
+
+from nvalchemi._backend import resolve_compute_backend
 
 # ``nvalchemi.dynamics._units`` defines the constant; re-exported for importers.
 from nvalchemi.dynamics._units import KB_EV
@@ -186,6 +190,9 @@ def scatter_reduce_per_graph(
     batch_idx: torch.Tensor,
     num_graphs: int,
     reduce: ScatterReduce = "amax",
+    backend: str | None = None,
+    *,
+    selection: BackendSelection | None = None,
 ) -> torch.Tensor:
     """Scatter-reduce a 1-D node-level tensor to graph level.
 
@@ -194,8 +201,10 @@ def scatter_reduce_per_graph(
     (e.g. computing norms, kinetic energies, etc.) before calling
     this function.
 
-    Delegates to GPU-optimized segmented reduction kernels in
-    ``nvalchemiops.segment_ops``.
+    By default delegates to GPU-optimized segmented reduction kernels in
+    ``nvalchemiops.segment_ops``. ``backend="torch_reference"`` and
+    ``backend="auto"`` use an equivalent Torch implementation without
+    importing Warp.
 
     Parameters
     ----------
@@ -209,19 +218,56 @@ def scatter_reduce_per_graph(
         Number of graphs in the batch.
     reduce : {"amax", "sum", "amin", "mean"}
         Scatter-reduce operation. Default ``"amax"``.
+    backend : str | None, optional
+        Compute backend request, resolved for the ``segmented_reduce``
+        operation by :func:`nvalchemiops.backend.resolve_backend`. ``None``
+        preserves the upstream Warp path; unsupported combinations fail
+        explicitly.
 
     Returns
     -------
     Tensor
         1-D tensor of shape ``(B,)`` with per-graph reduced values.
     """
-    if reduce == "sum":
-        return _segmented_sum(values, batch_idx, num_graphs)
-    if reduce == "amax":
-        return _segmented_max(values, batch_idx, num_graphs)
-    if reduce == "amin":
-        return _segmented_min(values, batch_idx, num_graphs)
-    return _segmented_mean(values, batch_idx, num_graphs)
+    resolved = resolve_compute_backend(
+        backend,
+        operation="segmented_reduce",
+        device=values.device,
+        dtype=values.dtype,
+        features={"per_graph"},
+        selection=selection,
+    )
+    def legacy_reduce(
+        legacy_values: torch.Tensor,
+        legacy_batch_idx: torch.Tensor,
+        legacy_num_graphs: int,
+        legacy_reduce_name: ScatterReduce,
+    ) -> torch.Tensor:
+        if legacy_reduce_name == "sum":
+            return _segmented_sum(
+                legacy_values, legacy_batch_idx, legacy_num_graphs
+            )
+        if legacy_reduce_name == "amax":
+            return _segmented_max(
+                legacy_values, legacy_batch_idx, legacy_num_graphs
+            )
+        if legacy_reduce_name == "amin":
+            return _segmented_min(
+                legacy_values, legacy_batch_idx, legacy_num_graphs
+            )
+        return _segmented_mean(
+            legacy_values, legacy_batch_idx, legacy_num_graphs
+        )
+
+    return execute_selected(
+        resolved,
+        "scatter_reduce_per_graph",
+        legacy_reduce,
+        values,
+        batch_idx,
+        num_graphs,
+        reduce,
+    )
 
 
 def kinetic_energy_per_graph(
@@ -229,6 +275,9 @@ def kinetic_energy_per_graph(
     masses: Float[torch.Tensor, "V ..."],
     batch_idx: torch.Tensor,
     num_graphs: int,
+    backend: str | None = None,
+    *,
+    selection: BackendSelection | None = None,
 ) -> Float[torch.Tensor, "B 1"]:
     """Compute ``0.5 * sum(m_i * ||v_i||^2)`` per graph.
 
@@ -250,9 +299,43 @@ def kinetic_energy_per_graph(
     Float[Tensor, "B 1"]
         Kinetic energy per graph.
     """
-    m = masses.squeeze(-1) if masses.dim() > 1 else masses
-    ke = _compute_ke(velocities, m, batch_idx, num_graphs)
-    return ke.unsqueeze(-1)  # (B, 1)
+    resolved = resolve_compute_backend(
+        backend,
+        operation="kinetics",
+        device=velocities.device,
+        dtype=velocities.dtype,
+        gradient_order=1,
+        features={"per_graph"},
+        selection=selection,
+    )
+    def legacy_kinetic_energy(
+        legacy_velocities: torch.Tensor,
+        legacy_masses: torch.Tensor,
+        legacy_batch_idx: torch.Tensor,
+        legacy_num_graphs: int,
+    ) -> torch.Tensor:
+        m = (
+            legacy_masses.squeeze(-1)
+            if legacy_masses.dim() > 1
+            else legacy_masses
+        )
+        ke = _compute_ke(
+            legacy_velocities,
+            m,
+            legacy_batch_idx,
+            legacy_num_graphs,
+        )
+        return ke.unsqueeze(-1)
+
+    return execute_selected(
+        resolved,
+        "kinetic_energy_per_graph",
+        legacy_kinetic_energy,
+        velocities,
+        masses,
+        batch_idx,
+        num_graphs,
+    )
 
 
 def temperature_per_graph(
@@ -262,6 +345,9 @@ def temperature_per_graph(
     num_graphs: int,
     atoms_per_graph: torch.Tensor,
     conversion_factor: float = KB_EV,
+    backend: str | None = None,
+    *,
+    selection: BackendSelection | None = None,
 ) -> Float[torch.Tensor, "B"]:
     """Compute instantaneous kinetic temperature per graph.
 
@@ -295,8 +381,48 @@ def temperature_per_graph(
     Float[Tensor, "B"]
         Instantaneous kinetic temperature per graph in Kelvin.
     """
-    ke = kinetic_energy_per_graph(velocities, masses, batch_idx, num_graphs).squeeze(
-        -1
-    )  # (B,)
-    n_atoms = atoms_per_graph.float()  # (B,)
-    return (2.0 * ke) / (3.0 * n_atoms * conversion_factor)
+    resolved = resolve_compute_backend(
+        backend,
+        operation="kinetics",
+        device=velocities.device,
+        dtype=velocities.dtype,
+        gradient_order=1,
+        features={"per_graph"},
+        selection=selection,
+    )
+
+    def legacy_temperature(
+        legacy_velocities: torch.Tensor,
+        legacy_masses: torch.Tensor,
+        legacy_batch_idx: torch.Tensor,
+        legacy_num_graphs: int,
+        legacy_atoms_per_graph: torch.Tensor,
+        legacy_conversion_factor: float,
+    ) -> torch.Tensor:
+        m = (
+            legacy_masses.squeeze(-1)
+            if legacy_masses.dim() > 1
+            else legacy_masses
+        )
+        ke = _compute_ke(
+            legacy_velocities,
+            m,
+            legacy_batch_idx,
+            legacy_num_graphs,
+        )
+        n_atoms = legacy_atoms_per_graph.float()
+        return (2.0 * ke) / (
+            3.0 * n_atoms * legacy_conversion_factor
+        )
+
+    return execute_selected(
+        resolved,
+        "temperature_per_graph",
+        legacy_temperature,
+        velocities,
+        masses,
+        batch_idx,
+        num_graphs,
+        atoms_per_graph,
+        conversion_factor,
+    )

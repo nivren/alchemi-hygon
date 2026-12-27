@@ -47,7 +47,10 @@ from __future__ import annotations
 
 import torch
 import torch.library
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
 
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
 __all__ = [
@@ -258,6 +261,8 @@ def fire_step(
     ff: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
     compute_reductions: bool = True,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     r"""Full FIRE optimization step.
 
@@ -319,38 +324,101 @@ def fire_step(
         caller has already filled them with the desired — e.g. mesh-global —
         values); only the per-atom revert still runs.
     """
-    M = alpha.shape[0]
-    dtype = positions.dtype
-    device = positions.device
-    if vf is None:
-        vf = torch.zeros(M, dtype=dtype, device=device)
-    if vv is None:
-        vv = torch.zeros(M, dtype=dtype, device=device)
-    if ff is None:
-        ff = torch.zeros(M, dtype=dtype, device=device)
-    if batch_idx is None:
-        batch_idx = torch.zeros(positions.shape[0], dtype=torch.int32, device=device)
-    _fire_step_op(
+    resolved = resolve_compute_backend(
+        backend,
+        operation="fire",
+        device=positions.device,
+        dtype=positions.dtype,
+        gradient_order=1,
+        features={"fixed_cell"},
+        selection=selection,
+    )
+
+    def legacy_step(
+        legacy_positions: torch.Tensor,
+        legacy_velocities: torch.Tensor,
+        legacy_forces: torch.Tensor,
+        legacy_masses: torch.Tensor,
+        legacy_alpha: torch.Tensor,
+        legacy_dt: torch.Tensor,
+        legacy_n_steps_positive: torch.Tensor,
+        legacy_alpha_start: torch.Tensor,
+        legacy_f_alpha: torch.Tensor,
+        legacy_dt_min: torch.Tensor,
+        legacy_dt_max: torch.Tensor,
+        legacy_maxstep: torch.Tensor,
+        legacy_n_min: torch.Tensor,
+        legacy_f_dec: torch.Tensor,
+        legacy_f_inc: torch.Tensor,
+        legacy_uphill_flag: torch.Tensor,
+        *,
+        vf: torch.Tensor | None = None,
+        vv: torch.Tensor | None = None,
+        ff: torch.Tensor | None = None,
+        batch_idx: torch.Tensor | None = None,
+        compute_reductions: bool = True,
+    ) -> None:
+        M = legacy_alpha.shape[0]
+        dtype = legacy_positions.dtype
+        device = legacy_positions.device
+        if vf is None:
+            vf = torch.zeros(M, dtype=dtype, device=device)
+        if vv is None:
+            vv = torch.zeros(M, dtype=dtype, device=device)
+        if ff is None:
+            ff = torch.zeros(M, dtype=dtype, device=device)
+        if batch_idx is None:
+            batch_idx = torch.zeros(
+                legacy_positions.shape[0], dtype=torch.int32, device=device
+            )
+        _fire_step_op(
+            legacy_positions,
+            legacy_velocities,
+            legacy_forces,
+            legacy_masses,
+            legacy_alpha,
+            legacy_dt,
+            legacy_alpha_start,
+            legacy_f_alpha,
+            legacy_dt_min,
+            legacy_dt_max,
+            legacy_maxstep,
+            legacy_n_steps_positive,
+            legacy_n_min,
+            legacy_f_dec,
+            legacy_f_inc,
+            legacy_uphill_flag,
+            vf,
+            vv,
+            ff,
+            batch_idx,
+            compute_reductions=compute_reductions,
+        )
+
+    return execute_selected(
+        resolved,
+        "fire_step",
+        legacy_step,
         positions,
         velocities,
         forces,
         masses,
         alpha,
         dt,
+        n_steps_positive,
         alpha_start,
         f_alpha,
         dt_min,
         dt_max,
         maxstep,
-        n_steps_positive,
         n_min,
         f_dec,
         f_inc,
         uphill_flag,
-        vf,
-        vv,
-        ff,
-        batch_idx,
+        vf=vf,
+        vv=vv,
+        ff=ff,
+        batch_idx=batch_idx,
         compute_reductions=compute_reductions,
     )
 
@@ -374,6 +442,8 @@ def fire_update(
     ff: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
     compute_reductions: bool = True,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     r"""FIRE velocity mixing and parameter update (no MD integration).
 
@@ -420,34 +490,89 @@ def fire_update(
         caller has already filled them with the desired — e.g. mesh-global —
         values).
     """
-    M = alpha.shape[0]
-    dtype = velocities.dtype
-    device = velocities.device
-    if vf is None:
-        vf = torch.zeros(M, dtype=dtype, device=device)
-    if vv is None:
-        vv = torch.zeros(M, dtype=dtype, device=device)
-    if ff is None:
-        ff = torch.zeros(M, dtype=dtype, device=device)
-    if batch_idx is None:
-        batch_idx = torch.zeros(velocities.shape[0], dtype=torch.int32, device=device)
-    _fire_update_op(
+    resolved = resolve_compute_backend(
+        backend,
+        operation="fire",
+        device=velocities.device,
+        dtype=velocities.dtype,
+        gradient_order=1,
+        features={"fixed_cell"},
+        selection=selection,
+    )
+
+    def legacy_update(
+        legacy_velocities: torch.Tensor,
+        legacy_forces: torch.Tensor,
+        legacy_alpha: torch.Tensor,
+        legacy_dt: torch.Tensor,
+        legacy_n_steps_positive: torch.Tensor,
+        legacy_alpha_start: torch.Tensor,
+        legacy_f_alpha: torch.Tensor,
+        legacy_dt_min: torch.Tensor,
+        legacy_dt_max: torch.Tensor,
+        legacy_n_min: torch.Tensor,
+        legacy_f_dec: torch.Tensor,
+        legacy_f_inc: torch.Tensor,
+        *,
+        vf: torch.Tensor | None = None,
+        vv: torch.Tensor | None = None,
+        ff: torch.Tensor | None = None,
+        batch_idx: torch.Tensor | None = None,
+        compute_reductions: bool = True,
+    ) -> None:
+        M = legacy_alpha.shape[0]
+        dtype = legacy_velocities.dtype
+        device = legacy_velocities.device
+        if vf is None:
+            vf = torch.zeros(M, dtype=dtype, device=device)
+        if vv is None:
+            vv = torch.zeros(M, dtype=dtype, device=device)
+        if ff is None:
+            ff = torch.zeros(M, dtype=dtype, device=device)
+        if batch_idx is None:
+            batch_idx = torch.zeros(
+                legacy_velocities.shape[0], dtype=torch.int32, device=device
+            )
+        _fire_update_op(
+            legacy_velocities,
+            legacy_forces,
+            legacy_alpha,
+            legacy_dt,
+            legacy_alpha_start,
+            legacy_f_alpha,
+            legacy_dt_min,
+            legacy_dt_max,
+            legacy_n_steps_positive,
+            legacy_n_min,
+            legacy_f_dec,
+            legacy_f_inc,
+            vf,
+            vv,
+            ff,
+            batch_idx,
+            compute_reductions=compute_reductions,
+        )
+
+    return execute_selected(
+        resolved,
+        "fire_update",
+        legacy_update,
         velocities,
         forces,
         alpha,
         dt,
+        n_steps_positive,
         alpha_start,
         f_alpha,
         dt_min,
         dt_max,
-        n_steps_positive,
         n_min,
         f_dec,
         f_inc,
-        vf,
-        vv,
-        ff,
-        batch_idx,
+        vf=vf,
+        vv=vv,
+        ff=ff,
+        batch_idx=batch_idx,
         compute_reductions=compute_reductions,
     )
 
@@ -490,6 +615,8 @@ def fire2_step_coord(
     tmax: float = 0.08,
     tmin: float = 0.005,
     maxstep: float = 0.1,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     r"""Full FIRE2 coordinate-only optimization step.
 
@@ -538,7 +665,66 @@ def fire2_step_coord(
     maxstep : float
         Maximum displacement per step.  Default 0.1.
     """
-    _fire2_coord(
+    resolved = resolve_compute_backend(
+        backend,
+        operation="fire2",
+        device=positions.device,
+        dtype=positions.dtype,
+        gradient_order=1,
+        features={"fixed_cell"},
+        selection=selection,
+    )
+
+    def legacy_step(
+        legacy_positions: torch.Tensor,
+        legacy_velocities: torch.Tensor,
+        legacy_forces: torch.Tensor,
+        legacy_batch_idx: torch.Tensor,
+        legacy_alpha: torch.Tensor,
+        legacy_dt: torch.Tensor,
+        legacy_nsteps_inc: torch.Tensor,
+        *,
+        vf: torch.Tensor | None = None,
+        v_sumsq: torch.Tensor | None = None,
+        f_sumsq: torch.Tensor | None = None,
+        max_norm: torch.Tensor | None = None,
+        delaystep: int = 60,
+        dtgrow: float = 1.05,
+        dtshrink: float = 0.75,
+        alphashrink: float = 0.985,
+        alpha0: float = 0.09,
+        tmax: float = 0.08,
+        tmin: float = 0.005,
+        maxstep: float = 0.1,
+    ) -> None:
+        from nvalchemiops.torch.fire2 import fire2_step_coord as _fire2_coord
+
+        _fire2_coord(
+            legacy_positions,
+            legacy_velocities,
+            legacy_forces,
+            legacy_batch_idx,
+            legacy_alpha,
+            legacy_dt,
+            legacy_nsteps_inc,
+            vf=vf,
+            v_sumsq=v_sumsq,
+            f_sumsq=f_sumsq,
+            max_norm=max_norm,
+            delaystep=delaystep,
+            dtgrow=dtgrow,
+            dtshrink=dtshrink,
+            alphashrink=alphashrink,
+            alpha0=alpha0,
+            tmax=tmax,
+            tmin=tmin,
+            maxstep=maxstep,
+        )
+
+    return execute_selected(
+        resolved,
+        "fire2_step_coord",
+        legacy_step,
         positions,
         velocities,
         forces,
@@ -586,6 +772,8 @@ def fire2_step_coord_cell(
     tmin: float = 0.005,
     maxstep: float = 0.1,
     cell_force_scale: float = 1.0,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     r"""Full FIRE2 variable-cell optimization step.
 
@@ -630,7 +818,74 @@ def fire2_step_coord_cell(
     cell_force_scale : float
         Multiplier on the atom count normalizing cell forces.  Default 1.0.
     """
-    _fire2_coord_cell(
+    resolved = resolve_compute_backend(
+        backend,
+        operation="fire2",
+        device=positions.device,
+        dtype=positions.dtype,
+        gradient_order=0,
+        features={"variable_cell"},
+        selection=selection,
+    )
+
+    def legacy_step(
+        legacy_positions: torch.Tensor,
+        legacy_velocities: torch.Tensor,
+        legacy_forces: torch.Tensor,
+        legacy_cell: torch.Tensor,
+        legacy_cell_velocities: torch.Tensor,
+        legacy_cell_force: torch.Tensor,
+        legacy_batch_idx: torch.Tensor,
+        legacy_alpha: torch.Tensor,
+        legacy_dt: torch.Tensor,
+        legacy_nsteps_inc: torch.Tensor,
+        *,
+        vf: torch.Tensor | None = None,
+        v_sumsq: torch.Tensor | None = None,
+        f_sumsq: torch.Tensor | None = None,
+        max_norm: torch.Tensor | None = None,
+        delaystep: int = 60,
+        dtgrow: float = 1.05,
+        dtshrink: float = 0.75,
+        alphashrink: float = 0.985,
+        alpha0: float = 0.09,
+        tmax: float = 0.08,
+        tmin: float = 0.005,
+        maxstep: float = 0.1,
+        cell_force_scale: float = 1.0,
+    ) -> None:
+        from nvalchemiops.torch.fire2 import fire2_step_coord_cell as _fire2_coord_cell
+
+        _fire2_coord_cell(
+            legacy_positions,
+            legacy_velocities,
+            legacy_forces,
+            legacy_cell,
+            legacy_cell_velocities,
+            legacy_cell_force,
+            legacy_batch_idx,
+            legacy_alpha,
+            legacy_dt,
+            legacy_nsteps_inc,
+            vf=vf,
+            v_sumsq=v_sumsq,
+            f_sumsq=f_sumsq,
+            max_norm=max_norm,
+            delaystep=delaystep,
+            dtgrow=dtgrow,
+            dtshrink=dtshrink,
+            alphashrink=alphashrink,
+            alpha0=alpha0,
+            tmax=tmax,
+            tmin=tmin,
+            maxstep=maxstep,
+            cell_force_scale=cell_force_scale,
+        )
+
+    return execute_selected(
+        resolved,
+        "fire2_step_coord_cell",
+        legacy_step,
         positions,
         velocities,
         forces,

@@ -26,6 +26,9 @@ from enum import Enum
 import torch
 from jaxtyping import Float
 
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
 from nvalchemi.hooks._context import HookContext
 
@@ -80,6 +83,9 @@ def wrap_positions_into_cell(
     cell: Float[torch.Tensor, "B 3 3"],
     pbc: torch.Tensor,
     batch_idx: torch.Tensor,
+    *,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> Float[torch.Tensor, "V 3"]:
     """Wrap positions into the unit cell using fractional coordinates.
 
@@ -122,6 +128,18 @@ def wrap_positions_into_cell(
     # Shape-only check: no host sync, free under torch.compile.
     if pbc.shape[-1] != 3:
         raise ValueError(f"pbc must have shape (B, 3), got {tuple(pbc.shape)}")
+    if backend in (None, "warp") and selection is None:
+        return _legacy_wrap(positions, cell, pbc, batch_idx)
+    selected = resolve_compute_backend(
+        backend, operation="periodic_wrap", device=positions.device,
+        dtype=positions.dtype, features={"inplace", "periodic"}, selection=selection,
+    )
+    execute_selected(selected, "wrap_positions_into_cell", _legacy_wrap,
+                     positions, cell, pbc, batch_idx)
+    return positions
+
+
+def _legacy_wrap(positions, cell, pbc, batch_idx):
     # Positions can still require grad here (FusedStage); see #206.
     with torch.no_grad():
         original = positions.clone()
@@ -231,12 +249,14 @@ class WrapPeriodicHook:
         self,
         frequency: int = 1,
         stage: Enum | None = None,
+        compute_backend: str | None = None,
     ) -> None:
+        self.compute_backend = compute_backend
         self.frequency = frequency
         self.stage = stage
 
     def _wrap_positions(
-        self, batch: Batch, active_graph_mask: torch.Tensor | None = None
+        self, batch: Batch, active_graph_mask: torch.Tensor | None = None, *, backend=None
     ) -> None:
         """Wrap positions into the unit cell in-place."""
         cell = batch.cell
@@ -248,8 +268,11 @@ class WrapPeriodicHook:
             pbc = pbc.squeeze(1)
         if active_graph_mask is not None:
             pbc = pbc & active_graph_mask.unsqueeze(-1)
-        wrap_positions_into_cell(batch.positions, cell, pbc, batch.batch_idx)
+        wrap_positions_into_cell(batch.positions, cell, pbc, batch.batch_idx, backend=backend)
 
     def __call__(self, ctx: HookContext, stage: Enum) -> None:
         """Wrap positions into the unit cell in-place."""
-        self._wrap_positions(ctx.batch, getattr(ctx, "active_graph_mask", None))
+        request = self.compute_backend
+        if request is None:
+            request = getattr(getattr(ctx, "workflow", None), "backend", None)
+        self._wrap_positions(ctx.batch, getattr(ctx, "active_graph_mask", None), backend=request)

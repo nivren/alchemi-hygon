@@ -31,6 +31,7 @@ Reference: Leimkuhler & Matthews, *BAOAB algorithm* (2012).
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,8 @@ from nvalchemi.dynamics._units import (
     per_fs_to_internal_rate,
 )
 from nvalchemi.dynamics.base import BaseDynamics
+from nvalchemi._backend import resolve_compute_backend
+from nvalchemiops.backend import BackendSelection
 
 if TYPE_CHECKING:
     from nvalchemi.dynamics.base import ConvergenceHook
@@ -52,6 +55,9 @@ if TYPE_CHECKING:
     from nvalchemi.models.base import BaseModelMixin
 
 __all__ = ["NVTLangevin"]
+
+_RESTART_VERSION = 1
+_RESTART_STATE_KEYS = ("dt", "temperature", "friction")
 
 
 def _wrap_int32(value: int) -> int:
@@ -112,6 +118,7 @@ class NVTLangevin(BaseDynamics):
         n_steps: int | None = None,
         hooks: list[Hook] | None = None,
         convergence_hook: ConvergenceHook | dict | None = None,
+        backend: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -130,6 +137,8 @@ class NVTLangevin(BaseDynamics):
         self._temperature_init = temperature
         self._friction_init = per_fs_to_internal_rate(friction)
         self._random_seed = random_seed
+        self.backend = backend
+        self._backend_selection: BackendSelection | None = None
 
     @property
     def random_seed(self) -> int:
@@ -161,6 +170,14 @@ class NVTLangevin(BaseDynamics):
             },
             dev,
         )
+        self._backend_selection = resolve_compute_backend(
+            self.backend,
+            operation="langevin",
+            device=batch.positions.device,
+            dtype=batch.positions.dtype,
+            gradient_order=0,
+            features={"fixed_cell"},
+        )
         # The step counter of the noise stream lives on the device: the op reads it
         # (``random_seed + step_offset[0]``) and ``pre_update`` advances it, so a captured
         # CUDA graph draws fresh noise on every replay (a Python int seed is baked into it).
@@ -181,40 +198,15 @@ class NVTLangevin(BaseDynamics):
             if counter.device != dev:
                 self._step_offset = counter.to(dev)
 
-    def state_dict(self) -> dict[str, Any]:
-        """Return the base state plus the device step counter of the noise stream.
-
-        Graph replays advance ``_step_offset`` on the device without advancing the
-        Python ``step_count``, so the counter is saved on its own
-        (``rng_step_offset``); restoring only ``step_count`` would resume the noise
-        stream at the wrong offset.  Reading it synchronises with the device.
-        """
-        out = super().state_dict()
-        offset = getattr(self, "_step_offset", None)
-        pending = getattr(self, "_pending_step_offset", None)
-        if pending is not None:  # restored, not yet applied: still the stream position
-            out["rng_step_offset"] = _wrap_int32(pending)
-        elif offset is not None:
-            out["rng_step_offset"] = int(offset.item())
-        return out
-
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore the base state and the device step counter (``rng_step_offset``).
-
-        Checkpoints without ``rng_step_offset`` (older ones, written when the noise
-        stream was ``random_seed + step_count``) start the counter at the restored
-        ``step_count``, so the resumed stream continues where it left off.
-        """
-        super().load_state_dict(state)
-        if "rng_step_offset" in state:
-            value = int(state["rng_step_offset"])
-        else:
-            value = self.step_count  # restored by super().load_state_dict above
-        if getattr(self, "_step_offset", None) is None:
-            self._pending_step_offset = value  # applied in _init_state
-        else:
-            self._pending_step_offset = None
-            self._step_offset.fill_(_wrap_int32(value))
+        pending_state = getattr(self, "_pending_restart_state", None)
+        if pending_state is not None:
+            self._install_restart_state(
+                pending_state,
+                device=dev,
+                dtype=dtype,
+                expected_systems=M,
+            )
+            del self._pending_restart_state
 
     def apply_per_system_params(
         self, params: Mapping[str, torch.Tensor], batch: Batch
@@ -256,6 +248,156 @@ class NVTLangevin(BaseDynamics):
             state.temperature.copy_(new_kT.reshape(state.temperature.shape))
         self._rescale_velocities(torch.sqrt(new_kT / old_kT), batch)
 
+    @staticmethod
+    def _copy_restart_state(state: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        """Validate and detach the serialized per-system Langevin state."""
+        missing = [key for key in _RESTART_STATE_KEYS if key not in state]
+        if missing:
+            raise ValueError(
+                "Langevin restart state is missing parameter(s): "
+                + ", ".join(missing)
+            )
+
+        copied: dict[str, torch.Tensor] = {}
+        expected_shape: tuple[int, ...] | None = None
+        for key in _RESTART_STATE_KEYS:
+            value = state[key]
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(
+                    f"Langevin restart state {key!r} must be a torch.Tensor"
+                )
+            if value.ndim != 1:
+                raise ValueError(
+                    f"Langevin restart state {key!r} must have shape [M], "
+                    f"got {tuple(value.shape)}"
+                )
+            if expected_shape is None:
+                expected_shape = tuple(value.shape)
+            elif tuple(value.shape) != expected_shape:
+                raise ValueError("Langevin restart parameters must have equal shapes")
+            copied[key] = value.detach().clone()
+        return copied
+
+    def _install_restart_state(
+        self,
+        state: Mapping[str, torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        expected_systems: int,
+    ) -> None:
+        if state["dt"].shape[0] != expected_systems:
+            raise ValueError(
+                "Langevin restart state system count does not match the active batch: "
+                f"state={state['dt'].shape[0]}, batch={expected_systems}"
+            )
+        tensors = {
+            key: value.to(device=device, dtype=dtype).clone()
+            for key, value in state.items()
+        }
+        self._state = _make_state_batch(tensors, device)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return the base state plus the device step counter of the noise stream.
+
+        Graph replays advance ``_step_offset`` on the device without advancing the
+        Python ``step_count``, so the counter is saved on its own
+        (``rng_step_offset``); restoring only ``step_count`` would resume the noise
+        stream at the wrong offset.  Reading it synchronises with the device.
+        """
+        if self.backend in ("torch_reference", "torch_reference.langevin-v1"):
+            out = self._reference_state_dict()
+        else:
+            out = super().state_dict()
+        offset = getattr(self, "_step_offset", None)
+        pending = getattr(self, "_pending_step_offset", None)
+        if pending is not None:  # restored, not yet applied: still the stream position
+            out["rng_step_offset"] = _wrap_int32(pending)
+        elif offset is not None:
+            out["rng_step_offset"] = int(offset.item())
+        return out
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore the base state and the device step counter (``rng_step_offset``).
+
+        Checkpoints without ``rng_step_offset`` (older ones, written when the noise
+        stream was ``random_seed + step_count``) start the counter at the restored
+        ``step_count``, so the resumed stream continues where it left off.
+        """
+        if self.backend in ("torch_reference", "torch_reference.langevin-v1"):
+            self._load_reference_state_dict(state)
+        else:
+            super().load_state_dict(state)
+        if "rng_step_offset" in state:
+            value = int(state["rng_step_offset"])
+        else:
+            value = self.step_count  # restored by super().load_state_dict above
+        if getattr(self, "_step_offset", None) is None:
+            self._pending_step_offset = value  # applied in _init_state
+        else:
+            self._pending_step_offset = None
+            self._step_offset.fill_(_wrap_int32(value))
+
+    def _reference_state_dict(self) -> dict[str, Any]:
+        """Return the minimal integrator state needed to continue a run.
+
+        Batch coordinates, velocities, forces, and model state are owned by
+        the caller and are intentionally not included here.  The returned
+        mapping is an integrator continuation state, not a framework-wide
+        checkpoint.
+        """
+        state: dict[str, Any] = {
+            "version": _RESTART_VERSION,
+            "step_count": self.step_count,
+            "random_seed": self._random_seed,
+        }
+        if hasattr(self, "_state"):
+            state["integrator_state"] = {
+                key: getattr(self._state, key).detach().clone()
+                for key in _RESTART_STATE_KEYS
+            }
+        return state
+
+    def _load_reference_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore a previously saved integrator continuation state."""
+        if not isinstance(state, Mapping):
+            raise TypeError("Langevin restart state must be a mapping")
+        if state.get("version") != _RESTART_VERSION:
+            raise ValueError(
+                f"Unsupported Langevin restart state version: {state.get('version')!r}"
+            )
+
+        try:
+            step_count = operator.index(state["step_count"])
+            random_seed = operator.index(state["random_seed"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError(
+                "Langevin restart state must contain integer step_count and random_seed"
+            ) from exc
+        if step_count < 0:
+            raise ValueError("Langevin restart step_count must be non-negative")
+
+        integrator_state = state.get("integrator_state")
+        copied_state: dict[str, torch.Tensor] | None = None
+        if integrator_state is not None:
+            if not isinstance(integrator_state, Mapping):
+                raise TypeError("Langevin integrator_state must be a mapping")
+            copied_state = self._copy_restart_state(integrator_state)
+
+        self.step_count = step_count
+        self._random_seed = random_seed
+        if copied_state is None:
+            self.__dict__.pop("_pending_restart_state", None)
+        elif hasattr(self, "_state"):
+            self._install_restart_state(
+                copied_state,
+                device=self._state.dt.device,
+                dtype=self._state.dt.dtype,
+                expected_systems=self._state.num_graphs,
+            )
+        else:
+            self._pending_restart_state = copied_state
+
     def _make_new_state(self, n: int, template_batch: Batch) -> Batch:
         dev = template_batch.device
         dtype = template_batch.positions.dtype
@@ -288,6 +430,7 @@ class NVTLangevin(BaseDynamics):
             self._random_seed,
             batch.batch_idx.int(),
             self._step_offset,
+            selection=self._backend_selection,
         )
         # the caller owns the counter; the add is recorded in a captured graph
         self._step_offset.add_(1)
@@ -306,4 +449,5 @@ class NVTLangevin(BaseDynamics):
             batch.atomic_masses,
             self._state.dt,
             batch.batch_idx.int(),
+            selection=self._backend_selection,
         )

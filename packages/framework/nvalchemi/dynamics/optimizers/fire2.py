@@ -47,11 +47,12 @@ import math
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from nvalchemiops.backend import BackendSelection
 
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
 from nvalchemi.dynamics._ops._bridge import _make_state_batch, _to_per_system
 from nvalchemi.dynamics._ops.fire import fire2_step_coord, fire2_step_coord_cell
-from nvalchemi.dynamics._ops.npt_nph import stress_to_cell_force
 from nvalchemi.dynamics.base import BaseDynamics
 
 if TYPE_CHECKING:
@@ -136,6 +137,8 @@ class FIRE2(BaseDynamics):
         A configured convergence hook must use the same ``by_group`` setting.
         Default False. Forwarded through ``**kwargs`` to
         :class:`~nvalchemi.dynamics.base.BaseDynamics`.
+    backend : str | None, optional
+        Backend request for the fixed/variable-cell FIRE2 operation path.
     **kwargs
         Forwarded to :class:`~nvalchemi.dynamics.base.BaseDynamics`.
 
@@ -167,6 +170,7 @@ class FIRE2(BaseDynamics):
         n_steps: int | None = None,
         hooks: list[Hook] | None = None,
         convergence_hook: ConvergenceHook | dict | None = None,
+        backend: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -185,6 +189,8 @@ class FIRE2(BaseDynamics):
         self.tmax = tmax
         self.tmin = tmin
         self.maxstep = maxstep
+        self.backend = backend
+        self._backend_selection: BackendSelection | None = None
 
     def _init_state(self, batch: Batch) -> None:
         M = self._num_update_units(batch)
@@ -194,6 +200,14 @@ class FIRE2(BaseDynamics):
         self._state = _make_state_batch(
             _build_state(M, dt, self.alpha0, dtype, dev),
             dev,
+        )
+        self._backend_selection = resolve_compute_backend(
+            self.backend,
+            operation="fire2",
+            device=batch.positions.device,
+            dtype=batch.positions.dtype,
+            gradient_order=1,
+            features={"fixed_cell"},
         )
 
     def _make_new_state(self, n: int, template_batch: Batch) -> Batch:
@@ -235,6 +249,7 @@ class FIRE2(BaseDynamics):
             tmax=self.tmax,
             tmin=self.tmin,
             maxstep=self.maxstep,
+            selection=self._backend_selection,
         )
 
     def post_update(self, batch: Batch) -> None:
@@ -280,6 +295,8 @@ class FIRE2VariableCell(BaseDynamics):
         Multiplier on the atom count normalizing stress-derived cell forces;
         raise it to move the cell less per step.  Read every step.
         Default 1.0.
+    backend : str | None, optional
+        Backend request for the variable-cell FIRE2 operation path.
     **kwargs
         Forwarded to :class:`~nvalchemi.dynamics.base.BaseDynamics`.
 
@@ -313,6 +330,7 @@ class FIRE2VariableCell(BaseDynamics):
         convergence_hook: ConvergenceHook | dict | None = None,
         *,
         cell_force_scale: float = 1.0,
+        backend: str | None = None,
         **kwargs: Any,
     ) -> None:
         if not math.isfinite(cell_force_scale) or cell_force_scale <= 0:
@@ -341,6 +359,8 @@ class FIRE2VariableCell(BaseDynamics):
                 "degrees of freedom remain graph-level."
             )
         self.cell_force_scale = cell_force_scale
+        self.backend = backend
+        self._backend_selection: BackendSelection | None = None
 
     def _init_state(self, batch: Batch) -> None:
         M = batch.num_graphs
@@ -351,8 +371,39 @@ class FIRE2VariableCell(BaseDynamics):
             _build_state(M, dt, self.alpha0, dtype, dev, with_cell=True),
             dev,
         )
+        self._backend_selection = resolve_compute_backend(
+            self.backend,
+            operation="fire2",
+            device=batch.positions.device,
+            dtype=batch.positions.dtype,
+            gradient_order=0,
+            features={"variable_cell"},
+        )
+        self._stress_selection = resolve_compute_backend(
+            self._backend_selection.family,
+            operation="stress_to_cell_force",
+            device=dev,
+            dtype=dtype,
+            gradient_order=2,
+            features={"row_cell"},
+        )
+        self._cell_tools_selection = resolve_compute_backend(
+            self._backend_selection.family,
+            operation="cell_tools",
+            device=dev,
+            dtype=dtype,
+            gradient_order=0,
+            features={"row_cell"},
+        )
 
     def _make_new_state(self, n: int, template_batch: Batch) -> Batch:
+        # Vector arrivals have no source-to-parameter mapping in the pinned API.
+        for name in ("_dt_init",):
+            value = getattr(self, name)
+            if isinstance(value, torch.Tensor) and value.numel() != 1:
+                raise ValueError(
+                    "Variable-cell refill requires scalar constructor parameters"
+                )
         dev = template_batch.device
         dtype = template_batch.positions.dtype
         dt = _to_per_system(self._dt_init, n, dev, dtype)
@@ -370,10 +421,18 @@ class FIRE2VariableCell(BaseDynamics):
             Current batch; *positions*, *velocities*, and *cell*
             updated in-place.
         """
+        # The stress selection is frozen at initialization, like the step.
+        from nvalchemi.dynamics._ops.npt_nph import stress_to_cell_force
+
         volumes = torch.linalg.det(batch.cell).abs()
         # batch.stress is tensile-positive Cauchy stress -W/V (eV/A^3).
         stress_sigma = batch.stress
-        cell_force = stress_to_cell_force(stress_sigma, batch.cell, volumes)
+        cell_force = stress_to_cell_force(
+            stress_sigma,
+            batch.cell,
+            volumes,
+            selection=self._stress_selection,
+        )
         fire2_step_coord_cell(
             batch.positions.detach(),
             batch.velocities,
@@ -397,6 +456,7 @@ class FIRE2VariableCell(BaseDynamics):
             tmin=self.tmin,
             maxstep=self.maxstep,
             cell_force_scale=self.cell_force_scale,
+            selection=self._backend_selection,
         )
 
     def post_update(self, batch: Batch) -> None:
