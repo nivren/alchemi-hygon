@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S3.3 隔离分支
+
+显式 torch_reference 已接通 compute_neighbors 和 NeighborListHook 的 dense、cell_list 策略。周期半表使用 cell_list。Ops 0.6.0 的位移方向与旧版相反。下游消费向量的力和能量代码接入时需重新核对符号。单卡验证范围见[报告](../reports/upstream-s33-2026-12.md)。
+
 ## 2026-12-28 · S3.2 隔离分支
 
 Ops 已恢复后端注册和执行器加载，Framework 通过显式 storage_backend("torch_reference") 使用 Torch 存储。S3.1 的三个分组失败用例在该上下文下均通过 CPU 与 HCU4 回归。默认请求仍走上游 Warp。邻居构图和动力学执行器待迁移。见[验收报告](../reports/upstream-s32-2026-12.md)。

@@ -62,6 +62,39 @@
     "release_stage": "S3.2 Candidate",
     "class": "B"
   },
+  "candidate_neighbors": {
+    "id": "S33-NEIGHBOR-001",
+    "scenario": "One-shot and cached explicit Torch neighbor lists",
+    "upstream": {
+      "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+      "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+    },
+    "symbols": [
+      "nvalchemiops.dispatch.dispatch_neighbor_list",
+      "nvalchemi.neighbors.compute_neighbors",
+      "nvalchemi.hooks.NeighborListHook"
+    ],
+    "contract": "docs/S33_NEIGHBOR_CONTRACT.md",
+    "dependencies": "candidate Torch 2.13",
+    "backend": "torch_reference dense and cell_list",
+    "gradient": "Discrete topology. Cell list vectors and distances up to order two for tested geometry.",
+    "status": "implemented",
+    "tests": [
+      "packages/framework/test/compatibility/test_neighbor_dispatch.py",
+      "packages/ops/test/torch/test_torch_reference_cell_list.py",
+      "packages/ops/test/torch/test_torch_reference_backend.py",
+      "packages/framework/test/hooks/test_neighbor_list_torch_reference.py",
+      "packages/framework/test/models/test_neighbors_torch_reference.py"
+    ],
+    "verification": {
+      "dcu_status": "partial",
+      "scope": "BW1000 single device eager periodic fixtures",
+      "evidence": "reports/upstream-s33-2026-12.md"
+    },
+    "limitations": "Periodic half via cell_list only. Prepared state, callbacks, dual cutoff and compile deferred.",
+    "release_stage": "S3.3 Candidate",
+    "class": "B"
+  },
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

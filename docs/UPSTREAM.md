@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-095 S3.3 Torch 邻居参考
+
+以 9ee1a1a 的 Dense、Cell List、分层构建与查询、Hook 容量管理为迁移输入。对照 Ops 0.6.0 的 torch/neighbors/_autograd.py 和 test/neighbors/bindings/torch/test_neighborlist.py 调整位移方向、COO 指针与几何返回。保留 Framework 0.4.0 的 Batch.set_level、ON_ADMISSION 与默认 Warp 分支。后续升级时按[契约](S33_NEIGHBOR_CONTRACT.md)和[报告](../reports/upstream-s33-2026-12.md)复验。
+
 ## 2026-12-28 · LP-094 S3.2 注册表和 Torch 存储
 
 在 LP-093 上从 9ee1a1a 恢复 Ops 实现元数据、注册、选择与执行器加载。候选目录仅登记上游默认路径和 torch_reference.storage-v1。按 0.4.0 的指针、分组、字段和边偏移规则重接存储。后续上游提供等效功能时按[存储契约](S32_STORAGE_CONTRACT.md)及[回归报告](../reports/upstream-s32-2026-12.md)逐项复核。
