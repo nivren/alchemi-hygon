@@ -1,6 +1,6 @@
 # alchemi-hygon
 
-> **S3.1 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成[可选依赖导入隔离](reports/upstream-s31-2026-12.md)。
+> **S3.2 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成[后端注册和显式 Torch 存储适配](reports/upstream-s32-2026-12.md)。
 > 运行原有 DCU 示例请使用本地 develop 的 9ee1a1a。下文的安装和能力记录适用于旧基线。
 > [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
 

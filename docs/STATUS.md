@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S3.2 隔离分支
+
+Ops 已恢复后端注册和执行器加载，Framework 通过显式 storage_backend("torch_reference") 使用 Torch 存储。S3.1 的三个分组失败用例在该上下文下均通过 CPU 与 HCU4 回归。默认请求仍走上游 Warp。邻居构图和动力学执行器待迁移。见[验收报告](../reports/upstream-s32-2026-12.md)。
+
 ## 2026-12-27 · S3.1 隔离分支
 
 无 Warp 和 PhysicsNeMo 时已可导入 Batch、Dynamics 公开类型、MACEWrapper 和训练策略。

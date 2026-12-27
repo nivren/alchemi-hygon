@@ -1,8 +1,7 @@
 # 项目背景、兼容性契约与当前交接
 
-> [S3.1 交接](../reports/upstream-s31-2026-12.md)已隔离可选依赖，候选包仍缺海光执行后端。
-> 以下后端语义和能力范围用于恢复 9ee1a1a 的回归。接续工作按[迁移表](../reports/upstream-s2-2026-12.md)
-> 优先恢复 Batch 与 LevelStorage 的显式 Torch 路径。禁止将旧验证结果直接用于新包。
+> [S3.2 交接](../reports/upstream-s32-2026-12.md)已恢复注册机制与显式 Torch 存储。
+> 按[迁移表](../reports/upstream-s2-2026-12.md)接续 Torch 邻居参考路径。下文旧基线证据仅用于规划回归。
 
 更新时间：2026-11-29。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
 [更早交接记录](history/PROJECT_HANDOFF.md)。当前支持范围以
