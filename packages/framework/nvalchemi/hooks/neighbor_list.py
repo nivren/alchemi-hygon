@@ -58,10 +58,16 @@ cell dimension throughout the run.
 
 from __future__ import annotations
 
+import math
 from enum import Enum
 from importlib.util import find_spec
 
 import torch
+from nvalchemiops.backend import BackendSelection, validate_backend_name
+from nvalchemiops.dispatch import dispatch_neighbor_list
+from nvalchemiops.torch_reference import NeighborOverflowError
+
+from nvalchemi._backend import resolve_neighbor_list_backend
 from nvalchemi.data import Batch
 from nvalchemi.hooks._context import HookContext
 from nvalchemi.models.base import NeighborConfig, NeighborListFormat
@@ -175,6 +181,9 @@ class NeighborListHook:
         Explicit ``nvalchemiops`` neighbor-list method to use.  When ``None``
         (default), the hook selects an appropriate method from the batch shape
         and periodic-cell metadata.
+    backend : str | None, optional
+        Use "torch_reference" with "dense" (default) or "cell_list".
+        None keeps upstream Warp dispatch.
     """
 
     # ``_runs_on_stage`` adds ON_ADMISSION to ``stage``; the hook registry
@@ -188,8 +197,13 @@ class NeighborListHook:
         max_neighbors: int | None = None,
         stage: Enum | None = None,
         method: str | None = None,
+        backend: str | None = None,
     ) -> None:
-        if not _HAS_WARP:
+        validate_backend_name(backend)
+        if not math.isfinite(skin) or skin < 0:
+            raise ValueError("skin must be non-negative and finite")
+        self.backend = backend
+        if backend in (None, "warp") and not _HAS_WARP:
             raise ModuleNotFoundError("NeighborListHook requires warp-lang", name="warp")
         self.config = config
         self.skin = skin
@@ -202,6 +216,14 @@ class NeighborListHook:
         # Skin-buffer state: populated after the first build.
         self._ref_positions: torch.Tensor | None = None
         self._rebuild_flags: torch.Tensor | None = None
+
+        self._ref_cell: torch.Tensor | None = None
+        self._ref_pbc: torch.Tensor | None = None
+        self._ref_batch_idx: torch.Tensor | None = None
+        self._ref_batch_ptr: torch.Tensor | None = None
+        self._ref_system_ids: torch.Tensor | None = None
+        self._ref_cache_key: tuple[BackendSelection, float, float] | None = None
+        self._max_neighbors = None
 
         # Neighbor Matrix state: populated after the first build.
         self._neighbor_matrix: torch.Tensor | None = None
@@ -250,6 +272,23 @@ class NeighborListHook:
             self._reset_for_new_membership()
             if stage is not self.stage:
                 return
+        pbc = getattr(ctx.batch, "pbc", None)
+        if pbc is not None and not bool(pbc.any()):
+            pbc = None
+        selection = resolve_neighbor_list_backend(
+            self.backend,
+            device=ctx.batch.positions.device,
+            dtype=ctx.batch.positions.dtype,
+            periodic=pbc is not None,
+            half_list=self.config.half_list,
+            matrix_output=self.config.format == NeighborListFormat.MATRIX,
+            method=self.method,
+        )
+        if selection.family != "warp":
+            self._rebuild_reference(ctx.batch, selection=selection)
+            return
+
+        self._ref_cache_key = None
         self._build(ctx)
 
     @torch.compile(fullgraph=False, mode="max-autotune-no-cudagraphs")
@@ -288,6 +327,409 @@ class NeighborListHook:
         """
         self._alloc_N = None
         self._alloc_B = None
+        self._ref_cache_key = None
+        self._neighbor_matrix = None
+        self._ref_positions = None
+
+    @torch.compiler.disable
+    def _rebuild_reference(
+        self, batch: Batch, *, selection: BackendSelection
+    ) -> None:
+        """Build or refresh cached neighbors for a Warp-independent backend."""
+        pbc = getattr(batch, "pbc", None)
+        cell = getattr(batch, "cell", None)
+        if pbc is not None and not bool(pbc.any()):
+            pbc = None
+            cell = None
+
+        system_ids = (
+            getattr(batch, "system_id", None) if self.skin > 0.0 else None
+        )
+        if system_ids is not None:
+            system_ids = system_ids.reshape(batch.num_graphs)
+        cache_key = (selection, self.config.cutoff, self.skin)
+        if self.skin > 0.0 and self._ref_cache_key == cache_key:
+            rebuild_flags = self._reference_rebuild_flags(
+                batch, cell=cell, pbc=pbc, system_ids=system_ids
+            )
+            if rebuild_flags is not None:
+                if bool(torch.any(rebuild_flags)):
+                    self._rebuild_reference_systems(
+                        batch,
+                        cell=cell,
+                        pbc=pbc,
+                        rebuild_flags=rebuild_flags,
+                        selection=selection,
+                    )
+                self._write_reference_cache(batch)
+                return
+
+        shape_changed = (
+            self._neighbor_matrix is None
+            or self._neighbor_matrix.shape[0] != batch.num_nodes
+        )
+        capacity = self._max_neighbors_override if shape_changed else self._max_neighbors
+        result, capacity = self._dispatch_reference(
+            positions=batch.positions,
+            cutoff=self.config.cutoff + self.skin,
+            cell=cell,
+            pbc=pbc,
+            batch_idx=batch.batch_idx,
+            batch_ptr=batch.batch_ptr,
+            fill_value=batch.num_nodes,
+            capacity=capacity,
+            selection=selection,
+        )
+        neighbor_matrix, num_neighbors, neighbor_matrix_shifts = self._unpack_reference_result(
+            result, pbc=pbc
+        )
+        self._ref_cache_key = None
+        self._max_neighbors = capacity
+        self._neighbor_matrix = neighbor_matrix
+        self._num_neighbors = num_neighbors
+        self._neighbor_matrix_shifts = neighbor_matrix_shifts
+        self._shrink_reference_capacity(batch.num_nodes, pbc=pbc)
+        if self.skin > 0.0:
+            self._ref_positions = batch.positions.detach().clone()
+            self._ref_cell = None if cell is None else cell.detach().clone()
+            self._ref_pbc = None if pbc is None else pbc.detach().clone()
+            self._ref_batch_idx = batch.batch_idx.detach().clone()
+            self._ref_batch_ptr = batch.batch_ptr.detach().clone()
+            self._ref_system_ids = None if system_ids is None else system_ids.clone()
+        self._ref_cache_key = cache_key if self.skin > 0.0 else None
+        _write_neighbor_data_to_batch(
+            batch=batch,
+            neighbor_matrix=neighbor_matrix,
+            num_neighbors=num_neighbors,
+            neighbor_matrix_shifts=neighbor_matrix_shifts,
+            format=self.config.format,
+            cutoff=self.config.cutoff,
+            backend=self.backend,
+        )
+
+    @staticmethod
+    def _round_reference_k(value: int) -> int:
+        """Round a staging K dimension up to the 16-entry alignment."""
+        if value <= 0:
+            return 0
+        return ((value + 15) // 16) * 16
+
+    @staticmethod
+    def _unpack_reference_result(
+        result: tuple[torch.Tensor, ...], *, pbc: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if pbc is None:
+            neighbor_matrix, num_neighbors = result
+            return neighbor_matrix, num_neighbors, None
+        neighbor_matrix, num_neighbors, neighbor_matrix_shifts = result
+        return neighbor_matrix, num_neighbors, neighbor_matrix_shifts
+
+    @staticmethod
+    def _pad_reference_result(
+        result: tuple[torch.Tensor, ...],
+        *,
+        pbc: torch.Tensor | None,
+        capacity: int,
+        fill_value: int,
+    ) -> tuple[torch.Tensor, ...]:
+        """Resize padding to staging capacity without discarding active neighbors."""
+        matrix, counts, shifts = NeighborListHook._unpack_reference_result(
+            result, pbc=pbc
+        )
+        if bool(torch.any(counts > capacity)):
+            raise NeighborOverflowError("staging capacity is smaller than an active neighbor row")
+        if matrix.shape[1] == capacity:
+            return result
+        padded = torch.full(
+            (matrix.shape[0], capacity),
+            fill_value,
+            dtype=matrix.dtype,
+            device=matrix.device,
+        )
+        copy_width = min(matrix.shape[1], capacity)
+        if copy_width > 0:
+            padded[:, :copy_width].copy_(matrix[:, :copy_width])
+        if pbc is None:
+            return padded, counts
+        padded_shifts = torch.zeros(
+            matrix.shape[0], capacity, 3, dtype=shifts.dtype, device=shifts.device
+        )
+        if copy_width > 0:
+            padded_shifts[:, :copy_width].copy_(shifts[:, :copy_width])
+        return padded, counts, padded_shifts
+
+    def _reference_growth_capacity(self, actual: int, current: int) -> int:
+        """Return the aligned capacity required by the reference grow contract."""
+        new_capacity = self._round_reference_k(int(actual * 1.5))
+        if new_capacity <= current:
+            new_capacity = self._round_reference_k(current + 1)
+        if self._max_neighbors_override is not None:
+            new_capacity = max(new_capacity, self._max_neighbors_override)
+        return new_capacity
+
+    @torch.compiler.disable
+    def _dispatch_reference(
+        self,
+        *,
+        positions: torch.Tensor,
+        cutoff: float,
+        cell: torch.Tensor | None,
+        pbc: torch.Tensor | None,
+        batch_idx: torch.Tensor | None,
+        batch_ptr: torch.Tensor | None,
+        fill_value: int,
+        capacity: int | None,
+        selection: BackendSelection,
+    ) -> tuple[tuple[torch.Tensor, ...], int]:
+        """Dispatch reference neighbors with staging grow-and-retry semantics."""
+
+        def run(limit: int | None) -> tuple[torch.Tensor, ...]:
+            return dispatch_neighbor_list(
+                positions=positions,
+                cutoff=cutoff,
+                cell=cell,
+                pbc=pbc,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                max_neighbors=limit,
+                half_fill=self.config.half_list,
+                fill_value=fill_value,
+                selection=selection,
+            )
+
+        if capacity is None:
+            result = run(None)
+            _, counts, _ = self._unpack_reference_result(result, pbc=pbc)
+            actual = int(counts.max().item()) if counts.numel() else 0
+            capacity = self._round_reference_k(actual)
+            if actual > 0 and actual >= capacity:
+                capacity = self._reference_growth_capacity(actual, capacity)
+            return (
+                self._pad_reference_result(
+                    result,
+                    pbc=pbc,
+                    capacity=capacity,
+                    fill_value=fill_value,
+                ),
+                capacity,
+            )
+
+        try:
+            result = run(capacity)
+        except NeighborOverflowError:
+            discovered = run(None)
+            _, counts, _ = self._unpack_reference_result(discovered, pbc=pbc)
+            actual = int(counts.max().item()) if counts.numel() else 0
+            if actual <= capacity:
+                raise
+            capacity = self._reference_growth_capacity(actual, capacity)
+            result = run(capacity)
+            return result, capacity
+
+        _, counts, _ = self._unpack_reference_result(result, pbc=pbc)
+        actual = int(counts.max().item()) if counts.numel() else 0
+        if actual > 0 and actual >= capacity:
+            capacity = self._reference_growth_capacity(actual, capacity)
+            result = run(capacity)
+        return result, capacity
+
+    @torch.compiler.disable
+    def _resize_reference_k(
+        self, N: int, capacity: int, *, pbc: torch.Tensor | None
+    ) -> None:
+        """Resize the reference staging matrix while preserving cached systems."""
+        if self._neighbor_matrix is None or self._num_neighbors is None:
+            self._max_neighbors = capacity
+            return
+        old_capacity = self._neighbor_matrix.shape[1]
+        if old_capacity == capacity:
+            self._max_neighbors = capacity
+            return
+        fill_value = N
+        matrix = torch.full(
+            (N, capacity),
+            fill_value,
+            dtype=self._neighbor_matrix.dtype,
+            device=self._neighbor_matrix.device,
+        )
+        copy_width = min(old_capacity, capacity)
+        if copy_width > 0:
+            matrix[:, :copy_width].copy_(self._neighbor_matrix[:, :copy_width])
+        shifts = None
+        if pbc is not None:
+            shifts = torch.zeros(
+                N, capacity, 3, dtype=torch.int32, device=matrix.device
+            )
+            if self._neighbor_matrix_shifts is not None and copy_width > 0:
+                shifts[:, :copy_width].copy_(
+                    self._neighbor_matrix_shifts[:, :copy_width]
+                )
+        col_range = torch.arange(capacity, dtype=torch.int32, device=matrix.device)
+        self._neighbor_matrix = matrix
+        self._neighbor_matrix_shifts = shifts
+        self._col_range = col_range
+        self._max_neighbors = capacity
+
+    @torch.compiler.disable
+    def _shrink_reference_capacity(
+        self, N: int, *, pbc: torch.Tensor | None
+    ) -> None:
+        """Trim an idle reference staging matrix without rerunning neighbors."""
+        if self._max_neighbors is None or self._num_neighbors is None:
+            return
+        actual = int(self._num_neighbors.max().item()) if self._num_neighbors.numel() else 0
+        if actual <= 0 or actual >= 0.5 * self._max_neighbors:
+            return
+        new_capacity = self._round_reference_k(actual * 2)
+        if self._max_neighbors_override is not None:
+            new_capacity = max(new_capacity, self._max_neighbors_override)
+        if new_capacity < self._max_neighbors:
+            self._resize_reference_k(N, new_capacity, pbc=pbc)
+
+    def _write_reference_cache(self, batch: Batch) -> None:
+        if self._neighbor_matrix is None or self._num_neighbors is None:
+            raise RuntimeError("reference neighbor cache is incomplete")
+        _write_neighbor_data_to_batch(
+            batch=batch,
+            neighbor_matrix=self._neighbor_matrix,
+            num_neighbors=self._num_neighbors,
+            neighbor_matrix_shifts=self._neighbor_matrix_shifts,
+            format=self.config.format,
+            cutoff=self.config.cutoff,
+            backend=self.backend,
+        )
+
+    @torch.compiler.disable
+    def _rebuild_reference_systems(
+        self,
+        batch: Batch,
+        *,
+        cell: torch.Tensor | None,
+        pbc: torch.Tensor | None,
+        rebuild_flags: torch.Tensor,
+        selection: BackendSelection,
+    ) -> None:
+        """Refresh only systems whose reference skin has become stale.
+
+        This is deliberately an eager Torch reference implementation.  It
+        keeps the global matrix/index contract while rebuilding each changed
+        system with local indices and then restoring the batch offset.  The
+        optimized Warp path retains its own preallocated per-system rebuild
+        kernel; this method does not claim cell-list performance or dynamic
+        capacity growth.
+        """
+        if self._neighbor_matrix is None or self._num_neighbors is None:
+            raise RuntimeError("reference neighbor cache is incomplete")
+        capacity = self._max_neighbors
+        if capacity is None:
+            capacity = self._neighbor_matrix.shape[1]
+        fill_value = batch.num_nodes
+        systems = torch.nonzero(rebuild_flags, as_tuple=False).flatten().tolist()
+        while True:
+            pending: list[tuple[int, tuple[torch.Tensor, ...]]] = []
+            grew = False
+            for system in systems:
+                start = int(batch.batch_ptr[system].item())
+                end = int(batch.batch_ptr[system + 1].item())
+                local_cell = None if cell is None else cell[system]
+                local_pbc = None if pbc is None else pbc[system]
+                result, new_capacity = self._dispatch_reference(
+                    positions=batch.positions[start:end],
+                    cutoff=self.config.cutoff + self.skin,
+                    cell=local_cell,
+                    pbc=local_pbc,
+                    batch_idx=None,
+                    batch_ptr=None,
+                    fill_value=fill_value,
+                    capacity=capacity,
+                    selection=selection,
+                )
+                if new_capacity != capacity:
+                    self._resize_reference_k(batch.num_nodes, new_capacity, pbc=pbc)
+                    capacity = new_capacity
+                    grew = True
+                    break
+                pending.append((system, result))
+            if grew:
+                continue
+
+            for system, result in pending:
+                start = int(batch.batch_ptr[system].item())
+                end = int(batch.batch_ptr[system + 1].item())
+                local_pbc = None if pbc is None else pbc[system]
+                local_matrix, local_counts, local_shifts = self._unpack_reference_result(
+                    result, pbc=local_pbc
+                )
+                active = torch.arange(capacity, device=batch.device).unsqueeze(0)
+                active = active < local_counts.to(torch.long).unsqueeze(1)
+                global_matrix = local_matrix.clone()
+                global_matrix[active] += start
+                self._neighbor_matrix[start:end].copy_(global_matrix)
+                self._num_neighbors[start:end].copy_(local_counts)
+                if self._neighbor_matrix_shifts is not None:
+                    if local_shifts is None:
+                        self._neighbor_matrix_shifts[start:end].zero_()
+                    else:
+                        self._neighbor_matrix_shifts[start:end].copy_(local_shifts)
+
+                with torch.no_grad():
+                    if self._ref_system_ids is not None:
+                        self._ref_system_ids[system].copy_(batch.system_id.reshape(-1)[system])
+                    self._ref_positions[start:end].copy_(batch.positions[start:end])
+                    if self._ref_cell is not None and cell is not None:
+                        self._ref_cell[system].copy_(cell[system])
+                    if self._ref_pbc is not None and pbc is not None:
+                        self._ref_pbc[system].copy_(pbc[system])
+            break
+
+        self._shrink_reference_capacity(batch.num_nodes, pbc=pbc)
+
+    @torch.no_grad()
+    def _reference_rebuild_flags(
+        self,
+        batch: Batch,
+        *,
+        cell: torch.Tensor | None,
+        pbc: torch.Tensor | None,
+        system_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Return per-system stale flags, or ``None`` when a full rebuild is needed."""
+        if self._ref_positions is None or self._neighbor_matrix is None:
+            return None
+        if self._ref_positions.shape != batch.positions.shape:
+            return None
+        if (
+            self._ref_positions.device != batch.positions.device
+            or self._ref_positions.dtype != batch.positions.dtype
+        ):
+            return None
+        if self._ref_batch_idx is None or not torch.equal(
+            self._ref_batch_idx, batch.batch_idx
+        ):
+            return None
+        if self._ref_batch_ptr is None or not torch.equal(
+            self._ref_batch_ptr, batch.batch_ptr
+        ):
+            return None
+        if (self._ref_cell is None) != (cell is None) or (self._ref_pbc is None) != (
+            pbc is None
+        ):
+            return None
+        if (self._ref_system_ids is None) != (system_ids is None):
+            return None
+        displacement = batch.positions - self._ref_positions
+        moved = displacement.square().sum(dim=1) > (self.skin / 2.0) ** 2
+        moved_counts = batch.batch_idx.new_zeros(batch.num_graphs, dtype=torch.int32)
+        moved_counts.index_add_(0, batch.batch_idx.long(), moved.to(torch.int32))
+        rebuild_flags = moved_counts != 0
+        if cell is not None and self._ref_cell is not None:
+            rebuild_flags |= torch.any(self._ref_cell != cell, dim=(1, 2))
+        if pbc is not None and self._ref_pbc is not None:
+            rebuild_flags |= torch.any(self._ref_pbc != pbc, dim=1)
+        if system_ids is not None and self._ref_system_ids is not None:
+            rebuild_flags |= self._ref_system_ids != system_ids
+        return rebuild_flags
+
 
     @torch.compiler.disable
     def _init_ref_positions(self, positions: torch.Tensor) -> None:

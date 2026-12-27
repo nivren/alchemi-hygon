@@ -1123,6 +1123,8 @@ class BaseModelMixin(abc.ABC):
         self,
         max_neighbors: int | None = None,
         neighbor_list_method: str | None = None,
+        *,
+        backend: str | None = None,
     ) -> list:
         """Return a list of :class:`~nvalchemi.hooks.NeighborListHook` instances
         for this model's neighbor configuration.
@@ -1138,6 +1140,8 @@ class BaseModelMixin(abc.ABC):
         neighbor_list_method : str | None, optional
             Explicit ``nvalchemiops`` neighbor-list method to use.  When
             ``None`` (default), the hook selects an appropriate method.
+        backend : str | None, optional
+            Forward the explicit neighbor backend to NeighborListHook.
         """
         from nvalchemi.dynamics.base import DynamicsStage  # noqa: PLC0415
         from nvalchemi.hooks import NeighborListHook  # noqa: PLC0415
@@ -1151,6 +1155,7 @@ class BaseModelMixin(abc.ABC):
                 skin=nc.skin,
                 max_neighbors=max_neighbors,
                 method=neighbor_list_method,
+                backend=backend,
                 stage=DynamicsStage.BEFORE_COMPUTE,
             )
         ]
