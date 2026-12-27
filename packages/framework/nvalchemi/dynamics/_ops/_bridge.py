@@ -25,7 +25,6 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, nullcontext
 
 import torch
-import warp as wp
 
 from nvalchemi.data import Batch
 from nvalchemi.data.batch import _BUILTIN_LEVELS
@@ -219,6 +218,8 @@ def _vec_type(dtype: torch.dtype) -> type:
     type
         The corresponding Warp 3-vector type.
     """
+    import warp as wp
+
     return wp.vec3d if dtype == torch.float64 else wp.vec3f
 
 
@@ -235,6 +236,8 @@ def _mat_type(dtype: torch.dtype) -> type:
     type
         The corresponding Warp :math:`3 \times 3` matrix type.
     """
+    import warp as wp
+
     return wp.mat33d if dtype == torch.float64 else wp.mat33f
 
 
@@ -251,6 +254,8 @@ def _scalar_type(dtype: torch.dtype) -> type:
     type
         The corresponding Warp scalar type.
     """
+    import warp as wp
+
     return wp.float64 if dtype == torch.float64 else wp.float32
 
 
@@ -267,6 +272,8 @@ def _warp_launch_scope(device: torch.device) -> AbstractContextManager:
     """
     if device.type != "cuda":
         return nullcontext()
+
+    import warp as wp
 
     torch_stream = torch.cuda.current_stream(device)
     warp_stream = wp.get_stream(str(device))

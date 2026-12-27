@@ -47,19 +47,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.optimizers.fire import (
-    fire_step as _fire_step,
-)
-from nvalchemiops.dynamics.optimizers.fire import (
-    fire_update as _fire_update,
-)
-from nvalchemiops.torch.fire2 import (
-    fire2_step_coord as _fire2_coord,
-)
-from nvalchemiops.torch.fire2 import (
-    fire2_step_coord_cell as _fire2_coord_cell,
-)
 
 from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
@@ -112,6 +99,9 @@ def _fire_step_op(
     batch_idx: torch.Tensor,
     compute_reductions: bool = True,
 ) -> None:
+    import warp as wp
+    from nvalchemiops.dynamics.optimizers.fire import fire_step as _fire_step
+
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -190,6 +180,9 @@ def _fire_update_op(
     batch_idx: torch.Tensor,
     compute_reductions: bool = True,
 ) -> None:
+    import warp as wp
+    from nvalchemiops.dynamics.optimizers.fire import fire_update as _fire_update
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -462,6 +455,18 @@ def fire_update(
 # ---------------------------------------------------------------------------
 # FIRE2 — delegates to nvalchemiops.torch.fire2 (PyTorch-native, no warp)
 # ---------------------------------------------------------------------------
+
+
+def _fire2_coord_cell(*args, **kwargs):
+    from nvalchemiops.torch.fire2 import fire2_step_coord_cell
+
+    return fire2_step_coord_cell(*args, **kwargs)
+
+
+def _fire2_coord(*args, **kwargs):
+    from nvalchemiops.torch.fire2 import fire2_step_coord
+
+    return fire2_step_coord(*args, **kwargs)
 
 
 def fire2_step_coord(

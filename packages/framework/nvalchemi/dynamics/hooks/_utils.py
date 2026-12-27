@@ -33,15 +33,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-import warp as wp
 from jaxtyping import Float
-from nvalchemiops.dynamics.utils import compute_kinetic_energy
-from nvalchemiops.segment_ops import (
-    segmented_max,
-    segmented_mean,
-    segmented_min,
-    segmented_sum,
-)
 
 # ``nvalchemi.dynamics._units`` defines the constant; re-exported for importers.
 from nvalchemi.dynamics._units import KB_EV
@@ -64,6 +56,9 @@ ScatterReduce = Literal["amax", "sum", "amin", "mean"]
 def _segmented_sum(
     values: torch.Tensor, idx: torch.Tensor, num_segments: int
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.segment_ops import segmented_sum
+
     out = torch.zeros(num_segments, device=values.device, dtype=values.dtype)
     segmented_sum(
         wp.from_torch(values.contiguous()),
@@ -82,6 +77,9 @@ def _(values: torch.Tensor, idx: torch.Tensor, num_segments: int) -> torch.Tenso
 def _segmented_max(
     values: torch.Tensor, idx: torch.Tensor, num_segments: int
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.segment_ops import segmented_max
+
     out = torch.full(
         (num_segments,), float("-inf"), device=values.device, dtype=values.dtype
     )
@@ -102,6 +100,9 @@ def _(values: torch.Tensor, idx: torch.Tensor, num_segments: int) -> torch.Tenso
 def _segmented_min(
     values: torch.Tensor, idx: torch.Tensor, num_segments: int
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.segment_ops import segmented_min
+
     out = torch.full(
         (num_segments,), float("inf"), device=values.device, dtype=values.dtype
     )
@@ -122,6 +123,9 @@ def _(values: torch.Tensor, idx: torch.Tensor, num_segments: int) -> torch.Tenso
 def _segmented_mean(
     values: torch.Tensor, idx: torch.Tensor, num_segments: int
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.segment_ops import segmented_mean
+
     sums = torch.zeros(num_segments, device=values.device, dtype=values.dtype)
     counts = torch.zeros(num_segments, device=values.device, dtype=torch.int32)
     out = torch.zeros(num_segments, device=values.device, dtype=values.dtype)
@@ -147,6 +151,9 @@ def _compute_ke(
     batch_idx: torch.Tensor,
     num_graphs: int,
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.dynamics.utils import compute_kinetic_energy
+
     ke = torch.zeros(num_graphs, device=velocities.device, dtype=velocities.dtype)
     vec_dtype = wp.vec3d if velocities.dtype == torch.float64 else wp.vec3f
     compute_kinetic_energy(

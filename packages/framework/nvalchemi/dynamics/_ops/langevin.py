@@ -42,13 +42,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.integrators import (
-    langevin_baoab_finalize as _lang_finalize,
-)
-from nvalchemiops.dynamics.integrators import (
-    langevin_baoab_half_step as _lang_half,
-)
 
 from nvalchemi.dynamics._ops._bridge import (
     _scalar_type,
@@ -111,6 +104,9 @@ def langevin_half_step(
         in a CUDA graph makes every replay draw fresh noise, where a Python
         ``int`` seed is baked into the captured launch.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import langevin_baoab_half_step as _lang_half
+
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -178,6 +174,9 @@ def langevin_finalize(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import langevin_baoab_finalize as _lang_finalize
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)

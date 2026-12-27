@@ -161,3 +161,14 @@ class OptionalDependency(Enum):
             return obj(*args, **kwargs)
 
         return wrapper
+
+
+def resolve_export(namespace: dict[str, Any], exports: dict[str, str], name: str) -> Any:
+    """Import the requested public symbol only, caching successful resolutions."""
+    module_name = exports.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {namespace['__name__']!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = module if module_name == f"{namespace['__name__']}.{name}" else getattr(module, name)
+    namespace[name] = value
+    return value

@@ -59,51 +59,55 @@ cell dimension throughout the run.
 from __future__ import annotations
 
 from enum import Enum
+from importlib.util import find_spec
 
 import torch
-from nvalchemiops.neighbors.base_dispatch import (
-    DEFAULT_BATCH_MAX_NBINS,
-    DEFAULT_SINGLE_MAX_NBINS,
-    neighbor_list_strategy_run_args,
-)
-from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
-from nvalchemiops.torch.neighbors import neighbor_list, suggest_neighbor_list_method
-from nvalchemiops.torch.neighbors.rebuild_detection import (
-    batch_neighbor_list_needs_rebuild,
-)
-
-try:
-    from nvalchemiops.torch.neighbors.batch_cell_list import (
-        estimate_batch_cell_list_sizes,
-    )
-except ImportError:
-    estimate_batch_cell_list_sizes = None
-
-try:
-    from nvalchemiops.torch.neighbors.batch_cluster_tile import (
-        allocate_batch_cluster_tile_list,
-        estimate_batch_cluster_tile_segments,
-        estimate_batch_max_tiles_per_group,
-    )
-except ImportError:
-    allocate_batch_cluster_tile_list = None
-    estimate_batch_cluster_tile_segments = None
-    estimate_batch_max_tiles_per_group = None
-
-try:
-    from nvalchemiops.torch.neighbors.neighbor_utils import (
-        allocate_cell_list,
-        compute_naive_num_shifts,
-    )
-except ImportError:
-    allocate_cell_list = None
-    compute_naive_num_shifts = None
-
 from nvalchemi.data import Batch
 from nvalchemi.hooks._context import HookContext
 from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 from nvalchemi.neighbors import _write_neighbor_data_to_batch
 
+
+# The current hook is Warp-only. Keep its importable type separate from
+# the dispatcher and scratch helpers required to construct a live hook.
+_HAS_WARP = find_spec("warp") is not None
+if _HAS_WARP:
+    from nvalchemiops.neighbors.base_dispatch import (
+        DEFAULT_BATCH_MAX_NBINS,
+        DEFAULT_SINGLE_MAX_NBINS,
+    )
+    from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
+    from nvalchemiops.torch.neighbors import neighbor_list, suggest_neighbor_list_method
+    from nvalchemiops.torch.neighbors.rebuild_detection import (
+        batch_neighbor_list_needs_rebuild,
+    )
+
+    try:
+        from nvalchemiops.torch.neighbors.batch_cell_list import (
+            estimate_batch_cell_list_sizes,
+        )
+    except ImportError:
+        estimate_batch_cell_list_sizes = None
+
+    try:
+        from nvalchemiops.torch.neighbors.batch_cluster_tile import (
+            allocate_batch_cluster_tile_list,
+            estimate_batch_cluster_tile_segments,
+            estimate_batch_max_tiles_per_group,
+        )
+    except ImportError:
+        allocate_batch_cluster_tile_list = None
+        estimate_batch_cluster_tile_segments = None
+        estimate_batch_max_tiles_per_group = None
+
+    try:
+        from nvalchemiops.torch.neighbors.neighbor_utils import (
+            allocate_cell_list,
+            compute_naive_num_shifts,
+        )
+    except ImportError:
+        allocate_cell_list = None
+        compute_naive_num_shifts = None
 
 def _admission_stage() -> Enum:
     """Return ``DynamicsStage.ON_ADMISSION``.
@@ -185,6 +189,8 @@ class NeighborListHook:
         stage: Enum | None = None,
         method: str | None = None,
     ) -> None:
+        if not _HAS_WARP:
+            raise ModuleNotFoundError("NeighborListHook requires warp-lang", name="warp")
         self.config = config
         self.skin = skin
         self.stage = stage
@@ -800,6 +806,8 @@ class NeighborListHook:
         """Return the dispatcher base method for a fine-grained strategy name."""
         if method is None:
             return "naive"
+        from nvalchemiops.neighbors.base_dispatch import neighbor_list_strategy_run_args
+
         try:
             return neighbor_list_strategy_run_args(method)[0]
         except ValueError:

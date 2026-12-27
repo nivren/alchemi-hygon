@@ -64,7 +64,6 @@ from typing import (
 )
 
 import torch
-import warp as wp
 from jaxtyping import Bool
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -80,6 +79,7 @@ from nvalchemi.hooks._registry import HookRegistryMixin
 from nvalchemi.models.base import BaseModelMixin
 
 if TYPE_CHECKING:
+    import warp as wp
     from nvalchemi.data import AtomicData
     from nvalchemi.dynamics.sampler import SizeAwareSampler
     from nvalchemi.dynamics.sinks import DataSink
@@ -951,6 +951,8 @@ class _CommunicationMixin:
         contextlib.ExitStack
             The entered joint context.
         """
+        import warp as wp
+
         stack = ExitStack()
         stack.enter_context(torch.cuda.stream(torch_stream))
         stack.enter_context(wp.ScopedStream(warp_stream))
@@ -978,6 +980,8 @@ class _CommunicationMixin:
             This instance.
         """
         if self.device_type == "cuda" and torch.cuda.is_available():
+            import warp as wp
+
             if self._stream is None:
                 caller_stream = torch.cuda.current_stream(self.device)
                 self._stream = torch.cuda.Stream(device=self.device)
@@ -1057,6 +1061,8 @@ class _CommunicationMixin:
         """
         if device.type != "cuda" or self._stream_ctx is not None:
             return nullcontext()
+        import warp as wp
+
         torch_stream = torch.cuda.current_stream(device)
         key = torch_stream.cuda_stream
         wp_stream = self._wp_stream_cache.get(key)

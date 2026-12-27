@@ -46,7 +46,6 @@ from torch import distributed as dist
 from torch.distributed import ProcessGroup, Work
 
 from nvalchemi.data.atomic_data import AtomicData
-from nvalchemi.data.buffer_kernels import shift_put_segments
 from nvalchemi.data.data import DataMixin
 from nvalchemi.data.group_layout import (
     GroupLayout,
@@ -1939,6 +1938,8 @@ class Batch(DataMixin):
             if copied_mask is not None and copied_mask is not copy_mask:
                 copied_mask.copy_(copy_mask)
             return
+
+        from nvalchemi.data.buffer_kernels import shift_put_segments
 
         fit_mask = torch.ones(n, device=device, dtype=torch.bool)
 

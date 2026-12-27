@@ -39,22 +39,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.integrators import (
-    velocity_rescale as _vel_rescale,
-)
-from nvalchemiops.dynamics.utils.thermostat_utils import (
-    compute_kinetic_energy as _compute_ke,
-)
-from nvalchemiops.dynamics.utils.thermostat_utils import (
-    compute_temperature as _compute_T,
-)
-from nvalchemiops.dynamics.utils.thermostat_utils import (
-    initialize_velocities as _init_vel,
-)
-from nvalchemiops.dynamics.utils.thermostat_utils import (
-    remove_com_motion as _remove_com,
-)
 
 from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
@@ -222,6 +206,9 @@ def initialize_velocities(
         Atomic positions ``[N, 3]``.  Required when ``remove_rotations=True``
         (needed to compute the moment of inertia tensor).
     """
+    import warp as wp
+    from nvalchemiops.dynamics.utils.thermostat_utils import initialize_velocities as _init_vel
+
     from nvalchemi.dynamics._units import KB_EV  # noqa: PLC0415
 
     dtype = velocities.dtype
@@ -299,6 +286,9 @@ def remove_com_motion(
         Number of systems M.  Required because M cannot be inferred from
         tensor shapes alone.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.utils.thermostat_utils import remove_com_motion as _remove_com
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -351,6 +341,9 @@ def compute_kinetic_energy(
     torch.Tensor
         Per-system kinetic energy ``[M]``, same dtype.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.utils.thermostat_utils import compute_kinetic_energy as _compute_ke
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -397,6 +390,9 @@ def compute_temperature(
         Per-system temperature in Kelvin ``[M]``, same dtype as
         *kinetic_energy*.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.utils.thermostat_utils import compute_temperature as _compute_T
+
     dtype = kinetic_energy.dtype
     scl_t = _scalar_type(dtype)
     M = kinetic_energy.shape[0]
@@ -435,6 +431,9 @@ def velocity_rescale(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import velocity_rescale as _vel_rescale
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)

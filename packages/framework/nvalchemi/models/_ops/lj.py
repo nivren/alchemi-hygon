@@ -56,7 +56,6 @@ Notes
 from __future__ import annotations
 
 import torch
-import warp as wp
 from torch import Tensor
 
 # ---------------------------------------------------------------------------
@@ -65,14 +64,20 @@ from torch import Tensor
 
 
 def _vec_type(dtype: torch.dtype) -> type:
+    import warp as wp
+
     return wp.vec3d if dtype == torch.float64 else wp.vec3f
 
 
 def _mat_type(dtype: torch.dtype) -> type:
+    import warp as wp
+
     return wp.mat33d if dtype == torch.float64 else wp.mat33f
 
 
 def _scalar_type(dtype: torch.dtype) -> type:
+    import warp as wp
+
     return wp.float64 if dtype == torch.float64 else wp.float32
 
 
@@ -95,10 +100,10 @@ def _get_cached_wp_params(
     wp_dev: str,
 ) -> dict:
     """Return (or create) cached single-element wp.array objects for LJ scalars."""
+    import warp as wp
+
     key = (epsilon, sigma, cutoff, switch_width, scl_t, wp_dev)
     if key not in _WP_PARAM_CACHE:
-        import warp as wp  # noqa: PLC0415
-
         _WP_PARAM_CACHE[key] = {
             "epsilon": wp.array([epsilon], dtype=scl_t, device=wp_dev),
             "sigma": wp.array([sigma], dtype=scl_t, device=wp_dev),
@@ -169,6 +174,8 @@ def lj_energy_forces_batch(
     forces : Tensor, shape (N, 3)
         Per-atom forces.
     """
+    import warp as wp
+
     from nvalchemiops.interactions.lj import (
         _batch_lj_energy_forces_matrix_kernel_overload,
     )
@@ -272,6 +279,8 @@ def lj_energy_forces_virial_batch(
         ``[xx, xy, xz, yx, yy, yz, zx, zy, zz]`` with the sign convention
         :math:`W = -\sum \mathbf{r}_{ij} \otimes \mathbf{F}_{ij}`.
     """
+    import warp as wp
+
     from nvalchemiops.interactions.lj import (
         _batch_lj_energy_forces_virial_matrix_kernel_overload,
     )

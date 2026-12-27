@@ -38,19 +38,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.integrators import (
-    nhc_compute_masses as _nhc_compute_masses,
-)
-from nvalchemiops.dynamics.integrators import (
-    nhc_position_update as _nhc_pos_update,
-)
-from nvalchemiops.dynamics.integrators import (
-    nhc_thermostat_chain_update as _nhc_chain_update,
-)
-from nvalchemiops.dynamics.integrators import (
-    nhc_velocity_half_step as _nhc_vel_half,
-)
 
 from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
@@ -102,6 +89,9 @@ def nhc_compute_masses(
     torch.Tensor
         Chain masses ``[M, chain_length]``, same dtype as *temperature*.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import nhc_compute_masses as _nhc_compute_masses
+
     M = temperature.shape[0]
     dtype = temperature.dtype
     scl_t = _scalar_type(dtype)
@@ -196,6 +186,9 @@ def nhc_chain_update(
         domain-parallel path fills it with the mesh-global :math:`2\,\mathrm{KE}` so the thermostat
         couples to the whole system rather than a single rank's owned shard.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import nhc_thermostat_chain_update as _nhc_chain_update
+
     M = temperature.shape[0]
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
@@ -270,6 +263,9 @@ def nhc_velocity_half_step(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import nhc_velocity_half_step as _nhc_vel_half
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -309,6 +305,9 @@ def nhc_position_update(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import nhc_position_update as _nhc_pos_update
+
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)

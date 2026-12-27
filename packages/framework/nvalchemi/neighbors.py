@@ -34,11 +34,6 @@ path you use.
 from __future__ import annotations
 
 import torch
-from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
-from nvalchemiops.torch.neighbors import neighbor_list
-from nvalchemiops.torch.neighbors.neighbor_utils import (
-    get_neighbor_list_from_neighbor_matrix,
-)
 
 from nvalchemi.data import Batch
 from nvalchemi.data.level_storage import SegmentedLevelStorage
@@ -88,6 +83,8 @@ def _write_neighbor_data_to_batch(
         The cutoff used to build the list (stamped on the batch for
         downstream filtering by ``prepare_neighbors_for_model``).
     """
+    from nvalchemiops.torch.neighbors.neighbor_utils import get_neighbor_list_from_neighbor_matrix
+
     if format == NeighborListFormat.COO:
         neighbor_list_coo = get_neighbor_list_from_neighbor_matrix(
             neighbor_matrix=neighbor_matrix,
@@ -199,6 +196,9 @@ def compute_neighbors(
         compute_neighbors(batch, config=lj.model_config.neighbor_config)
         out = lj(batch)
     """
+    from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
+    from nvalchemiops.torch.neighbors import neighbor_list
+
     if config is not None:
         cutoff = config.cutoff
         format = config.format

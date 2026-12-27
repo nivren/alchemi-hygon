@@ -16,21 +16,21 @@
 
 from __future__ import annotations
 
-from nvalchemi.hooks import TorchProfilerHook
-from nvalchemi.training.hooks.checkpoint import CheckpointHook
-from nvalchemi.training.hooks.ddp import DDPHook
-from nvalchemi.training.hooks.ema import EMAHook
-from nvalchemi.training.hooks.finetune import (
-    FineTuningSummaryHook,
-    ModulePatchHook,
-    TrainableParameterHook,
-)
-from nvalchemi.training.hooks.mixed_precision import MixedPrecisionHook
-from nvalchemi.training.hooks.update import (
-    TrainingUpdateHook,
-    TrainingUpdateOrchestrator,
-)
-from nvalchemi.training.peft.fingerprints import BaseFingerprintHook
+from nvalchemi._optional import resolve_export
+
+_EXPORTS = {
+    "BaseFingerprintHook": "nvalchemi.training.peft.fingerprints",
+    "CheckpointHook": "nvalchemi.training.hooks.checkpoint",
+    "DDPHook": "nvalchemi.training.hooks.ddp",
+    "EMAHook": "nvalchemi.training.hooks.ema",
+    "FineTuningSummaryHook": "nvalchemi.training.hooks.finetune",
+    "MixedPrecisionHook": "nvalchemi.training.hooks.mixed_precision",
+    "ModulePatchHook": "nvalchemi.training.hooks.finetune",
+    "TorchProfilerHook": "nvalchemi.hooks",
+    "TrainableParameterHook": "nvalchemi.training.hooks.finetune",
+    "TrainingUpdateHook": "nvalchemi.training.hooks.update",
+    "TrainingUpdateOrchestrator": "nvalchemi.training.hooks.update",
+}
 
 __all__ = [
     "CheckpointHook",
@@ -45,3 +45,11 @@ __all__ = [
     "TrainingUpdateHook",
     "TrainingUpdateOrchestrator",
 ]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

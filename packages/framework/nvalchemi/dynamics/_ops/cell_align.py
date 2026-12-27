@@ -34,8 +34,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.utils import align_cell as _align_cell
 
 from nvalchemi.dynamics._ops._bridge import _mat_type, _vec_type
 
@@ -79,6 +77,9 @@ def _align_cell_op(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.utils import align_cell as _align_cell
+
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     mat_t = _mat_type(dtype)

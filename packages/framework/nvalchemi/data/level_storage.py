@@ -91,27 +91,8 @@ from typing import Any, Literal, TypeAlias
 
 import numpy as np
 import torch
-import warp as wp
 from tensordict import TensorDict
 from torch import Tensor
-
-from nvalchemi.data.buffer_kernels import (
-    TORCH_TO_WP,
-    compute_put_fit_mask_per_system,
-    defrag_per_system,
-    defrag_segmented,
-    put_masked_per_system,
-    put_masked_segmented,
-)
-
-wp.config.quiet = True
-try:
-    wp.init()
-except RuntimeError as e:
-    raise RuntimeError(
-        "Failed to initialize warp, likely due to missing drivers and/or devices."
-        " Make sure you have the correct CUDA version, and that GPUs are available."
-    ) from e
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -719,6 +700,8 @@ def _validate_buffer_field_pairs(
     source: TensorDict,
 ) -> list[str]:
     """Validate participating buffer fields and return them in destination order."""
+    from nvalchemi.data.buffer_kernels import TORCH_TO_WP
+
     fields = [key for key in destination.keys() if key in source.keys()]
     for key in fields:
         dest_dtype = destination[key].dtype
@@ -736,6 +719,8 @@ def _validate_buffer_field_pairs(
 
 def _validate_buffer_field_dtypes(data: TensorDict) -> list[str]:
     """Validate buffer field dtypes and return fields in storage order."""
+    from nvalchemi.data.buffer_kernels import TORCH_TO_WP
+
     fields = list(data.keys())
     for key in fields:
         dtype = data[key].dtype
@@ -816,55 +801,6 @@ def _checked_segment_metadata(
     return lengths64.to(torch.int32), ptr
 
 
-@wp.kernel(enable_backward=False)
-def _expand_segments_kernel(
-    starts: wp.array(dtype=Any),
-    lengths: wp.array(dtype=Any),
-    offsets: wp.array(dtype=Any),
-    output: wp.array(dtype=Any),
-) -> None:
-    """Write ``range(starts[tid], starts[tid]+lengths[tid])`` at ``offsets[tid]``.
-
-    Parameters
-    ----------
-    starts : wp.array
-        Per-segment start element index.
-    lengths : wp.array
-        Per-segment element count.
-    offsets : wp.array
-        Per-segment write offset into *output*.
-    output : wp.array
-        Pre-allocated 1-D buffer receiving the expanded element indices.
-    """
-    tid = wp.tid()
-    s = starts[tid]
-    n = lengths[tid]
-    o = offsets[tid]
-    for _i in range(wp.int32(n)):
-        i = type(s)(_i)
-        output[o + i] = s + i
-
-
-_WP_INT_TYPES = [wp.int32, wp.int64]
-
-_expand_segments_overloads: dict[type, Any] = {}
-for _wp_t in _WP_INT_TYPES:
-    _expand_segments_overloads[_wp_t] = wp.overload(
-        _expand_segments_kernel,
-        [
-            wp.array(dtype=_wp_t),
-            wp.array(dtype=_wp_t),
-            wp.array(dtype=_wp_t),
-            wp.array(dtype=_wp_t),
-        ],
-    )
-
-_TORCH_TO_WP: dict[torch.dtype, type] = {
-    torch.int32: wp.int32,
-    torch.int64: wp.int64,
-}
-
-
 def _expand_segments_warp(
     seg_idx: torch.Tensor,
     batch_ptr: torch.Tensor,
@@ -902,6 +838,10 @@ def _expand_segments_warp(
     ValueError
         If *index_dtype* is not ``torch.int32`` or ``torch.int64``.
     """
+    import warp as wp
+
+    from nvalchemi.data._warp_segments import _expand_segments_overloads, _TORCH_TO_WP
+
     wp_dtype = _TORCH_TO_WP.get(index_dtype)
     if wp_dtype is None:
         raise ValueError(
@@ -1542,6 +1482,8 @@ class UniformLevelStorage(BaseLevelStorage):
         The first ``len(self)`` slots are treated as occupied, so a storage
         without a fill count (``_num_kept``) counts as full and nothing fits.
         """
+        from nvalchemi.data.buffer_kernels import compute_put_fit_mask_per_system
+
         n_src = len(source)
         if source_mask.shape[0] != n_src:
             raise ValueError(
@@ -1587,6 +1529,8 @@ class UniformLevelStorage(BaseLevelStorage):
             Number of True entries in ``mask``. Supply only when all selected
             rows are known to fit. Avoids a host sync to count copied rows.
         """
+        from nvalchemi.data.buffer_kernels import put_masked_per_system
+
         if self._data.is_empty() or src._data.is_empty():
             raise ValueError("put requires non-empty source and dest")
         fields = _validate_buffer_field_pairs(self._data, src._data)
@@ -1659,6 +1603,8 @@ class UniformLevelStorage(BaseLevelStorage):
         Self
             For method chaining.
         """
+        from nvalchemi.data.buffer_kernels import defrag_per_system
+
         if self._data.is_empty():
             return self
         n_src = len(self)
@@ -2385,6 +2331,8 @@ class SegmentedLevelStorage(BaseLevelStorage):
             If *num_selected* is not given and the resulting segmented pointer
             would exceed the signed int32 range.
         """
+        from nvalchemi.data.buffer_kernels import put_masked_segmented
+
         source_fieldless = src._data.is_empty()
         dest_fieldless = self._data.is_empty()
         if source_fieldless != dest_fieldless:
@@ -2535,6 +2483,8 @@ class SegmentedLevelStorage(BaseLevelStorage):
         Self
             For method chaining.
         """
+        from nvalchemi.data.buffer_kernels import defrag_segmented
+
         if self._data.is_empty():
             n_seg = len(self)
             if copied_mask is None:

@@ -48,29 +48,28 @@ a :class:`~nvalchemi.hooks.DynamicsContext` plus a stage enum in their
 
 from __future__ import annotations
 
-from nvalchemi.dynamics.hooks._utils import kinetic_energy_per_graph
-from nvalchemi.dynamics.hooks.cell_align import AlignCellHook
-from nvalchemi.dynamics.hooks.freeze import FreezeAtomsHook
-from nvalchemi.dynamics.hooks.logging import LoggingHook
-from nvalchemi.dynamics.hooks.monitors import (
-    EnergyDriftMonitorHook,
-    StabilityMetrics,
-    StabilityMonitor,
-    total_momentum,
-)
-from nvalchemi.dynamics.hooks.safety import (
-    MaxForceClampHook,
-    NaNDetectorHook,
-    nonfinite_graph_mask,
-)
-from nvalchemi.dynamics.hooks.snapshot import ConvergedSnapshotHook, SnapshotHook
-from nvalchemi.dynamics.hooks.swap import (
-    PairSwapHook,
-    apply_pair_swaps,
-    even_odd_pairs,
-)
-from nvalchemi.hooks.physicsnemo_profiling import TorchProfilerHook
-from nvalchemi.hooks.stage_timing import StageTimingHook
+from nvalchemi._optional import resolve_export
+
+_EXPORTS = {
+    "AlignCellHook": "nvalchemi.dynamics.hooks.cell_align",
+    "ConvergedSnapshotHook": "nvalchemi.dynamics.hooks.snapshot",
+    "EnergyDriftMonitorHook": "nvalchemi.dynamics.hooks.monitors",
+    "FreezeAtomsHook": "nvalchemi.dynamics.hooks.freeze",
+    "LoggingHook": "nvalchemi.dynamics.hooks.logging",
+    "MaxForceClampHook": "nvalchemi.dynamics.hooks.safety",
+    "NaNDetectorHook": "nvalchemi.dynamics.hooks.safety",
+    "PairSwapHook": "nvalchemi.dynamics.hooks.swap",
+    "SnapshotHook": "nvalchemi.dynamics.hooks.snapshot",
+    "StabilityMetrics": "nvalchemi.dynamics.hooks.monitors",
+    "StabilityMonitor": "nvalchemi.dynamics.hooks.monitors",
+    "StageTimingHook": "nvalchemi.hooks.stage_timing",
+    "TorchProfilerHook": "nvalchemi.hooks.physicsnemo_profiling",
+    "apply_pair_swaps": "nvalchemi.dynamics.hooks.swap",
+    "even_odd_pairs": "nvalchemi.dynamics.hooks.swap",
+    "kinetic_energy_per_graph": "nvalchemi.dynamics.hooks._utils",
+    "nonfinite_graph_mask": "nvalchemi.dynamics.hooks.safety",
+    "total_momentum": "nvalchemi.dynamics.hooks.monitors",
+}
 
 __all__ = [
     "AlignCellHook",
@@ -103,4 +102,8 @@ def __getattr__(name: str) -> object:
             f"nvalchemi.dynamics.hooks.{name} was removed. "
             "Use nvalchemi.dynamics.hooks.TorchProfilerHook for PyTorch traces or nvalchemi.dynamics.hooks.StageTimingHook for per-stage timing instead."
         )
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

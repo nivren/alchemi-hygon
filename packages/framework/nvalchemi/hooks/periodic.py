@@ -24,9 +24,7 @@ from __future__ import annotations
 from enum import Enum
 
 import torch
-import warp as wp
 from jaxtyping import Float
-from nvalchemiops.dynamics.utils import compute_cell_inverse, wrap_positions_to_cell
 
 from nvalchemi.data import Batch
 from nvalchemi.hooks._context import HookContext
@@ -45,6 +43,10 @@ def _wrap_positions(
     cell: torch.Tensor,
     batch_idx: torch.Tensor,
 ) -> torch.Tensor:
+    import warp as wp
+    from nvalchemiops.dynamics.utils import compute_cell_inverse
+    from nvalchemiops.dynamics.utils import wrap_positions_to_cell
+
     vec_dtype = wp.vec3d if positions.dtype == torch.float64 else wp.vec3f
     mat_dtype = wp.mat33d if positions.dtype == torch.float64 else wp.mat33f
 

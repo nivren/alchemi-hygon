@@ -57,19 +57,12 @@ import torch
 from nvalchemi.data import Batch
 from nvalchemi.dynamics._ops._bridge import _make_two_level_state_batch
 from nvalchemi.dynamics._ops.cell_align import cell_alignment_offenders
-from nvalchemi.dynamics._ops.lbfgs import (
-    LBFGSCellState,
-    LBFGSState,
-    lbfgs_prepare_cell_state,
-    lbfgs_prepare_state,
-    lbfgs_step_coord,
-    lbfgs_step_coord_cell,
-)
 from nvalchemi.dynamics.base import BaseDynamics
 from nvalchemi.dynamics.hooks.cell_align import AlignCellHook, _aligned_periodic
 from nvalchemi.hooks.periodic import WrapPeriodicHook
 
 if TYPE_CHECKING:
+    from nvalchemi.dynamics._ops.lbfgs import LBFGSCellState, LBFGSState
     from nvalchemi.dynamics.base import ConvergenceHook
     from nvalchemi.hooks import Hook
     from nvalchemi.models.base import BaseModelMixin
@@ -210,6 +203,9 @@ def _build_state(
     cell: torch.Tensor | None = None,
     cell_force_scale: float = 1.0,
 ) -> Batch:
+    from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_cell_state
+    from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_state
+
     segments = atoms_per_system.to(torch.int32) + (0 if cell is None else 2)
     opt = lbfgs_prepare_state(
         int(segments.sum()),
@@ -268,11 +264,15 @@ def _warn_if_wraps_positions(dynamics: BaseDynamics) -> None:
 
 
 def _ops_state(state: Batch) -> LBFGSState:
+    from nvalchemi.dynamics._ops.lbfgs import LBFGSState
+
     return LBFGSState(**{k: state[k] for k in _PER_DOF + _PER_SYSTEM})
 
 
 def _ops_cell_state(state: Batch) -> LBFGSCellState:
     # The packed topology is the segmented level's own; never stored.
+    from nvalchemi.dynamics._ops.lbfgs import LBFGSCellState
+
     return LBFGSCellState(
         ext_batch_idx=state._storage.groups[_DOF_LEVEL].batch_idx.int(),
         ext_atom_ptr=state.level_ptr(_DOF_LEVEL),
@@ -457,6 +457,8 @@ class LBFGS(_LBFGSMixin, BaseDynamics):
         """
         # Detach positions to avoid "non-leaf .grad accessed" warning from
         # wp.from_torch.  In-place updates still apply to the batch storage.
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_step_coord
+
         lbfgs_step_coord(
             batch.positions.detach(),
             batch.forces,
@@ -633,6 +635,8 @@ class LBFGSVariableCell(_LBFGSMixin, BaseDynamics):
         # these must be transformed *copies*, not views — writes to a
         # non-contiguous view would not land back in the batch, and in any
         # case the backend rejects non-contiguous inputs outright.
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_step_coord_cell
+
         cell_fed = _anti_transpose(batch.cell.detach())
         positions_fed = _axis_reverse_vectors(batch.positions.detach())
         lbfgs_step_coord_cell(

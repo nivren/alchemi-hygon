@@ -16,72 +16,63 @@
 
 from __future__ import annotations
 
-from nvalchemi.training._checkpoint import (
-    CheckpointManifest,
-    CheckpointValidator,
-    load_checkpoint,
-    save_checkpoint,
-)
-from nvalchemi.training._spec import (
-    BaseSpec,
-    create_model_spec,
-    create_model_spec_from_json,
-    register_type_serializer,
-)
-from nvalchemi.training._stages import TrainingStage
-from nvalchemi.training._validation import (
-    BatchValidationCallback,
-    ValidationConfig,
-    ValidationLoop,
-    ensure_reiterable_validation_data,
-)
-from nvalchemi.training.finetune import FineTuningStrategy
-from nvalchemi.training.hooks import (
-    CheckpointHook,
-    DDPHook,
-    EMAHook,
-)
-from nvalchemi.training.losses import (
-    BaseLossFunction,
-    ComposedLossFunction,
-    ComposedLossOutput,
-    ConstantWeight,
-    CosineWeight,
-    DTypePolicy,
-    EnergyHuberLoss,
-    EnergyMAELoss,
-    EnergyMSELoss,
-    ForceHuberLoss,
-    ForceL2NormLoss,
-    ForceMSELoss,
-    LinearWeight,
-    LossTargetAssemblyProtocol,
-    LossWeightSchedule,
-    PiecewiseWeight,
-    ReductionContext,
-    StressHuberLoss,
-    StressMSELoss,
-    assemble_loss_targets,
-    loss_component_to_spec,
-)
-from nvalchemi.training.optimizers import (
-    OptimizerConfig,
-    setup_optimizers,
-    step_lr_schedulers,
-    step_optimizers,
-    zero_gradients,
-)
-from nvalchemi.training.runtime import (
-    configure_dataloader,
-    configure_parallelism,
-    eval_configured_models,
-    evaluating,
-    freeze_unconfigured_models,
-    move_to_devices,
-    rehome_optimizer_state,
-    unwrap_model,
-)
-from nvalchemi.training.strategy import TrainingStrategy, default_training_fn
+from nvalchemi._optional import resolve_export
+
+_EXPORTS = {
+    "BaseLossFunction": "nvalchemi.training.losses",
+    "BaseSpec": "nvalchemi.training._spec",
+    "BatchValidationCallback": "nvalchemi.training._validation",
+    "CheckpointHook": "nvalchemi.training.hooks",
+    "CheckpointManifest": "nvalchemi.training._checkpoint",
+    "CheckpointValidator": "nvalchemi.training._checkpoint",
+    "ComposedLossFunction": "nvalchemi.training.losses",
+    "ComposedLossOutput": "nvalchemi.training.losses",
+    "ConstantWeight": "nvalchemi.training.losses",
+    "CosineWeight": "nvalchemi.training.losses",
+    "DDPHook": "nvalchemi.training.hooks",
+    "DTypePolicy": "nvalchemi.training.losses",
+    "EMAHook": "nvalchemi.training.hooks",
+    "EnergyHuberLoss": "nvalchemi.training.losses",
+    "EnergyMAELoss": "nvalchemi.training.losses",
+    "EnergyMSELoss": "nvalchemi.training.losses",
+    "FineTuningStrategy": "nvalchemi.training.finetune",
+    "ForceHuberLoss": "nvalchemi.training.losses",
+    "ForceL2NormLoss": "nvalchemi.training.losses",
+    "ForceMSELoss": "nvalchemi.training.losses",
+    "LinearWeight": "nvalchemi.training.losses",
+    "LossTargetAssemblyProtocol": "nvalchemi.training.losses",
+    "LossWeightSchedule": "nvalchemi.training.losses",
+    "OptimizerConfig": "nvalchemi.training.optimizers",
+    "PiecewiseWeight": "nvalchemi.training.losses",
+    "ReductionContext": "nvalchemi.training.losses",
+    "StressHuberLoss": "nvalchemi.training.losses",
+    "StressMSELoss": "nvalchemi.training.losses",
+    "TrainingStage": "nvalchemi.training._stages",
+    "TrainingStrategy": "nvalchemi.training.strategy",
+    "ValidationConfig": "nvalchemi.training._validation",
+    "ValidationLoop": "nvalchemi.training._validation",
+    "assemble_loss_targets": "nvalchemi.training.losses",
+    "configure_dataloader": "nvalchemi.training.runtime",
+    "configure_parallelism": "nvalchemi.training.runtime",
+    "create_model_spec": "nvalchemi.training._spec",
+    "create_model_spec_from_json": "nvalchemi.training._spec",
+    "default_training_fn": "nvalchemi.training.strategy",
+    "ensure_reiterable_validation_data": "nvalchemi.training._validation",
+    "eval_configured_models": "nvalchemi.training.runtime",
+    "evaluating": "nvalchemi.training.runtime",
+    "freeze_unconfigured_models": "nvalchemi.training.runtime",
+    "load_checkpoint": "nvalchemi.training._checkpoint",
+    "loss_component_to_spec": "nvalchemi.training.losses",
+    "move_to_devices": "nvalchemi.training.runtime",
+    "register_type_serializer": "nvalchemi.training._spec",
+    "rehome_optimizer_state": "nvalchemi.training.runtime",
+    "save_checkpoint": "nvalchemi.training._checkpoint",
+    "setup_optimizers": "nvalchemi.training.optimizers",
+    "step_lr_schedulers": "nvalchemi.training.optimizers",
+    "step_optimizers": "nvalchemi.training.optimizers",
+    "unwrap_model": "nvalchemi.training.runtime",
+    "zero_gradients": "nvalchemi.training.optimizers",
+}
 
 __all__ = [
     "BaseLossFunction",
@@ -138,3 +129,11 @@ __all__ = [
     "unwrap_model",
     "zero_gradients",
 ]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

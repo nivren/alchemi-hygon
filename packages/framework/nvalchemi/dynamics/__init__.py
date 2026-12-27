@@ -16,43 +16,45 @@
 
 from __future__ import annotations
 
-from nvalchemi.dynamics import hooks, integrators, optimizers
-from nvalchemi.dynamics._ops.thermostat_utils import initialize_velocities
-from nvalchemi.dynamics._units import KB_EV
-from nvalchemi.dynamics.base import (
-    BaseDynamics,
-    ConvergenceHook,
-    DistributedPipeline,
-    DynamicsStage,
-    FusedStage,
-    Hook,
-    requires_grad_ctx,
-)
-from nvalchemi.dynamics.demo import DemoDynamics
-from nvalchemi.dynamics.integrators import NPH, NPT, NVE, NVTLangevin, NVTNoseHoover
-from nvalchemi.dynamics.optimizers import (
-    FIRE,
-    FIRE2,
-    LBFGS,
-    FIRE2VariableCell,
-    FIREVariableCell,
-    LBFGSVariableCell,
-)
-from nvalchemi.dynamics.sampler import SizeAwareSampler
-from nvalchemi.dynamics.sinks import (
-    DataSink,
-    GPUBuffer,
-    HostMemory,
-    ResizableSink,
-    ZarrData,
-)
-from nvalchemi.dynamics.strategy import DynamicsStrategy
-from nvalchemi.dynamics.structure_sampler import (
-    FitPolicy,
-    OrderedStructureSampler,
-    StructureSource,
-    WithinBudget,
-)
+from nvalchemi._optional import resolve_export
+
+_EXPORTS = {
+    "BaseDynamics": "nvalchemi.dynamics.base",
+    "ConvergenceHook": "nvalchemi.dynamics.base",
+    "DataSink": "nvalchemi.dynamics.sinks",
+    "DemoDynamics": "nvalchemi.dynamics.demo",
+    "DistributedPipeline": "nvalchemi.dynamics.base",
+    "DynamicsStage": "nvalchemi.dynamics.base",
+    "DynamicsStrategy": "nvalchemi.dynamics.strategy",
+    "FIRE": "nvalchemi.dynamics.optimizers",
+    "FIRE2": "nvalchemi.dynamics.optimizers",
+    "FIRE2VariableCell": "nvalchemi.dynamics.optimizers",
+    "FIREVariableCell": "nvalchemi.dynamics.optimizers",
+    "FitPolicy": "nvalchemi.dynamics.structure_sampler",
+    "FusedStage": "nvalchemi.dynamics.base",
+    "GPUBuffer": "nvalchemi.dynamics.sinks",
+    "Hook": "nvalchemi.dynamics.base",
+    "HostMemory": "nvalchemi.dynamics.sinks",
+    "KB_EV": "nvalchemi.dynamics._units",
+    "LBFGS": "nvalchemi.dynamics.optimizers",
+    "LBFGSVariableCell": "nvalchemi.dynamics.optimizers",
+    "NPH": "nvalchemi.dynamics.integrators",
+    "NPT": "nvalchemi.dynamics.integrators",
+    "NVE": "nvalchemi.dynamics.integrators",
+    "NVTLangevin": "nvalchemi.dynamics.integrators",
+    "NVTNoseHoover": "nvalchemi.dynamics.integrators",
+    "OrderedStructureSampler": "nvalchemi.dynamics.structure_sampler",
+    "ResizableSink": "nvalchemi.dynamics.sinks",
+    "SizeAwareSampler": "nvalchemi.dynamics.sampler",
+    "StructureSource": "nvalchemi.dynamics.structure_sampler",
+    "WithinBudget": "nvalchemi.dynamics.structure_sampler",
+    "ZarrData": "nvalchemi.dynamics.sinks",
+    "hooks": "nvalchemi.dynamics.hooks",
+    "initialize_velocities": "nvalchemi.dynamics._ops.thermostat_utils",
+    "integrators": "nvalchemi.dynamics.integrators",
+    "optimizers": "nvalchemi.dynamics.optimizers",
+    "requires_grad_ctx": "nvalchemi.dynamics.base",
+}
 
 __all__ = [
     "BaseDynamics",
@@ -91,3 +93,11 @@ __all__ = [
     "optimizers",
     "requires_grad_ctx",
 ]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

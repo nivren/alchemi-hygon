@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -44,7 +45,9 @@ def _register_dynamo_subclass() -> None:
     _dynamo_config.traceable_tensor_subclasses.add(_ShardTensor)
 
 
-_register_dynamo_subclass()
+# Register the upstream tensor only when its provider is available.
+if find_spec("physicsnemo") is not None:
+    _register_dynamo_subclass()
 
 
 if TYPE_CHECKING:

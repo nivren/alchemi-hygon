@@ -13,15 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib.util import find_spec
+
 __version__ = "0.6.0"
 
-import warp as wp
+# Missing Warp is valid for namespace imports. A broken installation must
+# still surface its original import/initialization error.
+if find_spec("warp") is not None:
+    import warp as wp
 
-wp.config.log_level = wp.LOG_WARNING
-try:
-    wp.init()
-except RuntimeError as e:
-    raise RuntimeError(
-        "Failed to initialize warp, likely due to missing drivers and/or devices."
-        " Make sure you have the correct CUDA version, and that GPUs are available."
-    ) from e
+    wp.config.log_level = wp.LOG_WARNING
+    try:
+        wp.init()
+    except RuntimeError as e:
+        raise RuntimeError(
+            "Failed to initialize warp, likely due to missing drivers and/or devices."
+            " Make sure you have the correct CUDA version, and that GPUs are available."
+        ) from e

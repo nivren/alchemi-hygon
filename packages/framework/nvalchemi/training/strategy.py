@@ -38,6 +38,7 @@ import math
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from importlib.util import find_spec
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Annotated, Any
@@ -58,7 +59,6 @@ from torch.optim.lr_scheduler import LRScheduler
 from nvalchemi._serialization import _import_cls
 from nvalchemi._typing import ModelOutputs
 from nvalchemi.data.level_storage import resolve_device
-from nvalchemi.distributed import DistributedManager
 from nvalchemi.hooks._context import TrainContext
 from nvalchemi.hooks._protocol import Hook
 from nvalchemi.hooks._registry import HookRegistryMixin
@@ -105,6 +105,12 @@ from nvalchemi.training.runtime import (
     rehome_optimizer_state,
     train_configured_models,
 )
+
+if TYPE_CHECKING or find_spec("physicsnemo") is not None:
+    from nvalchemi.distributed import DistributedManager as _ManagerType
+else:
+    # Only used for an optional, SkipValidation field. No runtime manager is supplied.
+    _ManagerType = Any
 
 if TYPE_CHECKING:
     from nvalchemi.data.batch import Batch
@@ -499,7 +505,7 @@ class TrainingStrategy(BaseModel, HookRegistryMixin):
             "before the entries are compared."
         ),
     )
-    distributed_manager: Annotated[DistributedManager | None, SkipValidation()] = Field(
+    distributed_manager: Annotated[_ManagerType | None, SkipValidation()] = Field(
         default=None,
         exclude=True,
         description=(

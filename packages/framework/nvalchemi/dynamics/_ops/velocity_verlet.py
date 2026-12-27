@@ -34,13 +34,6 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.integrators import (
-    velocity_verlet_position_update as _vv_pos_update,
-)
-from nvalchemiops.dynamics.integrators import (
-    velocity_verlet_velocity_finalize as _vv_vel_finalize,
-)
 
 from nvalchemi.dynamics._ops._bridge import (
     _scalar_type,
@@ -83,6 +76,9 @@ def vv_position_update(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import velocity_verlet_position_update as _vv_pos_update
+
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
@@ -131,6 +127,9 @@ def vv_velocity_finalize(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import velocity_verlet_velocity_finalize as _vv_vel_finalize
+
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
