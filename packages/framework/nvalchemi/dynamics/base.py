@@ -1465,13 +1465,17 @@ class BaseDynamics(HookRegistryMixin, _CommunicationMixin):
 
     def _build_context(self, batch: Batch) -> DynamicsContext:
         """Build a dynamics-specific hook context."""
-        if self._last_converged is not None:
+        if self._last_converged is None:
+            _mask = None
+        elif self._last_converged.dtype == torch.bool:
+            # Fused path stores a mask; rebuilding it on every hook dispatch
+            # costs a device allocation plus an indexed write each time.
+            _mask = self._last_converged
+        else:
             _mask = torch.zeros(
                 batch.num_graphs, dtype=torch.bool, device=batch.positions.device
             )
             _mask[self._last_converged] = True
-        else:
-            _mask = None
         return DynamicsContext(
             batch=batch,
             step_count=self.step_count,
@@ -2409,24 +2413,11 @@ class ConvergenceHook:
         """Return the number of individual criteria."""
         return len(self.criteria)
 
-    def evaluate(self, batch: Batch) -> torch.Tensor | None:
-        """Evaluate all criteria and return indices of converged samples.
+    def evaluate_mask(self, batch: Batch) -> torch.Tensor:
+        """Evaluate all criteria and return a boolean converged mask.
 
-        Pre-allocates a ``(N_criteria, B)`` boolean tensor, evaluates
-        each criterion to fill one row, then AND-reduces across
-        criteria.  Returns the integer indices of converged samples,
-        or ``None`` if no samples have converged.
-
-        Parameters
-        ----------
-        batch : Batch
-            The current batch of atomic data.
-
-        Returns
-        -------
-        torch.Tensor | None
-            1-D integer tensor of converged sample indices, or ``None``
-            if no samples satisfy all criteria.
+        Keep the reduction on device without extracting variable-length
+        indices. Individual criteria may have their own synchronization.
         """
         n_criteria = len(self.criteria)
         n_graphs = batch.num_graphs
@@ -2441,7 +2432,15 @@ class ConvergenceHook:
         for i, criterion in enumerate(self.criteria):
             results[i] = criterion(batch)
 
-        converged_mask = torch.all(results, dim=0)
+        return torch.all(results, dim=0)
+
+    def evaluate(self, batch: Batch) -> torch.Tensor | None:
+        """Evaluate all criteria and return indices of converged samples.
+
+        Thin compatibility wrapper around :meth:`evaluate_mask`; the index
+        extraction is kept only for the standalone detector API.
+        """
+        converged_mask = self.evaluate_mask(batch)
 
         if not converged_mask.any():
             return None
@@ -2452,7 +2451,8 @@ class ConvergenceHook:
 
         When ``source_status`` and ``target_status`` are both set,
         converged samples whose ``batch.status`` matches
-        ``source_status`` are migrated to ``target_status``.
+        ``source_status`` are migrated to ``target_status``.  Status is
+        updated with :meth:`torch.Tensor.masked_fill_` without a host-side migration check.
 
         If ``batch`` lacks ``status`` when status migration is
         configured, the migration step is silently skipped.
@@ -2465,31 +2465,26 @@ class ConvergenceHook:
             The stage being dispatched.
         """
         batch = ctx.batch
-        converged = self.evaluate(batch)
-        if converged is None:
+
+        # Evaluate even without migration to preserve criterion validation.
+        if type(self).evaluate is ConvergenceHook.evaluate:
+            converged_mask = self.evaluate_mask(batch)
+        else:
+            indices = self.evaluate(batch)
+            if indices is None:
+                return
+            converged_mask = torch.zeros(
+                batch.num_graphs, dtype=torch.bool, device=batch.device
+            )
+            converged_mask[indices] = True
+        if self.source_status is None or self.target_status is None:
+            return
+        if getattr(batch, "status", None) is None:
             return
 
-        if self.source_status is not None and self.target_status is not None:
-            if not hasattr(batch, "status") or batch.status is None:
-                return
-
-            status = batch.status
-            if status.dim() == 2:
-                status = status.squeeze(-1)
-
-            converged_mask = torch.zeros(
-                batch.num_graphs, dtype=torch.bool, device=status.device
-            )
-            converged_mask[converged] = True
-
-            status_mask = status == self.source_status
-            migrate = converged_mask & status_mask
-
-            if migrate.any():
-                flat_status = (
-                    batch.status.view(-1) if batch.status.dim() == 2 else batch.status
-                )
-                flat_status[migrate] = self.target_status
+        status = batch.status.view(-1)
+        migrate = converged_mask & (status == self.source_status)
+        status.masked_fill_(migrate, self.target_status)
 
 
 class FusedStage(BaseDynamics):
@@ -3038,22 +3033,27 @@ class FusedStage(BaseDynamics):
         for active_mask, (_, dynamics) in zip(
             stage_active_masks, self.sub_stages, strict=True
         ):
-            converged = dynamics._check_convergence(batch)
-            if converged is None:
-                dynamics._last_converged = None
-                continue
-
-            stage_converged = torch.zeros(
-                batch.num_graphs, dtype=torch.bool, device=batch.device
-            )
-            stage_converged[converged] = True
-            stage_converged &= active_mask
-
+            hook = dynamics.convergence_hook
+            if (
+                type(dynamics)._check_convergence is BaseDynamics._check_convergence
+                and type(hook) is ConvergenceHook
+            ):
+                stage_converged = hook.evaluate_mask(batch) & active_mask
+            else:
+                # Preserve custom convergence detectors returning indices.
+                indices = dynamics._check_convergence(batch)
+                if indices is None:
+                    dynamics._last_converged = None
+                    continue
+                stage_converged = torch.zeros_like(active_mask)
+                stage_converged[indices] = True
+                stage_converged &= active_mask
+            # Legacy ON_CONVERGE observers only run on an actual event.
             if not stage_converged.any():
                 dynamics._last_converged = None
                 continue
 
-            dynamics._last_converged = torch.where(stage_converged)[0]
+            dynamics._last_converged = stage_converged
             dynamics._call_hooks(DynamicsStage.ON_CONVERGE, batch)
 
         self.step_count += 1

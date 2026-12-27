@@ -262,10 +262,23 @@ class TestConvergenceHook:
         batch.forces = None  # Clear forces
 
         hook = ConvergenceHook()
-        ctx = DynamicsContext(batch=batch, step_count=0)
 
+        ctx = DynamicsContext(batch=batch, step_count=0)
         with pytest.raises(KeyError, match="forces"):
             hook(ctx, DynamicsStage.AFTER_STEP)
+        with pytest.raises(KeyError, match="forces"):
+            hook.evaluate(batch)
+
+    def test_mask_indices_and_column_status(self) -> None:
+        batch = create_batch_with_status(n_graphs=3)
+        batch.forces = torch.tensor([[0.01, 0, 0], [0.1, 0, 0], [0.01, 0, 0]])
+        batch.status = torch.tensor([[0], [0], [2]])
+        hook = ConvergenceHook.from_fmax(0.05, source_status=0, target_status=1)
+        assert hook.evaluate_mask(batch).tolist() == [True, False, True]
+        assert hook.evaluate(batch).tolist() == [0, 2]
+        original = batch.status
+        hook(DynamicsContext(batch=batch, step_count=0), DynamicsStage.AFTER_STEP)
+        assert original.tolist() == [[1], [0], [2]]
 
     def test_no_status_is_noop(self) -> None:
         """Hook should be a no-op if batch has no status attribute."""
@@ -934,8 +947,11 @@ class TestFusedStageDeviceValidation:
             fused + dyn_cuda
 
     def test_default_device_type_is_cuda(self) -> None:
-        """BaseDynamics default device_type should be 'cuda'."""
-        dyn = BaseDynamics(model=self.model)
+        """Default to cuda only when the runtime reports it available."""
+        with patch("torch.cuda.is_available", return_value=False):
+            assert BaseDynamics(model=self.model).device_type == "cpu"
+        with patch("torch.cuda.is_available", return_value=True):
+            dyn = BaseDynamics(model=self.model)
         assert dyn.device_type == "cuda"
 
 
@@ -1105,7 +1121,8 @@ class TestFusedStageStreamContext:
         # Create two dynamics and a FusedStage
         dyn0 = BaseDynamics(model=self.model, device_type="cuda")
         dyn1 = BaseDynamics(model=self.model, device_type="cuda")
-        fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
+        with patch("torch.cuda.is_available", return_value=True):
+            fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
 
         mock_stream = MagicMock(spec=torch.cuda.Stream)
         mock_stream_ctx = MagicMock()
@@ -1130,7 +1147,8 @@ class TestFusedStageStreamContext:
         """__exit__ clears _stream on all sub-stages."""
         dyn0 = BaseDynamics(model=self.model, device_type="cuda")
         dyn1 = BaseDynamics(model=self.model, device_type="cuda")
-        fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
+        with patch("torch.cuda.is_available", return_value=True):
+            fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
 
         mock_stream = MagicMock(spec=torch.cuda.Stream)
         mock_stream_ctx = MagicMock()
@@ -1157,7 +1175,8 @@ class TestFusedStageStreamContext:
         """'with fused:' propagates and cleans up streams end-to-end."""
         dyn0 = BaseDynamics(model=self.model, device_type="cuda")
         dyn1 = BaseDynamics(model=self.model, device_type="cuda")
-        fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
+        with patch("torch.cuda.is_available", return_value=True):
+            fused = FusedStage(sub_stages=[(0, dyn0), (1, dyn1)])
 
         mock_stream = MagicMock(spec=torch.cuda.Stream)
         mock_stream_ctx = MagicMock()
@@ -1199,7 +1218,8 @@ class TestFusedStageStreamContext:
         dyn0 = BaseDynamics(model=self.model, device_type="cuda")
         dyn1 = BaseDynamics(model=self.model, device_type="cuda")
         dyn2 = BaseDynamics(model=self.model, device_type="cuda")
-        fused = dyn0 + dyn1 + dyn2
+        with patch("torch.cuda.is_available", return_value=True):
+            fused = dyn0 + dyn1 + dyn2
 
         mock_stream = MagicMock(spec=torch.cuda.Stream)
         mock_stream_ctx = MagicMock()
