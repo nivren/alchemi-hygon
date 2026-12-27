@@ -15,11 +15,13 @@
 
 from nvalchemiops._backend_types import Implementation
 from .legacy import IMPLEMENTATIONS
+from .neighbors import IMPLEMENTATIONS as NEIGHBORS
 
 
 def default_implementations() -> tuple[Implementation, ...]:
     return (
         *IMPLEMENTATIONS,
+        *NEIGHBORS,
         Implementation(
             implementation_id="torch_reference.storage-v1",
             family="torch_reference",
