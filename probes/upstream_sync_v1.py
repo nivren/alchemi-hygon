@@ -28,10 +28,18 @@ SOURCE_HASHES = {
 }
 
 
-def load_module(root, path, name):
+TAG_SHA = "613b499f97694a0db988fddcaa790568f5415187"
+TAG_HASHES = {
+    **SOURCE_HASHES,
+    "nvalchemi/data/group_layout.py": "f843762cd68109f4909d27b085afea987ec01b79cae3af454c130c3f4b6ca046",
+    "nvalchemi/hooks/_context.py": "27c30cf462e7d7a41bb62569a8ac9968357889e8164e1f56ce4f61a6cdd3185f",
+}
+
+
+def load_module(root, path, name, hashes):
     source = root / path
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    if digest != SOURCE_HASHES[path]:
+    if digest != hashes[path]:
         raise ValueError(f"Candidate source differs from frozen SHA: {path}")
     spec = importlib.util.spec_from_file_location(name, source)
     module = importlib.util.module_from_spec(spec)
@@ -68,7 +76,10 @@ def main():
     parser.add_argument("--framework-root", type=Path, required=True)
     parser.add_argument("--device", choices=["cpu", "cuda:0"], default="cpu")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--release", choices=["october", "v0.4.0"], default="october")
     args = parser.parse_args()
+    tagged = args.release == "v0.4.0"
+    hashes = TAG_HASHES if tagged else SOURCE_HASHES
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("Requested HCU device is unavailable")
@@ -76,9 +87,9 @@ def main():
            n == "nvalchemiops" or n.startswith("nvalchemiops.") for n in sys.modules):
         raise RuntimeError("Product/candidate namespace already imported")
     root = args.framework_root.resolve()
-    group = load_module(root, "nvalchemi/data/group_layout.py", "_sync_v1_group")
-    context = load_module(root, "nvalchemi/hooks/_context.py", "_sync_v1_context")
-    protocol = load_module(root, "nvalchemi/hooks/_protocol.py", "_sync_v1_protocol")
+    group = load_module(root, "nvalchemi/data/group_layout.py", "_sync_v1_group", hashes)
+    context = load_module(root, "nvalchemi/hooks/_context.py", "_sync_v1_context", hashes)
+    protocol = load_module(root, "nvalchemi/hooks/_protocol.py", "_sync_v1_protocol", hashes)
     passed = []
 
     def equal(value, values):
@@ -99,6 +110,12 @@ def main():
     equal(layout.reduce_all(mask), [True, False])
     equal(layout.reduce_any(mask), [True, True])
     passed.append("group all/any reductions")
+
+    if tagged:
+        whole = torch.tensor([True, True, False, False, False], device=device)
+        equal(group._complete_group_mask(layout, whole), [True, False])
+        expect_error(ValueError, lambda: group._complete_group_mask(layout, mask))
+        passed.append("whole group selection and partial rejection")
 
     for dtype in (torch.float32, torch.float64):
         values = torch.tensor([[1.5, 2], [3, 4.5]], dtype=dtype, device=device, requires_grad=True)
@@ -144,6 +161,13 @@ def main():
     expect_error(TypeError, lambda: context.DynamicsContext(batch))
     passed.append("DynamicsContext keywords, masks and identities")
 
+    if tagged:
+        assert ctx.previous_graph_indices is None
+        previous = torch.tensor([2, 0, -1, 1, -1], device=device)
+        admission = context.DynamicsContext(batch=batch, previous_graph_indices=previous)
+        assert admission.previous_graph_indices is previous
+        passed.append("admission context accepts previous indices and arrival sentinels")
+
     class Stage(Enum):
         BEFORE = 0
 
@@ -163,8 +187,8 @@ def main():
     # These aliases import no actual nvalchemi package and perform no fallback.
     assert not any(n == "nvalchemi" or n == "nvalchemiops" for n in sys.modules)
     result = {
-        "status": "passed", "candidate_framework_sha": FRAMEWORK_SHA,
-        "source_root": str(root), "source_hashes": SOURCE_HASHES,
+        "status": "passed", "candidate_framework_sha": TAG_SHA if tagged else FRAMEWORK_SHA,
+        "source_root": str(root), "source_hashes": hashes,
         "device": str(device), "dtype": ["float32", "float64"],
         "cases_passed": len(passed), "cases": passed,
         "python": platform.python_version(), "torch": torch.__version__,
