@@ -1,5 +1,9 @@
 # alchemi-hygon
 
+> **S2 候选分支**　当前 packages 为未经海光适配的 Framework 0.4.0 和 Ops 0.6.0。
+> 运行原有 DCU 示例请使用本地 develop 的 9ee1a1a。下文的安装和能力记录适用于旧基线。
+> [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
+
 海光 DCU 原子模拟框架开发项目，基于 NVIDIA nvalchemi-toolkit 和
 nvalchemi-toolkit-ops 的锁定源码，保留 framework / ops 两个包与上游公共接口，
 通过 Torch reference、HIP 等路径逐步适配。当前是开发基线，已验证功能均有明确范围；

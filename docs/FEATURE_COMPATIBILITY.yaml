@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
-  "upstream_lock": "docs/UPSTREAM_LOCK.yaml",
+  "upstream_lock": "docs/history/UPSTREAM_LOCK-9ee1a1a.yaml",
+  "evidence_scope": "Historical DCU baseline 9ee1a1a only. No feature verification carries over to the S2 import.",
+  "candidate_lock": "docs/UPSTREAM_LOCK.yaml",
+  "candidate_review": "reports/upstream-s2-2026-12.md",
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

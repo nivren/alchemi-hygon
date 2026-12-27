@@ -1,5 +1,14 @@
 # 当前开发状态
 
+## 2026-12-27 · S2 隔离分支
+
+当前 packages 已原样导入 Framework v0.4.0、Ops v0.6.0，状态为 Candidate。
+原有 DCU 后端与本地测试仍由 9ee1a1a 保存，待分批恢复。无 Warp 环境下公开 Batch、Dynamics
+和 MACEWrapper 导入受阻。Framework 上游文件头检查有一处原生失败。
+见[核验报告](../reports/upstream-s2-2026-12.md)和[逐文件迁移表](../reports/upstream-s2-files.tsv)。
+
+## 以下为原 develop 和 S1 记录
+
 更新：2026-12-27。此页汇总当前基线、已验证范围与限制；完整应用场景见
 [实现状态与应用能力矩阵](IMPLEMENTATION_STATUS_MATRIX.md)，逐特性条件见
 [特性契约](FEATURE_COMPATIBILITY.yaml)，原始日期的结果见[验证报告索引](../reports/README.md)。

@@ -1,5 +1,13 @@
 # 上游锁定与导入依据
 
+## 2026-12-27 · S2 双包原样导入
+
+独立 sync/upstream-2026-12 的 [源码锁](UPSTREAM_LOCK.yaml) 指向 Framework v0.4.0
+和 Ops v0.6.0，均为非 squash subtree。状态为 Candidate。旧版 [9ee1a1a 锁](history/UPSTREAM_LOCK-9ee1a1a.yaml)
+与下文 LP-001～092 保留作为迁移输入，尚未应用到新树。后续 skin、收敛掩码及缓存隔离
+改动按 68cfb97、66b5ccf、b77bd4b 跟踪。详见[迁移计划及验收条件](../reports/upstream-s2-2026-12.md)。
+复现此前静态差异时请使用当时的完整工作树，以免把候选与自身比较。
+
 ## 2026-10-09：D 阶段隔离升级评估
 
 C 已签名收口 `ad189987b94b8b97b3332ee8982c960a3ce6a5e6`。D 在
