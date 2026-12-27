@@ -177,10 +177,11 @@ class _NdofRecorder:
 class TestAdmissionPath:
     """Systems admitted into a stage that has stepped get their own ndof."""
 
-    def test_inflight_refill(self):
+    @pytest.mark.parametrize("backend", [None, "torch_reference"])
+    def test_inflight_refill(self, backend):
         """Mixed-size refills keep ``nhc_ndof == 3 * N`` on every step."""
         sampler = SizeAwareSampler(_SizedDataset((2, 9, 4, 12, 6)), max_batch_size=2)
-        dynamics = _nose_hoover(n_steps=2)
+        dynamics = _nose_hoover(n_steps=2, backend=backend)
         recorder = _NdofRecorder(dynamics)
         stage = FusedStage(
             sub_stages=[(0, dynamics)],
