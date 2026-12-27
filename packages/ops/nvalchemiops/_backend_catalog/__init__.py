@@ -15,6 +15,8 @@
 
 from nvalchemiops._backend_types import Implementation
 from .legacy import IMPLEMENTATIONS
+from .dynamics import IMPLEMENTATIONS as DYNAMICS
+from .observability import IMPLEMENTATIONS as OBSERVABILITY
 from .neighbors import IMPLEMENTATIONS as NEIGHBORS
 
 
@@ -22,6 +24,8 @@ def default_implementations() -> tuple[Implementation, ...]:
     return (
         *IMPLEMENTATIONS,
         *NEIGHBORS,
+        *DYNAMICS,
+        *OBSERVABILITY,
         Implementation(
             implementation_id="torch_reference.storage-v1",
             family="torch_reference",
