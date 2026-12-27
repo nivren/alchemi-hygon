@@ -872,6 +872,27 @@ class TestFusedStage:
         # Should stop after 1 step since all migrate to exit_status=1
         assert fused.step_count == 1
 
+    def test_graduated_kinematics_stay_frozen(self) -> None:
+        """A graduated sample must not drift or accelerate beside an active one."""
+        dynamics = DemoDynamics(model=CompilerFriendlyModel(), n_steps=3, dt=0.1)
+        fused = FusedStage(sub_stages=[(0, dynamics)])
+        batch = create_batch_with_status(n_graphs=2)
+        batch.status = torch.tensor([0, fused.exit_status])
+        batch.positions.fill_(1.0)
+        batch.velocities = torch.ones_like(batch.positions)
+        batch.forces.fill_(-2.0)
+        positions = batch.positions.clone()
+        velocities = batch.velocities.clone()
+
+        batch, graduated = fused.step(batch)
+
+        assert graduated is None
+        assert batch.status.tolist() == [0, fused.exit_status]
+        assert torch.equal(batch.positions[1], positions[1])
+        assert torch.equal(batch.velocities[1], velocities[1])
+        assert not torch.equal(batch.positions[0], positions[0])
+        assert not torch.equal(batch.velocities[0], velocities[0])
+
     def test_run_matches_standalone_dynamics(self) -> None:
         """Single-stage fused and standalone runs have identical trajectories."""
         model = CompilerFriendlyModel()

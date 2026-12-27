@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S4.1 已退出体系的坐标和速度
+
+新增 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStage::test_graduated_kinematics_stay_frozen`，env213 CPU、显式 Torch reference 存储下通过。两个单原子体系以非零速度和力开始，DemoDynamics 执行一步后，已退出体系的坐标和速度逐元素完全不变，活跃体系两者均更新。未覆盖其他积分器、补位或 DCU。日志见主工作树 artifacts/upstream-sync-2026-12/s41-kinematics.log。
+
 ## 2026-12-28 · S4.1 已退出体系的模型输出
 
 原测试 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStageSubstageHooks::test_shared_compute_preserves_graduated_model_outputs`
