@@ -47,7 +47,7 @@ def test_unavailable(request_name):
         {"dtype": torch.float16},
         {"device": "meta"},
         {"features": ["unregistered"]},
-        {"operation": "neighbor_list"},
+        {"operation": "unregistered_operation"},
     ],
 )
 def test_capability_filter(options):
