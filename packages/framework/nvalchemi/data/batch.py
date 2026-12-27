@@ -42,6 +42,8 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 from torch import Tensor
+
+from nvalchemi.data.storage_backend import current_storage_backend, storage_kernel
 from torch import distributed as dist
 from torch.distributed import ProcessGroup, Work
 
@@ -1839,7 +1841,7 @@ class Batch(DataMixin):
         Grouped transfers use host scalar reads and data-dependent source
         compaction and are intended to run outside ``torch.compile`` regions.
 
-        The copy runs as a Warp kernel over both batches' raw pointers, so a
+        The copy operates on both batches on the same device. A
         source on another device is rejected rather than moved: moving it would
         hide a per-step host-device transfer inside what callers use as an
         in-place buffer write.
@@ -1939,7 +1941,7 @@ class Batch(DataMixin):
                 copied_mask.copy_(copy_mask)
             return
 
-        from nvalchemi.data.buffer_kernels import shift_put_segments
+        shift_put_segments = storage_kernel("shift_put_segments")
 
         fit_mask = torch.ones(n, device=device, dtype=torch.bool)
 
@@ -2011,8 +2013,17 @@ class Batch(DataMixin):
             copied_mask = getattr(self, "_copied_mask", None)
             if copied_mask is None:
                 raise ValueError("defrag requires copied_mask or a prior put")
-        self._invalidate_group_layout()
         self._prevalidate_buffer_defrag()
+        if "group_idx" in self:
+            _complete_group_mask(self.group_layout, copied_mask)
+        rebase = (
+            current_storage_backend().family == "torch_reference"
+            and "neighbor_list" in self
+        )
+        if rebase:
+            old_atoms = self.batch_ptr.clone()
+            old_edges = self.level_ptr("edges").clone()
+        self._invalidate_group_layout()
         # Keep the historical built-in order, then compact each materialized
         # custom level in schema order using the same graph mask.
         legacy_groups = ("system", "atoms", "edges")
@@ -2025,6 +2036,12 @@ class Batch(DataMixin):
             group = self._storage.groups.get(group_name)
             if group is not None:
                 group.defrag(copied_mask=copied_mask)
+        if rebase:
+            storage_kernel("shift_put_segments")(
+                self.neighbor_list, old_edges, old_atoms, self.level_ptr("edges"),
+                self.batch_ptr, ~copied_mask.to(self.device, dtype=torch.bool),
+                0, self.neighbor_list.shape[0],
+            )
         if hasattr(self, "_copied_mask"):
             object.__delattr__(self, "_copied_mask")
         if "group_idx" in self:
@@ -2879,6 +2896,8 @@ class Batch(DataMixin):
                     continue
                 dest_dtype = dest_group[field].dtype
                 source_dtype = source_group[field].dtype
+                if dest_group[field].shape[1:] != source_group[field].shape[1:]:
+                    raise ValueError(f"Level '{level}' field '{field}' has incompatible shapes")
                 if dest_dtype != source_dtype:
                     raise ValueError(
                         f"Level '{level}' field '{field}' has incompatible buffer "

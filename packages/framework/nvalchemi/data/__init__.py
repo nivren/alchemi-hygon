@@ -29,9 +29,11 @@ from nvalchemi.data.datapipes import (
 )
 from nvalchemi.data.group_layout import GroupLayout
 from nvalchemi.data.level_storage import LevelSchema, resolve_device
+from nvalchemi.data.storage_backend import storage_backend
 from nvalchemi.data.transforms import Compose
 
 __all__ = [
+    "storage_backend",
     # Core
     "AtomicData",
     "Batch",

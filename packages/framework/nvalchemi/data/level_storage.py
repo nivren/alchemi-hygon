@@ -94,6 +94,8 @@ import torch
 from tensordict import TensorDict
 from torch import Tensor
 
+from nvalchemi.data.storage_backend import storage_kernel, current_storage_backend
+
 # ---------------------------------------------------------------------------
 # Type aliases
 # ---------------------------------------------------------------------------
@@ -695,22 +697,25 @@ class LevelSchema:
 _INT32_MAX: int = 2**31 - 1
 
 
+_BUFFER_DTYPES = frozenset({torch.bool, torch.int32, torch.int64, torch.float32, torch.float64})
+
+
 def _validate_buffer_field_pairs(
     destination: TensorDict,
     source: TensorDict,
 ) -> list[str]:
     """Validate participating buffer fields and return them in destination order."""
-    from nvalchemi.data.buffer_kernels import TORCH_TO_WP
-
     fields = [key for key in destination.keys() if key in source.keys()]
     for key in fields:
+        if destination[key].shape[1:] != source[key].shape[1:]:
+            raise ValueError(f"Field '{key}' has incompatible shapes")
         dest_dtype = destination[key].dtype
         source_dtype = source[key].dtype
         if dest_dtype != source_dtype:
             raise ValueError(
                 f"Field '{key}' has incompatible dtypes: {dest_dtype} vs {source_dtype}"
             )
-        if dest_dtype not in TORCH_TO_WP:
+        if dest_dtype not in _BUFFER_DTYPES:
             raise ValueError(
                 f"Field '{key}' dtype {dest_dtype} is not supported by buffer kernels"
             )
@@ -719,12 +724,10 @@ def _validate_buffer_field_pairs(
 
 def _validate_buffer_field_dtypes(data: TensorDict) -> list[str]:
     """Validate buffer field dtypes and return fields in storage order."""
-    from nvalchemi.data.buffer_kernels import TORCH_TO_WP
-
     fields = list(data.keys())
     for key in fields:
         dtype = data[key].dtype
-        if dtype not in TORCH_TO_WP:
+        if dtype not in _BUFFER_DTYPES:
             raise ValueError(
                 f"Field '{key}' dtype {dtype} is not supported by buffer kernels"
             )
@@ -1482,7 +1485,7 @@ class UniformLevelStorage(BaseLevelStorage):
         The first ``len(self)`` slots are treated as occupied, so a storage
         without a fill count (``_num_kept``) counts as full and nothing fits.
         """
-        from nvalchemi.data.buffer_kernels import compute_put_fit_mask_per_system
+        compute_put_fit_mask_per_system = storage_kernel("compute_put_fit_mask_per_system")
 
         n_src = len(source)
         if source_mask.shape[0] != n_src:
@@ -1512,7 +1515,7 @@ class UniformLevelStorage(BaseLevelStorage):
         remaining slots are copied. ``len(self)`` is the fill count
         (``_num_kept``) of a pre-allocated buffer. A storage without one
         counts as full, so nothing is copied.
-        Uses Warp buffer kernels. If copied_mask is provided, it is updated in
+        Uses the selected storage backend. If copied_mask is provided, it is updated in
         place with True for each row that was copied.
 
         Parameters
@@ -1529,7 +1532,7 @@ class UniformLevelStorage(BaseLevelStorage):
             Number of True entries in ``mask``. Supply only when all selected
             rows are known to fit. Avoids a host sync to count copied rows.
         """
-        from nvalchemi.data.buffer_kernels import put_masked_per_system
+        put_masked_per_system = storage_kernel("put_masked_per_system")
 
         if self._data.is_empty() or src._data.is_empty():
             raise ValueError("put requires non-empty source and dest")
@@ -1603,7 +1606,7 @@ class UniformLevelStorage(BaseLevelStorage):
         Self
             For method chaining.
         """
-        from nvalchemi.data.buffer_kernels import defrag_per_system
+        defrag_per_system = storage_kernel("defrag_per_system")
 
         if self._data.is_empty():
             return self
@@ -1982,7 +1985,7 @@ class SegmentedLevelStorage(BaseLevelStorage):
                         )
 
         seg_idx = self._normalize_segment_index(idx)
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and current_storage_backend().family == "warp":
             self._lazy_init_batch_ptr()
             return _expand_segments_warp(seg_idx, self._batch_ptr, torch.int64)
 
@@ -2331,7 +2334,7 @@ class SegmentedLevelStorage(BaseLevelStorage):
             If *num_selected* is not given and the resulting segmented pointer
             would exceed the signed int32 range.
         """
-        from nvalchemi.data.buffer_kernels import put_masked_segmented
+        put_masked_segmented = storage_kernel("put_masked_segmented")
 
         source_fieldless = src._data.is_empty()
         dest_fieldless = self._data.is_empty()
@@ -2419,10 +2422,15 @@ class SegmentedLevelStorage(BaseLevelStorage):
         dest_batch_ptr = self._batch_ptr
         # Require room for at least one new segment.
         if dest_batch_ptr.shape[0] <= num_dest_segments + 2:
+            out_mask.zero_()
             return
         # A buffer source keeps spare pointer slots past its n_seg segments.
         # The kernels size their launch from the pointer they are given, so
         # pass only the occupied boundaries to match the n_seg-long mask.
+        if num_selected is None and current_storage_backend().family == "torch_reference":
+            fit = torch.empty_like(mask)
+            self.compute_put_per_system_fit_mask(src, mask, fit)
+            mask = fit
         src_batch_ptr = src._batch_ptr[: n_seg + 1]
         first_key, *remaining_keys = fields
         new_num_dest = put_masked_segmented(
@@ -2483,7 +2491,7 @@ class SegmentedLevelStorage(BaseLevelStorage):
         Self
             For method chaining.
         """
-        from nvalchemi.data.buffer_kernels import defrag_segmented
+        defrag_segmented = storage_kernel("defrag_segmented")
 
         if self._data.is_empty():
             n_seg = len(self)
