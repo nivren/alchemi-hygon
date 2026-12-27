@@ -243,6 +243,7 @@
           "reports/upstream_inventory.json",
           "reports/g2-upstream-inflight-reference.md",
           "reports/g2-upstream-fusedstage-state-sinks-reference.md",
+          "reports/optimization-2026-12-27.md",
           "reports/g2-upstream-sampler-reference.md",
           "reports/g2-mace-fire2-inflight-reference.md"
         ],

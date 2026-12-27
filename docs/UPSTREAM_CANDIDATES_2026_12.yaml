@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "candidate_id": "upstream-2026-12-tags",
+  "status": "Candidate",
+  "observed_date": "2026-12-27",
+  "local_commit": "b77bd4b868fac8428c64c6df43c7fe563824f3cb",
+  "source_acquisition": "Official GitHub tags fetched into artifacts/upstream-delta-cache. Bugfix hints inherited from October for ancestry checks only.",
+  "validation": {
+    "static_delta": "2026-12",
+    "candidate_runtime": "not_run",
+    "hardware": "not_run",
+    "baseline_promotion": "not_authorized"
+  },
+  "repositories": {
+    "nvalchemi-toolkit": {
+      "url": "https://github.com/NVIDIA/nvalchemi-toolkit.git",
+      "observed_ref": "v0.4.0",
+      "commit": "613b499f97694a0db988fddcaa790568f5415187"
+    },
+    "nvalchemi-toolkit-ops": {
+      "url": "https://github.com/NVIDIA/nvalchemi-toolkit-ops.git",
+      "observed_ref": "v0.6.0",
+      "commit": "a0900f6fafebefb32731a461fae12dec71905288"
+    }
+  },
+  "bugfix_hints": [
+    {
+      "id": "UBF-009",
+      "repository": "ops",
+      "fix_commit": "6967a46d39418cfeb0ea962fa7b85daaaa49a0d0",
+      "upstream_pr": "https://github.com/NVIDIA/nvalchemi-toolkit-ops/pull/194",
+      "review_scope": "候选 cell_filter.py 已见相关行晶格公式，保留本地测试，未验证完整数值等价"
+    },
+    {
+      "id": "UBF-011",
+      "repository": "ops",
+      "fix_commit": "6967a46d39418cfeb0ea962fa7b85daaaa49a0d0",
+      "upstream_pr": "https://github.com/NVIDIA/nvalchemi-toolkit-ops/pull/194",
+      "review_scope": "候选 cell_filter.py 已见相关行晶格公式，保留本地测试，未验证完整数值等价"
+    }
+  ],
+  "review_notes": [
+    {
+      "area": "依赖",
+      "evidence": [
+        "两包 pyproject.toml",
+        "Ops __init__.py"
+      ],
+      "assessment": "版本范围匹配，默认 Warp 与 torch extra >=2.10 存在平台差距",
+      "action": "隔离验证，保留产品锁"
+    },
+    {
+      "area": "应用语义",
+      "evidence": [
+        "dynamics/base.py",
+        "hooks/neighbor_list.py",
+        "models/mace.py"
+      ],
+      "assessment": "收敛时序、成员更新、模型参数冻结需要独立回归",
+      "action": "见[升级建议](upstream-review-2026-12.md)"
+    }
+  ]
+}

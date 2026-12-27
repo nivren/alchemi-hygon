@@ -1,6 +1,6 @@
 # 当前开发状态
 
-更新：2026-11-29。此页汇总当前基线、已验证范围与限制；完整应用场景见
+更新：2026-12-27。此页汇总当前基线、已验证范围与限制；完整应用场景见
 [实现状态与应用能力矩阵](IMPLEMENTATION_STATUS_MATRIX.md)，逐特性条件见
 [特性契约](FEATURE_COMPATIBILITY.yaml)，原始日期的结果见[验证报告索引](../reports/README.md)。
 
@@ -27,6 +27,11 @@
 优化内核或生产性能通过。具体边界见[后端能力矩阵](BACKEND_CAPABILITY_MATRIX.md)。
 
 ## 最近集成与验证
+
+2026-12-27 个人分支产品代码 b77bd4b 完成收敛掩码与 HIP skin 缓存复验。
+CPU 基线 669 通过、5 跳过，HCU4 可见的定向套件 128 通过（包括 CPU 和 mock）。
+[微测和限制](../reports/optimization-2026-12-27.md)。尚未合入 develop。
+Framework v0.4.0 / Ops v0.6.0 仅完成[静态审查](../reports/upstream-review-2026-12.md)，产品锁不变。
 
 2026-11-06 本地 `develop` 集成 BFGS 四个提交；使用 `e3605c1` 源码的独立候选复验：
 CPU reference 669 passed / 5 skipped；HCU4 六项基础 smoke、BFGS Ops 18、Framework 24、
