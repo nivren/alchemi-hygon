@@ -6,6 +6,10 @@
 
 ## 当前基线
 
+2026-12-27 本地 develop 已快进到 9ee1a1a。独立 sync/upstream-2026-12 分支完成
+[候选环境 S1](../reports/upstream-s1-2026-12.md)。两包构建和指定隔离模块通过，
+原样 Batch、Dynamics 和 MACEWrapper 导入受 Warp 阻塞。生产环境和上游锁保持原样。
+
 - 本地 `develop` 已纳入 ASE-compatible BFGS 的四个原始提交，集成记录为 `42f3f19`；
   此集成当时未推送。具体 refs 状态应通过 Git 实时检查。
 - 正式源码位于 `packages/framework` 和 `packages/ops`；版本及上游来源见
@@ -30,8 +34,8 @@
 
 2026-12-27 个人分支产品代码 b77bd4b 完成收敛掩码与 HIP skin 缓存复验。
 CPU 基线 669 通过、5 跳过，HCU4 可见的定向套件 128 通过（包括 CPU 和 mock）。
-[微测和限制](../reports/optimization-2026-12-27.md)。尚未合入 develop。
-Framework v0.4.0 / Ops v0.6.0 仅完成[静态审查](../reports/upstream-review-2026-12.md)，产品锁不变。
+[微测和限制](../reports/optimization-2026-12-27.md)。已快进合入本地 develop。
+Framework v0.4.0 / Ops v0.6.0 已完成[静态审查](../reports/upstream-review-2026-12.md)，产品锁不变。
 
 2026-11-06 本地 `develop` 集成 BFGS 四个提交；使用 `e3605c1` 源码的独立候选复验：
 CPU reference 669 passed / 5 skipped；HCU4 六项基础 smoke、BFGS Ops 18、Framework 24、
