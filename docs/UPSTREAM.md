@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-097 S3.5 邻居几何和导数
+
+复用 9ee1a1a 的 batch_query_geometry 扩展并修正向量方向。对照 Ops 0.6.0 torch/neighbors/_autograd.py 的 _NeighborDistanceVectorFn.backward 和 _reconstruct_coo_geometry，统一近零距离导数。后续升级时复核方向、epsilon、坐标与晶胞导数和力损失混合导数。锁定版本不变，见[契约](S35_GEOMETRY_CONTRACT.md)与[报告](../reports/upstream-s35-2026-12.md)。
+
 ## 2026-12-28 · LP-096 S3.4 显式 HIP 批量构图
 
 从 9ee1a1a 恢复五组原生扩展与批量运行时。对照 Ops 0.6.0 的 torch/neighbors/neighbor_utils.py、_autograd.py 对齐 COO 指针和位移。Framework 0.4.0 保留 ON_ADMISSION，并恢复按体系选择性重建。锁定 SHA 不变。升级时按[契约](S34_HIP_CONTRACT.md)复验 wheel 源文件、JIT、变胞和缓存，见[报告](../reports/upstream-s34-2026-12.md)。

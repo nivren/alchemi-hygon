@@ -126,6 +126,36 @@
     "release_stage": "S3.4 Candidate",
     "class": "B"
   },
+  "candidate_neighbor_geometry": {
+    "id": "S35-GEOMETRY-001",
+    "scenario": "Periodic pair geometry and force loss differentiation",
+    "upstream": {
+      "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+      "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+    },
+    "symbols": [
+      "nvalchemiops.torch.neighbors._autograd._NeighborDistanceVectorFn",
+      "nvalchemiops.dispatch.dispatch_neighbor_list",
+      "nvalchemiops._hip_batch_query_geometry.materialize_batch_query_geometry_hip_into"
+    ],
+    "contract": "docs/S35_GEOMETRY_CONTRACT.md",
+    "dependencies": "HIP Torch 2.13, DTK 26.10, rocPRIM and JIT toolchain",
+    "backend": "hip.neighbor.cell_list_torch_geometry-v1",
+    "gradient": "Fixed topology, Torch geometry up to order two. Standalone HIP geometry forward only.",
+    "status": "implemented",
+    "tests": [
+      "packages/ops/test/torch/test_neighbor_geometry_gradients.py",
+      "packages/ops/test/torch/test_hip_batch_query_geometry.py"
+    ],
+    "verification": {
+      "dcu_status": "partial",
+      "scope": "BW1000 eager periodic full MATRIX and COO, FP32 and FP64, linear model force loss",
+      "evidence": "reports/upstream-s35-2026-12.md"
+    },
+    "limitations": "Explicit hybrid strategy only. No native backward, full MLIP training or compile claim.",
+    "release_stage": "S3.5 Candidate",
+    "class": "B"
+  },
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

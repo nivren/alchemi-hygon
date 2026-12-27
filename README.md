@@ -1,6 +1,6 @@
 # alchemi-hygon
 
-> **S3.4 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成[显式 HIP 批量构图适配](reports/upstream-s34-2026-12.md)。
+> **S3.5 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成[HIP 构图与 Torch 几何梯度适配](reports/upstream-s35-2026-12.md)。
 > 运行原有 DCU 示例请使用本地 develop 的 9ee1a1a。下文的安装和能力记录适用于旧基线。
 > [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
 
