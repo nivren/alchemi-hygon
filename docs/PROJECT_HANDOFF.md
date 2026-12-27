@@ -1,7 +1,7 @@
 # 项目背景、兼容性契约与当前交接
 
-> [S3.3 交接](../reports/upstream-s33-2026-12.md)已恢复显式 Torch 邻居参考。
-> 接续 HIP 构图时按新位移定义及[迁移表](../reports/upstream-s2-2026-12.md)核对，重点复验 PBC shift、边序、容量及准入缓存。
+> [S3.4 交接](../reports/upstream-s34-2026-12.md)已恢复显式 HIP 批量构图和 Hook 缓存。
+> 接续工作按[迁移表](../reports/upstream-s2-2026-12.md)核对独立几何算子和梯度。公开 HIP 仍限全表拓扑。
 
 更新时间：2026-11-29。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
 [更早交接记录](history/PROJECT_HANDOFF.md)。当前支持范围以

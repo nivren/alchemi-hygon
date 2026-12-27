@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S3.4 隔离分支
+
+显式 hip 的 Cell List 批量全表已接入 compute_neighbors 和 NeighborListHook，支持带晶胞及 PBC 掩码的 MATRIX、COO 和按体系缓存。仅验证单卡 eager 拓扑，auto、几何梯度和性能均未放行。见[验收报告](../reports/upstream-s34-2026-12.md)。
+
 ## 2026-12-28 · S3.3 隔离分支
 
 显式 torch_reference 已接通 compute_neighbors 和 NeighborListHook 的 dense、cell_list 策略。周期半表使用 cell_list。Ops 0.6.0 的位移方向与旧版相反。下游消费向量的力和能量代码接入时需重新核对符号。单卡验证范围见[报告](../reports/upstream-s33-2026-12.md)。

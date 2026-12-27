@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-096 S3.4 显式 HIP 批量构图
+
+从 9ee1a1a 恢复五组原生扩展与批量运行时。对照 Ops 0.6.0 的 torch/neighbors/neighbor_utils.py、_autograd.py 对齐 COO 指针和位移。Framework 0.4.0 保留 ON_ADMISSION，并恢复按体系选择性重建。锁定 SHA 不变。升级时按[契约](S34_HIP_CONTRACT.md)复验 wheel 源文件、JIT、变胞和缓存，见[报告](../reports/upstream-s34-2026-12.md)。
+
 ## 2026-12-28 · LP-095 S3.3 Torch 邻居参考
 
 以 9ee1a1a 的 Dense、Cell List、分层构建与查询、Hook 容量管理为迁移输入。对照 Ops 0.6.0 的 torch/neighbors/_autograd.py 和 test/neighbors/bindings/torch/test_neighborlist.py 调整位移方向、COO 指针与几何返回。保留 Framework 0.4.0 的 Batch.set_level、ON_ADMISSION 与默认 Warp 分支。后续升级时按[契约](S33_NEIGHBOR_CONTRACT.md)和[报告](../reports/upstream-s33-2026-12.md)复验。
