@@ -1,5 +1,12 @@
 # 上游锁定与导入依据
 
+## 2026-12-27 · LP-093 可选依赖隔离
+
+S3.1 在 S2 的双包锁上重做 LP-003 等补丁中的导入部分。Ops 顶层及 torch 入口检查 Warp 是否存在，
+Framework 延后加载存储内核、动力学算子和分析器，隔离 PhysicsNeMo 管理器。上游版本、依赖声明
+和默认计算后端不变。待上游提供等价隔离后，按[导入契约](S31_IMPORT_CONTRACT.md)和
+[wheel 回归](../reports/upstream-s31-2026-12.md)复核后再移除。
+
 ## 2026-12-27 · S2 双包原样导入
 
 独立 sync/upstream-2026-12 的 [源码锁](UPSTREAM_LOCK.yaml) 指向 Framework v0.4.0

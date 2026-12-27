@@ -4,6 +4,35 @@
   "evidence_scope": "Historical DCU baseline 9ee1a1a only. No feature verification carries over to the S2 import.",
   "candidate_lock": "docs/UPSTREAM_LOCK.yaml",
   "candidate_review": "reports/upstream-s2-2026-12.md",
+  "candidate_imports": {
+    "id": "S31-IMPORT-001",
+    "scenario": "Import public types without Warp or PhysicsNeMo and construct a grouped Batch",
+    "upstream": {
+      "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+      "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+    },
+    "class": "B",
+    "contract": "docs/S31_IMPORT_CONTRACT.md",
+    "symbols": [
+      "nvalchemi.data.Batch",
+      "nvalchemi.dynamics.FusedStage",
+      "nvalchemi.models.MACEWrapper",
+      "nvalchemi.training.TrainingStrategy",
+      "nvalchemiops.torch"
+    ],
+    "dependencies": "S1 env213 without warp-lang and nvidia-physicsnemo",
+    "backend": "Torch tensors on requested device",
+    "gradient": "not exercised",
+    "status": "implemented",
+    "tests": "packages/framework/test/compatibility/test_optional_imports.py",
+    "verification": {
+      "dcu_status": "partial",
+      "scope": "HCU4 Batch construction and grouping only",
+      "evidence": "reports/upstream-s31-2026-12.md"
+    },
+    "limitations": "No grouped put, profiler, simulation or training validation",
+    "release_stage": "S3.1 Candidate"
+  },
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

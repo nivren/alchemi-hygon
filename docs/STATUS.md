@@ -1,5 +1,12 @@
 # 当前开发状态
 
+## 2026-12-27 · S3.1 隔离分支
+
+无 Warp 和 PhysicsNeMo 时已可导入 Batch、Dynamics 公开类型、MACEWrapper 和训练策略。
+候选 wheel 在 CPU 通过 4 项专项测试，在 HCU4 通过 Batch 构造和分组。分组写入相关的
+3 项上游 CPU 测试仍在 buffer_kernels 加载时失败。尚未恢复完整存储、动力学与模型执行。
+见[范围及原始日志索引](../reports/upstream-s31-2026-12.md)。
+
 ## 2026-12-27 · S2 隔离分支
 
 当前 packages 已原样导入 Framework v0.4.0、Ops v0.6.0，状态为 Candidate。
