@@ -1,5 +1,10 @@
 # 当前开发状态
 
+## 2026-12-28 · S4.1 已退出体系的模型输出
+
+原测试 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStageSubstageHooks::test_shared_compute_preserves_graduated_model_outputs`
+在 env213 CPU、显式 storage_backend("torch_reference") 下通过。三个单原子体系分别处于阶段 0、阶段 1 和退出状态。执行一次 FusedStage.step 后，已退出体系的力各分量保持 −13，能量保持 −11。沿用上游实现。仅验证共享模型计算的输出保护，未覆盖坐标、速度、补位或 DCU。日志见主工作树 artifacts/upstream-sync-2026-12/s41-frozen.log。
+
 ## 2026-12-28 · S4.1 首项检查
 
 候选 Framework 0.4.0 已保留 FusedStage.step 无新退出时返回 None 的语义。原测试
