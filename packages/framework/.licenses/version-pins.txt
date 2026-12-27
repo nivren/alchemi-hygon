@@ -1,0 +1,2 @@
+# Legacy constraints are not applied to frozen pylock exports.
+# Leave this file empty of pins; update uv.lock separately to test other versions.
