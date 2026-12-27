@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S4 候选分支
+
+S4.1–4.5 已完成限定验收。显式 Torch 路径覆盖阶段补位与快照、NVE、Langevin、NHC、变胞 FIRE/FIRE2 和 ASE 全 Hessian BFGS。BW1000 单卡验证离线 MACE-MPA-0 水分子力损失反传及显式 HIP BFGS。Torch 参考特征分解可能同步到主机，调用前已提示。默认 Warp、L-BFGS、多卡与性能尚未验收。以[报告](../reports/upstream-s4-2026-12.md)为准，下列 S4.1 记录为过程中间结果。
+
 ## 2026-12-28 · S4.1 已退出体系的坐标和速度
 
 新增 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStage::test_graduated_kinematics_stay_frozen`，env213 CPU、显式 Torch reference 存储下通过。两个单原子体系以非零速度和力开始，DemoDynamics 执行一步后，已退出体系的坐标和速度逐元素完全不变，活跃体系两者均更新。未覆盖其他积分器、补位或 DCU。日志见主工作树 artifacts/upstream-sync-2026-12/s41-kinematics.log。

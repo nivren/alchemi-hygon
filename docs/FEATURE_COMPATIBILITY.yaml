@@ -156,6 +156,158 @@
     "release_stage": "S3.5 Candidate",
     "class": "B"
   },
+  "candidate_s4": [
+    {
+      "id": "S41-LIFECYCLE-001",
+      "scenario": "FusedStage refill, masked steps and independent snapshots",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.base.FusedStage",
+        "nvalchemi.dynamics.base.BaseDynamics.step"
+      ],
+      "contract": "docs/S4_RESTORE_CONTRACT.md",
+      "dependencies": "Torch 2.13, DTK 26.10 on DCU",
+      "backend": "torch_reference",
+      "gradient": "Forward only",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_inactive_dynamics_outputs.py",
+        "packages/framework/test/compatibility/test_heterogeneous_trajectory_reference.py",
+        "packages/framework/test/dynamics/test_inflight.py",
+        "packages/framework/test/dynamics/test_single_loop.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "Heterogeneous snapshots and optimizer admission on BW1000",
+        "evidence": "reports/upstream-s4-2026-12.md"
+      },
+      "limitations": "No distributed pipeline verification",
+      "release_stage": "S4.1 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S42-MD-001",
+      "scenario": "Fixed-cell NVE and NVT continuation",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.integrators.NVE",
+        "nvalchemi.dynamics.integrators.NVTLangevin",
+        "nvalchemi.dynamics.integrators.NVTNoseHoover"
+      ],
+      "contract": "docs/S4_RESTORE_CONTRACT.md",
+      "dependencies": "Torch 2.13, DTK 26.10 on DCU",
+      "backend": "torch_reference",
+      "gradient": "Forward only",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_public_dynamics_reference.py",
+        "packages/framework/test/compatibility/test_dynamics_reference_nhc.py",
+        "packages/framework/test/compatibility/test_dynamics_reference_langevin_restart.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "NVE heterogeneous batch and NVT split trajectories on BW1000",
+        "evidence": "reports/upstream-s4-2026-12.md"
+      },
+      "limitations": "Thermodynamic statistics tested on CPU. No NPT, NPH or domain-parallel NHC",
+      "release_stage": "S4.2 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S43-MACE-001",
+      "scenario": "Trusted offline checkpoint and force loss",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.models.mace.MACEWrapper.from_checkpoint"
+      ],
+      "contract": "docs/S4_RESTORE_CONTRACT.md",
+      "dependencies": "Torch 2.13, DTK 26.10 on DCU, mace-torch and trusted checkpoint",
+      "backend": "Torch MACE",
+      "gradient": "Mixed position and parameter derivatives",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/models/test_mace.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "FP32 MACE-MPA-0 water energy, forces and force-loss backward on BW1000",
+        "evidence": "reports/upstream-s4-2026-12.md"
+      },
+      "limitations": "Supplied graph only. No distributed training or long trajectories",
+      "release_stage": "S4.3 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S44-CELL-001",
+      "scenario": "Stress-driven cell relaxation and alignment",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.optimizers.FIREVariableCell",
+        "nvalchemi.dynamics.optimizers.FIRE2VariableCell",
+        "nvalchemi.dynamics.hooks.cell_align.AlignCellHook"
+      ],
+      "contract": "docs/S4_RESTORE_CONTRACT.md",
+      "dependencies": "Torch 2.13, DTK 26.10 on DCU",
+      "backend": "torch_reference with optional HIP neighbors",
+      "gradient": "Forward only",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_cell_stress_force_reference.py",
+        "packages/framework/test/compatibility/test_variable_cell_workflow.py",
+        "packages/framework/test/compatibility/test_hip_variable_cell_workflow.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "FP32/64 short trajectories with HIP neighbors on BW1000",
+        "evidence": "reports/upstream-s4-2026-12.md"
+      },
+      "limitations": "No HIP-native optimizer or general cell dynamics claim",
+      "release_stage": "S4.4 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S45-BFGS-001",
+      "scenario": "ASE dense BFGS for heterogeneous fixed and variable cells",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.optimizers.ASECompatibleBFGS",
+        "nvalchemi.dynamics.optimizers.ASECompatibleBFGSVariableCell"
+      ],
+      "contract": "docs/S4_RESTORE_CONTRACT.md",
+      "dependencies": "Torch 2.13, DTK 26.10 on DCU, ASE oracle and HIP JIT toolchain, rocSOLVER for explicit library path",
+      "backend": "torch_reference, hip.bfgs-ase-rocsolver-v1, hip.bfgs-ase-jacobi-streams-v1",
+      "gradient": "Forward only",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_ase_bfgs_cell.py",
+        "packages/framework/test/compatibility/test_ase_bfgs_batch_hcu.py",
+        "packages/framework/test/compatibility/test_ase_bfgs_jacobi_hcu.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "BW1000 FP64, explicit HIP solvers and restart",
+        "evidence": "reports/upstream-s4-2026-12.md"
+      },
+      "limitations": "No L-BFGS or auto selection. HIP Torch reference may call host LAPACK",
+      "release_stage": "S4.5 Candidate",
+      "class": "B"
+    }
+  ],
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

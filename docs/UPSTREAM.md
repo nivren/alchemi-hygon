@@ -1,5 +1,15 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-098 至 LP-102 S4
+
+沿用 Framework 0.4.0 和 Ops 0.6.0 的锁。以下各项按 9ee1a1a 的测试和实现对齐新版接口，后续升级按[契约](S4_RESTORE_CONTRACT.md)和[报告](../reports/upstream-s4-2026-12.md)复测。
+
+- LP-098 保留 FusedStage 的入场和首步刷新时序，统一活动掩码，HIP 使用 Torch 流。
+- LP-099 复核 NVE、NVT 的单位、参数重绑、随机计数与链状态。
+- LP-100 复核 MACEWrapper.from_checkpoint 本地文件优先、train 及力损失。
+- LP-101 复核应力转晶胞力、行晶格和变胞 FIRE 联合更新。
+- LP-102 复核独立 ASE BFGS、显式 HIP 运行时组合、分组流及求解残差。上游 L-BFGS 单独保留。
+
 ## 2026-12-28 · LP-097 S3.5 邻居几何和导数
 
 复用 9ee1a1a 的 batch_query_geometry 扩展并修正向量方向。对照 Ops 0.6.0 torch/neighbors/_autograd.py 的 _NeighborDistanceVectorFn.backward 和 _reconstruct_coo_geometry，统一近零距离导数。后续升级时复核方向、epsilon、坐标与晶胞导数和力损失混合导数。锁定版本不变，见[契约](S35_GEOMETRY_CONTRACT.md)与[报告](../reports/upstream-s35-2026-12.md)。
