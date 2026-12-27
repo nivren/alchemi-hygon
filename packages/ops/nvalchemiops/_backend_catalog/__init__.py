@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from nvalchemiops._backend_types import Implementation
+from .legacy import IMPLEMENTATIONS
+
+
+def default_implementations() -> tuple[Implementation, ...]:
+    return (
+        *IMPLEMENTATIONS,
+        Implementation(
+            implementation_id="torch_reference.storage-v1",
+            family="torch_reference",
+            operation="storage",
+            executor="nvalchemiops.storage_reference",
+            executor_owner="ops",
+            entrypoints=(
+                "compute_put_fit_mask_per_system",
+                "put_masked_per_system",
+                "defrag_per_system",
+                "put_masked_segmented",
+                "defrag_segmented",
+                "shift_put_segments",
+            ),
+            dtypes=frozenset({"bool", "int32", "int64", "float32", "float64"}),
+            auto_enabled=False,
+            evidence="docs/S32_STORAGE_CONTRACT.md",
+        ),
+    )
