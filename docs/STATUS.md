@@ -1,5 +1,11 @@
 # 当前开发状态
 
+## 2026-12-28 · S4.1 首项检查
+
+候选 Framework 0.4.0 已保留 FusedStage.step 无新退出时返回 None 的语义。原测试
+`packages/framework/test/dynamics/test_single_loop.py::TestFusedStage::test_counter_and_hook_graduation_reported_in_exit_converged`
+在 env213 CPU、显式 storage_backend("torch_reference") 下通过。第一步无人退出，第二步计数器与收敛 Hook 分别触发两个体系退出。沿用上游实现，未移入旧补丁。日志位于主工作树 artifacts/upstream-sync-2026-12/s41-exit.log。未验证 DCU、冻结体系或补位。
+
 ## 2026-12-28 · S3.5 隔离分支
 
 Ops 显式 hip + cell_list_torch_geometry 支持 HIP 构图、设备内 Torch 距离与向量。单卡 FP32/64 周期全表 MATRIX 和 COO 测试覆盖一、二阶导数和小模型力损失反传。独立 HIP 几何内核仅前向，未注册。默认选择不变。见[报告](../reports/upstream-s35-2026-12.md)。
