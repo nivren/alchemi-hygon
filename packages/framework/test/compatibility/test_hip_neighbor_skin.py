@@ -169,3 +169,29 @@ def test_hip_skin_refreshes_empty_cache_and_replaced_system(tracked_dispatch):
             (1, 2, 0, 0, 0): 1,
             (2, 1, 0, 0, 0): 1,
         }
+
+
+def test_skin_invalidates_on_selection_change(tracked_dispatch, monkeypatch):
+    from dataclasses import replace
+
+    device, calls = tracked_dispatch
+    batch = _batch(device, torch.float64, [[0.125, 2.25]])
+    hook = NeighborListHook(
+        NeighborConfig(cutoff=2.0, format=NeighborListFormat.MATRIX),
+        backend="hip",
+        skin=0.5,
+    )
+    ctx = HookContext(batch=batch)
+    resolve = hook_module.resolve_neighbor_list_backend
+
+    def changed_selection(*args, **kwargs):
+        return replace(resolve(*args, **kwargs), reason="changed resolution")
+
+    with torch.compiler.set_stance("force_eager"):
+        hook(ctx, None)
+        hook(ctx, None)
+        assert calls == [(1, 2.5)]
+        monkeypatch.setattr(hook_module, "resolve_neighbor_list_backend", changed_selection)
+        hook(ctx, None)
+        hook(ctx, None)
+        assert calls == [(1, 2.5)] * 2

@@ -253,7 +253,7 @@ class NeighborListHook:
         self._ref_batch_idx: torch.Tensor | None = None
         self._ref_batch_ptr: torch.Tensor | None = None
         self._ref_system_ids: torch.Tensor | None = None
-        self._ref_cache_key: tuple[str, float, float] | None = None
+        self._ref_cache_key: tuple[BackendSelection, float, float] | None = None
 
         # Neighbor Matrix state: populated after the first build.
         self._neighbor_matrix: torch.Tensor | None = None
@@ -334,7 +334,7 @@ class NeighborListHook:
         )
         if system_ids is not None:
             system_ids = system_ids.reshape(batch.num_graphs)
-        cache_key = (selection.implementation_id, self.config.cutoff, self.skin)
+        cache_key = (selection, self.config.cutoff, self.skin)
         if self.skin > 0.0 and self._ref_cache_key == cache_key:
             rebuild_flags = self._reference_rebuild_flags(
                 batch, cell=cell, pbc=pbc, system_ids=system_ids
