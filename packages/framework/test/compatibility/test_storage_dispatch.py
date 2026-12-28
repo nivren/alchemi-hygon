@@ -177,3 +177,68 @@ def test_storage_device_parity():
 
     for cpu, accelerator in zip(transfer("cpu"), transfer("cuda:0"), strict=True):
         torch.testing.assert_close(cpu, accelerator.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_expand_segments_contract(index_dtype):
+    from nvalchemi.data.storage_backend import storage_kernel
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    with storage_backend("torch_reference"):
+        expand = storage_kernel("expand_segments")
+        ptr = torch.tensor([0, 2, 2, 5], device=device, dtype=torch.int32)
+        ids = torch.tensor([2, 1, 0, 2], device=device, dtype=index_dtype)
+        rows = expand(ids, ptr)
+        assert rows.device == device and rows.dtype == torch.int64
+        assert rows.tolist() == [2, 3, 4, 0, 1, 2, 3, 4]
+        for empty in (ids[:0], ids[1:2]):
+            result = expand(empty, ptr)
+            assert result.shape == (0,) and result.device == device
+        large = torch.tensor([0, 2**30], device=device, dtype=torch.int32)
+        with pytest.raises(OverflowError):
+            expand(ids[2:3].repeat(2), large)
+
+
+def test_segment_selection_uses_registered_kernel(monkeypatch):
+    from nvalchemi.data.level_storage import SegmentedLevelStorage
+    from nvalchemiops import executor
+
+    calls = []
+    load = executor.load_entrypoint
+
+    def track(selection, name):
+        calls.append((selection.implementation_id, name))
+        return load(selection, name)
+
+    monkeypatch.setattr(executor, "load_entrypoint", track)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    level = SegmentedLevelStorage(
+        data={"x": torch.arange(5, device=device)},
+        segment_lengths=[2, 0, 3],
+        device=device,
+    )
+    with storage_backend("torch_reference") as selection:
+        assert level._expand_idx([2, 1, 0]).tolist() == [2, 3, 4, 0, 1]
+        assert calls == [(selection.implementation_id, "expand_segments")]
+        with storage_backend(None):
+            if device.type == "cpu":
+                assert level._expand_idx([0, 2]).tolist() == list(range(5))
+        assert current_storage_backend() is selection
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.int32, torch.int64, torch.float32, torch.float64]
+)
+def test_registered_storage_field_types(dtype):
+    from nvalchemi.data.storage_backend import storage_kernel
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    selection = resolve_backend(
+        "torch_reference", operation="storage", dtype=dtype, device=device
+    )
+    with storage_backend(selection.implementation_id):
+        values = torch.tensor([1, 0, 1], dtype=dtype, device=device)
+        mask = torch.tensor([False, True, False], device=device)
+        storage_kernel("defrag_per_system")(values, mask)
+        torch.testing.assert_close(values, values.new_tensor([1, 1, 0]))
+        assert mask.tolist() == [False, False, True]

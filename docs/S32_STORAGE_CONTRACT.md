@@ -3,3 +3,12 @@
 基于候选锁 Framework 0.4.0 的 data/batch.py 和 data/level_storage.py，Ops 0.6.0 在本地扩展 nvalchemiops.backend。沿用 9ee1a1a 的实现注册、能力检查和选择记录。默认及 None 保持上游路径。显式 storage_backend("torch_reference") 在当前上下文内覆盖 Batch 和各层操作，退出恢复。未知请求、缺少实现、超出能力和未经准入的 auto 都报错。
 
 系统字段 [B,...]、分段字段 [N,...] 支持 bool、int32、int64、float32、float64，源和目标字段形状与类型匹配。沿用上游 int32 分段指针和 bool 掩码。按源顺序追加，受全部层容量约束，组内全收或全拒，空段保留，空选择不写数据。复制后按原子偏移重定位邻居索引。defrag 原位稳定压紧并保留容量，trim 产生紧凑批次。允许输入和输出掩码共用。设备内 Torch 使用当前流，动态计数可同步。前向存储操作，单位和 PBC 原样携带，梯度、编译和性能另验。
+
+## S8.1 分发扩展
+
+延续 S32-STORAGE-001。Framework 持有作用域和上游适配，Ops 持有注册与设备内 Torch 实现。storage-v1 新增 expand_segments(segment_ids, batch_ptr)，与六个写入和压紧入口一起由 storage_kernel 加载。两个包需成对更新。此阶段仍用显式 torch_reference，默认与 None 指向上游。上游 CPU 索引展开保留 Torch 算法，加速设备延迟加载 Warp。直接索引和连续切片沿用原有快速路径。
+
+- 输入为同设备一维 int32/int64 有效段号 [K] 和已校验的 int32 非递减边界 [B+1]。返回新的一维 int64 元素行号 [M]，M 为所选长度总和。按选择顺序保留重复段，空段贡献零行。空选择输出同设备空张量，超过 int32 上限在展开前报 OverflowError。
+- 只读、无别名、前向离散索引，当前流内确定性执行。动态长度允许主机同步。索引无物理单位，PBC 和邻居布局由调用方携带。
+- 框架分发层区分上游内部处理与注册执行器所需的容量预筛选和压紧后邻居重定位，Batch 和 LevelStorage 只查询操作约定。后续 HIP 需在注册前明确这两项责任。显式 HIP、Triton 与 auto 仍拒绝。
+- 验证入口为 Framework test/compatibility/test_storage_dispatch.py。按设备记录选段、成组写入、压紧和邻居偏移。完整工作流、梯度、编译、自动准入及性能各自验收。
