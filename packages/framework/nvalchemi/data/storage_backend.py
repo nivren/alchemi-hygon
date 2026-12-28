@@ -19,10 +19,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib import import_module
 
+import torch
+
 from nvalchemiops.backend import BackendSelection, resolve_backend
 
+
+def _default_storage_backend(hcu_version: str | None) -> BackendSelection:
+    """Use the Hygon build marker even when no accelerator is visible."""
+    request = "torch_reference" if hcu_version else None
+    return resolve_backend(request, operation="storage")
+
+
 _selection = ContextVar(
-    "storage_backend", default=resolve_backend(None, operation="storage")
+    "storage_backend",
+    default=_default_storage_backend(getattr(torch.version, "__hcu_version__", None)),
 )
 
 
@@ -67,8 +77,6 @@ def _upstream_expand_segments(segment_ids, batch_ptr):
         from nvalchemiops.storage_reference import expand_segments
 
         return expand_segments(segment_ids, batch_ptr)
-
-    import torch
 
     from nvalchemi.data.level_storage import _expand_segments_warp
 

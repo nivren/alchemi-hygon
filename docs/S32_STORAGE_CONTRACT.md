@@ -12,3 +12,9 @@
 - 只读、无别名、前向离散索引，当前流内确定性执行。动态长度允许主机同步。索引无物理单位，PBC 和邻居布局由调用方携带。
 - 框架分发层区分上游内部处理与注册执行器所需的容量预筛选和压紧后邻居重定位，Batch 和 LevelStorage 只查询操作约定。后续 HIP 需在注册前明确这两项责任。显式 HIP、Triton 与 auto 仍拒绝。
 - 验证入口为 Framework test/compatibility/test_storage_dispatch.py。按设备记录选段、成组写入、压紧和邻居偏移。完整工作流、梯度、编译、自动准入及性能各自验收。
+
+## S8.2–3 海光存储默认值与边界
+
+海光 PyTorch 的 torch.version.__hcu_version__ 构建标记决定未指定存储时的发行版默认值。取值有效时项目源码及成对安装包选 torch_reference，其他构建沿用上游选择。该规则作用于进程首次导入存储模块，调用 current_storage_backend() 可查 implementation_id。无设备查询。显式 None 或 warp 请求上游路径，依赖错误向上传播。作用域可嵌套，异常退出也恢复。邻居、动力学及 Ops 的 None 选择由各自接口控制。
+
+默认与显式 Torch 均按 S32 验收，含重复选择、空掩码、写满后再写、压紧重填与多层字段。动态 nonzero、repeat_interleave 和容量计数可能同步。参考测试见 test_storage_dispatch.py、上游 test_batch.py 和 test_level_storage.py。

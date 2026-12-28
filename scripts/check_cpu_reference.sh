@@ -17,10 +17,10 @@ export PYTHONDONTWRITEBYTECODE=1
 function run_framework_cpu_tests() {
     "$NVALCHEMI_TEST_PYTHON" -c '
 import sys, pytest, torch
-from nvalchemi.data import storage_backend
+from nvalchemi.data.storage_backend import current_storage_backend
 assert not torch.cuda.is_available()
-with storage_backend("torch_reference"):
-    raise SystemExit(pytest.main(["-q", "--tb=short", *sys.argv[1:]]))
+assert current_storage_backend().family == "torch_reference"
+raise SystemExit(pytest.main(["-q", "--tb=short", *sys.argv[1:]]))
 ' "$@"
 }
 run_framework_cpu_tests packages/framework/test/compatibility packages/framework/test/models/test_lj_torch_reference.py

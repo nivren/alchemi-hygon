@@ -15,7 +15,7 @@ from ase.io import read
 import numpy as np
 import torch
 
-from nvalchemi.data import storage_backend
+from nvalchemi.data.storage_backend import current_storage_backend
 from nvalchemi.dynamics import hip_caller_stream
 
 
@@ -126,7 +126,9 @@ def main(args):
             return super().__call__(ctx, stage)
 
     # The extra host read is only for correctness checks, not timing.
-    with storage_backend("torch_reference"), scope, patch.object(pipeline, "StageBudget", TracedBudget):
+    if current_storage_backend().family != "torch_reference":
+        raise RuntimeError("S7 acceptance requires the Hygon Torch storage default")
+    with scope, patch.object(pipeline, "StageBudget", TracedBudget):
         result = pipeline.run_relaxation(cfg, device=torch.device("cuda"))
     result["source_history"] = sources
     result["run_config"] = cfg.model_dump(

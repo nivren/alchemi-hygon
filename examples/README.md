@@ -1,7 +1,7 @@
 # 项目示例
 
 本分支的 01–09 使用 Framework 0.4.0 和 Ops 0.6.0 的海光候选包。脚本在入口显式选择
-`storage_backend("torch_reference")`，不改变库的默认路径。请使用安装了两个候选 wheel
+`storage_backend("torch_reference")`，与海光 PyTorch 构建下的存储默认值一致。显式 None 请求上游路径。请使用安装了两个候选 wheel
 和 ASE、MACE 的环境，或按 [S5 验收记录](../reports/upstream-s5-2026-12.md)设置源码路径。
 下文的历史机器路径和旧基线实测不构成本候选的验收结果。
 
