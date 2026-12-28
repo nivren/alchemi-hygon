@@ -15,7 +15,7 @@ from ase.io import read
 import numpy as np
 import torch
 
-from nvalchemi.data.storage_backend import current_storage_backend
+from nvalchemi.data.storage_backend import current_storage_backend, storage_backend
 from nvalchemi.dynamics import hip_caller_stream
 
 
@@ -128,8 +128,11 @@ def main(args):
     # The extra host read is only for correctness checks, not timing.
     if current_storage_backend().family != "torch_reference":
         raise RuntimeError("S7 acceptance requires the Hygon Torch storage default")
-    with scope, patch.object(pipeline, "StageBudget", TracedBudget):
+    storage = storage_backend(args.storage) if args.storage else nullcontext()
+    with scope, storage, patch.object(pipeline, "StageBudget", TracedBudget):
+        actual = current_storage_backend().implementation_id
         result = pipeline.run_relaxation(cfg, device=torch.device("cuda"))
+    result["storage_implementation"] = actual
     result["source_history"] = sources
     result["run_config"] = cfg.model_dump(
         mode="json", exclude={"input": {"dir"}, "runtime": {"output_dir", "expandable_segments"}}
@@ -149,6 +152,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("app", "checkpoint", "data-root", "output"):
         parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--storage", choices=("hip", "torch_reference"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--control", action="store_true", help="dedicated stream, standard allocator")
     mode.add_argument("--compare", type=Path, help="summary.json from a control run")
