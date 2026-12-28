@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import shutil
 import sys
+from unittest.mock import patch
 
 from ase.geometry import find_mic
 from ase.io import read
@@ -16,6 +17,43 @@ import torch
 
 from nvalchemi.data import storage_backend
 from nvalchemi.dynamics import hip_caller_stream
+
+
+def check_history(summary):
+    """Fixed S7 workload: eight cohorts, ten updates each, no early exits."""
+    history = summary["status_history"]
+    sources = summary["source_history"]
+    if len(history) != 80 or len(sources) != 80:
+        raise ValueError("Expected 80 complete S7 steps")
+    admitted = set()
+    for step, (state, batch) in enumerate(zip(history, sources, strict=True)):
+        active = 0 if step % 10 == 9 else 8
+        if state != {"step": step, "active": active}:
+            raise ValueError(f"Unexpected status_history at step {step}")
+        ids = set(batch)
+        if len(batch) != 8 or len(ids) != 8:
+            raise ValueError(f"Invalid source IDs at step {step}")
+        if step % 10 == 0:
+            if ids & admitted:
+                raise ValueError(f"Repeated admission at step {step}")
+            admitted.update(ids)
+        elif ids != set(sources[step - 1]):
+            raise ValueError(f"Unexpected replacement at step {step}")
+    if admitted != set(range(64)):
+        raise ValueError("Expected each of the 64 input IDs exactly once")
+
+
+def check_pair(control, candidate):
+    if not control["control"] or candidate["control"]:
+        raise ValueError("Expected dedicated-stream control and caller-stream candidate")
+    for field in (
+        "inputs_sha256", "model_sha256", "run_config", "device", "gpu_arch",
+        "torch_version", "hip_version", "inference_backend", "neighbor_backend",
+        "neighbor_method", "neighbor_backend_selection", "stages", "status_history",
+        "source_history",
+    ):
+        if field not in control or field not in candidate or control[field] != candidate[field]:
+            raise ValueError(f"Missing or mismatched {field}; rerun both arms of S7")
 
 
 def compare(control, candidate):
@@ -43,13 +81,20 @@ def index(summary, names):
     assert summary["inference_backend"] == "e3nn" and summary["neighbor_backend"] == "hip"
     rows = {row["stem"]: row for row in summary["records"]}
     assert set(rows) == {Path(name).stem for name in names}
+    for i, name in enumerate(names):
+        row = rows[Path(name).stem]
+        if (row["source_index"], row["steps"], row["status"], row["exit_reason"]) != (
+            i, 10, "max_steps", 2
+        ):
+            raise ValueError(f"Unexpected input ID or exit for {name}")
+    check_history(summary)
     return rows
 
 
 def main(args):
     sys.path.insert(0, str(args.app.resolve()))
     from apps.relaxation.config import RelaxationConfig
-    from apps.relaxation.pipeline import run_relaxation
+    from apps.relaxation import pipeline
 
     assert torch.version.hip and torch.cuda.device_count() == 1
     names = Path(__file__).with_name("upstream_s7_li64.txt").read_text().splitlines()
@@ -73,8 +118,20 @@ def main(args):
                      stress_gpa=0.1, dt=0.02, max_steps=10)],
     )
     scope = nullcontext() if args.control else hip_caller_stream()
-    with storage_backend("torch_reference"), scope:
-        result = run_relaxation(cfg, device=torch.device("cuda"))
+    sources = []
+
+    class TracedBudget(pipeline.StageBudget):
+        def __call__(self, ctx, stage):
+            sources.append(ctx.batch.source_index.view(-1).tolist())
+            return super().__call__(ctx, stage)
+
+    # The extra host read is only for correctness checks, not timing.
+    with storage_backend("torch_reference"), scope, patch.object(pipeline, "StageBudget", TracedBudget):
+        result = pipeline.run_relaxation(cfg, device=torch.device("cuda"))
+    result["source_history"] = sources
+    result["run_config"] = cfg.model_dump(
+        mode="json", exclude={"input": {"dir"}, "runtime": {"output_dir", "expandable_segments"}}
+    )
     result["inputs_sha256"] = hashes
     result["control"] = args.control
     (out / "summary.json").write_text(json.dumps(result, default=str))
@@ -82,7 +139,7 @@ def main(args):
     print("records", len(rows), "atoms", sum(r["natoms"] for r in rows.values()))
     if args.compare:
         baseline = json.loads(args.compare.read_text())
-        assert baseline["control"] and baseline["inputs_sha256"] == hashes
+        check_pair(baseline, result)
         print(compare(index(baseline, names), rows))
 
 
