@@ -25,7 +25,7 @@ for stream in (torch.cuda.default_stream(), torch.cuda.Stream()):
             torch.cuda.synchronize()
 ```
 
-新增 hip_caller_stream()，显式复用进入 Dynamics 上下文时目标设备的当前流。已绑定的流优先，作用域外仍创建独立流；分配器策略由应用决定。没有更换求逆公式或回退设备。最终 wheel 用另一新环境重新解析 80 包并通过 uv pip check。CPU 兼容性定向测试 41 项通过（含 hip_caller_stream 嵌套、异常清理、预绑定流、CPU/非 HIP 无操作及 FusedStage 传播 4 项），下游 tests/test_pipeline.py 9 项通过，两包许可证文件头检查通过。首次对照运行在冷编译时达到 200 秒超时，退出 124，不计入结果。改用每环境独立缓存，在无可见设备的进程预编译五个 HIP 扩展。
+新增 hip_caller_stream()，显式复用进入 Dynamics 上下文时目标设备的当前流。已绑定的流优先，作用域外仍创建独立流；分配器策略由应用决定。没有更换求逆公式或回退设备。最终 wheel 用另一新环境重新解析 80 包并通过 uv pip check 与 `python -I scripts/check_dcu_install.py`，CPU 与 HCU4（BW1000 64G）各六个参考探针均退出 0。CPU 兼容性定向测试 41 项通过（含 hip_caller_stream 嵌套、异常清理、预绑定流、CPU/非 HIP 无操作及 FusedStage 传播 4 项），同步脚本测试 27 项通过，下游 tests/test_pipeline.py 9 项通过，两包许可证文件头检查通过。首次对照运行在冷编译时达到 200 秒超时，退出 124，不计入结果。改用每环境独立缓存，在无可见设备的进程预编译五个 HIP 扩展。
 
 ### 64 晶体配对复现
 
@@ -40,7 +40,9 @@ for stream in (torch.cuda.default_stream(), torch.cuda.Stream()):
 - 数值对照全部通过 S6 容差（`rtol=2e-8`、`atol=2e-9`、MIC `<= 2e-9 Å`）：最大绝对差为能量 `2.84e-14 eV`、体积 `0`、最大力 `2.81e-14 eV/Å`、最大绝对应力 `1.83e-15 eV/Å³`。64 个终态 CIF 中有 58 个字节哈希不同，ASE 回读后元素顺序、PBC 与晶胞一致，`find_mic` 最大位移差为 `2.31e-15 Å`。
 - 原始输出保存在主工作树 `artifacts/upstream-sync-2026-12/s7/{control,paired}`。
 
-### 限制与边界
+### 合并演练、范围与边界
 
-- 本次 64 晶体配对均以 10 步上限退出，仅验证短轨迹补位、显式 `hip_caller_stream()` 下的默认分配器可用性与数值一致，不代表完整物理收敛、BFGS/多阶段重启、FastEq、长作业、GC 长尾消除、多卡或第三方库自建流场景。
-- `hip_caller_stream()` 为显式上下文策略，不改变未选择该策略或 CPU/NVIDIA 路径，不放行 `auto`。稳定基线仍保持 `develop`（`9ee1a1a`），候选分支未合并或推送。
+- 按约定跳过 S7.3（上游已弃用 `FIREVariableCell` / FIRE 旧路径，不再单独优化 FIRE GC 长尾），保留现有 FIRE 与 `FIRE2` 回归门。
+- 在临时 detached 工作树从 `9ee1a1a` 对候选分支执行 `git merge --no-ff --signoff`，合并后树哈希与候选树完全一致；随后执行 `git revert -s -m 1 HEAD`，回退后树哈希恢复为原稳定基线 `5fccc8a38bfcfd10465f28ab96340dce9417f606`，临时工作树已清理，未移动 `develop` 引用。
+- 本次 64 晶体配对均以 10 步上限退出，仅验证短轨迹补位、显式 `hip_caller_stream()` 下的默认分配器可用性与数值一致，不代表完整物理收敛、BFGS/多阶段重启、FastEq、长作业、多卡或第三方库自建流场景。
+- `hip_caller_stream()` 为显式上下文策略，不改变未选择该策略或 CPU/NVIDIA 路径，不放行 `auto`。稳定基线仍保持 `develop`（`9ee1a1a`），候选分支已完成合并前准备，等待用户明确确认后再执行正式合入。
