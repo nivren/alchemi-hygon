@@ -515,3 +515,11 @@ def test_lj_pair_curvature_and_empty_rows(device, dtype):
     )
     torch.testing.assert_close(energy, x.new_zeros(3))
     torch.testing.assert_close(force, x.new_zeros(x.shape))
+
+
+def test_legacy_torch_backend_shares_dispatchers():
+    from nvalchemiops import backend, dispatch, torch_backend
+
+    assert torch_backend.dispatch_neighbor_list is dispatch.dispatch_neighbor_list
+    assert torch_backend.dispatch_lj_energy_forces is dispatch.dispatch_lj_energy_forces
+    assert torch_backend.resolve_backend is backend.resolve_backend

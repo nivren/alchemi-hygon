@@ -13,16 +13,12 @@ set -euo pipefail
 _baseline_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$_baseline_root"
 
-# shellcheck source=/dev/null
-source scripts/activate_hygon_env.sh project
-
-_baseline_python="$_baseline_root/.venv/bin/python"
+if [[ -z "${NVALCHEMI_TEST_PYTHON:-}" ]]; then
+    # shellcheck source=/dev/null
+    source scripts/activate_hygon_env.sh project
+    NVALCHEMI_TEST_PYTHON="$_baseline_root/.venv/bin/python"
+fi
 export PYTHONPATH="$_baseline_root/packages/framework:$_baseline_root/packages/ops${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
-timeout 90 "$_baseline_python" probes/neighbor_lj_reference.py --device cuda
-timeout 90 "$_baseline_python" probes/pbc_neighbor_reference.py --device cuda
-timeout 90 "$_baseline_python" probes/pbc_cell_list_reference.py --device cuda
-timeout 90 "$_baseline_python" probes/dynamics_reference_velocity_verlet.py --device cuda
-timeout 90 "$_baseline_python" probes/dynamics_reference_kinetics.py --device cuda
-timeout 90 "$_baseline_python" probes/dynamics_reference_fire.py --device cuda
+timeout 150 "$NVALCHEMI_TEST_PYTHON" -B probes/reference_smoke.py --device cuda
