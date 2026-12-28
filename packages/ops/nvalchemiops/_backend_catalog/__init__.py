@@ -21,6 +21,34 @@ from .observability import IMPLEMENTATIONS as OBSERVABILITY
 from .neighbors import IMPLEMENTATIONS as NEIGHBORS
 
 
+_STORAGE = tuple(
+    Implementation(
+        implementation_id=f"{family}.storage-v1",
+        family=family,
+        operation="storage",
+        executor=f"nvalchemiops.storage_{module}",
+        executor_owner="ops",
+        devices=devices,
+        entrypoints=(
+            "compute_put_fit_mask_per_system",
+            "put_masked_per_system",
+            "defrag_per_system",
+            "put_masked_segmented",
+            "defrag_segmented",
+            "shift_put_segments",
+            "expand_segments",
+        ),
+        dtypes=frozenset({"bool", "int32", "int64", "float32", "float64"}),
+        auto_enabled=False,
+        evidence="docs/S32_STORAGE_CONTRACT.md",
+    )
+    for family, module, devices in (
+        ("torch_reference", "reference", frozenset({"cpu", "cuda"})),
+        ("hip", "hip", frozenset({"cuda"})),
+    )
+)
+
+
 def default_implementations() -> tuple[Implementation, ...]:
     return (
         *IMPLEMENTATIONS,
@@ -28,23 +56,5 @@ def default_implementations() -> tuple[Implementation, ...]:
         *INTERACTIONS,
         *DYNAMICS,
         *OBSERVABILITY,
-        Implementation(
-            implementation_id="torch_reference.storage-v1",
-            family="torch_reference",
-            operation="storage",
-            executor="nvalchemiops.storage_reference",
-            executor_owner="ops",
-            entrypoints=(
-                "compute_put_fit_mask_per_system",
-                "put_masked_per_system",
-                "defrag_per_system",
-                "put_masked_segmented",
-                "defrag_segmented",
-                "shift_put_segments",
-                "expand_segments",
-            ),
-            dtypes=frozenset({"bool", "int32", "int64", "float32", "float64"}),
-            auto_enabled=False,
-            evidence="docs/S32_STORAGE_CONTRACT.md",
-        ),
+        *_STORAGE,
     )
