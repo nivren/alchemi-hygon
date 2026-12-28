@@ -36,13 +36,32 @@ def defrag_per_system(source, copied):
     copied.copy_(torch.arange(len(copied), device=copied.device) >= len(kept))
 
 
-def _gather_segments(source, ptr, selected):
+def _segment_rows(ptr, selected, *, check_total=False):
     starts = ptr[selected].long()
     lengths = ptr[selected + 1] - starts
     ends = lengths.cumsum(0)
     offsets = starts - (ends - lengths)
-    rows = torch.repeat_interleave(offsets, lengths)
+    total = None
+    if check_total:
+        # A selection can repeat segments even when the source fits int32.
+        total = int(ends[-1].item()) if ends.numel() else 0
+        if total < 0 or total > torch.iinfo(torch.int32).max:
+            raise OverflowError(
+                f"Selected element count {total} is outside the supported int32 range"
+            )
+    rows = torch.repeat_interleave(offsets, lengths, output_size=total)
     rows += torch.arange(rows.numel(), device=rows.device)
+    return rows, ends
+
+
+def expand_segments(segment_ids, batch_ptr):
+    """Expand normalized segment IDs in order, including repeated selections."""
+    rows, _ = _segment_rows(batch_ptr, segment_ids, check_total=True)
+    return rows
+
+
+def _gather_segments(source, ptr, selected):
+    rows, ends = _segment_rows(ptr, selected)
     return source.index_select(0, rows), ends
 
 

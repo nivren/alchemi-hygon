@@ -41,6 +41,7 @@ def default_implementations() -> tuple[Implementation, ...]:
                 "put_masked_segmented",
                 "defrag_segmented",
                 "shift_put_segments",
+                "expand_segments",
             ),
             dtypes=frozenset({"bool", "int32", "int64", "float32", "float64"}),
             auto_enabled=False,
