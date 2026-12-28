@@ -27,7 +27,6 @@ from nvalchemi.hooks import NeighborListHook
 from nvalchemi.hooks._context import HookContext
 from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 from nvalchemi.neighbors import compute_neighbors
-from nvalchemiops.backend import BackendUnavailableError
 
 
 def _make_data(
@@ -123,9 +122,7 @@ def _hook_boundary(
         backend=backend,
         skin=0.0,
     )
-    NeighborListHook.__call__.__wrapped__(  # type: ignore[attr-defined]
-        hook, HookContext(batch=hook_batch), None
-    )
+    hook(HookContext(batch=hook_batch), None)
     result: dict[str, object] = {
         "skin_zero": {
             "status": "passed",
@@ -141,17 +138,15 @@ def _hook_boundary(
             backend="hip",
             skin=0.5,
         )
-        try:
-            NeighborListHook.__call__.__wrapped__(  # type: ignore[attr-defined]
-                skin_hook, HookContext(batch=Batch.from_data_list(data)), None
-            )
-        except BackendUnavailableError as exc:
-            result["skin_nonzero"] = {
-                "status": "explicitly_rejected",
-                "error": str(exc),
-            }
-        else:
-            raise AssertionError("HIP NeighborListHook unexpectedly accepted skin > 0")
+        skin_batch = Batch.from_data_list(data)
+        skin_hook(HookContext(batch=skin_batch), None)
+        reference = Batch.from_data_list(data)
+        compute_neighbors(
+            reference, cutoff=1.1, format=NeighborListFormat.MATRIX,
+            max_neighbors=256, backend="torch_reference", method="cell_list",
+        )
+        _assert_outputs(skin_batch, reference, "HIP skin versus expanded cutoff")
+        result["skin_nonzero"] = {"status": "passed", "skin": 0.5}
     del device
     return result
 

@@ -15,7 +15,7 @@ from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 
 
 def _call_eager(hook: NeighborListHook, batch: Batch) -> None:
-    NeighborListHook.__call__.__wrapped__(hook, HookContext(batch=batch), None)
+    hook(HookContext(batch=batch), None)
 
 
 def run(device: torch.device) -> dict[str, object]:

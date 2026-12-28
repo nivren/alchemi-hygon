@@ -15,7 +15,7 @@ from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 
 
 def _call(hook: NeighborListHook, batch: Batch) -> None:
-    NeighborListHook.__call__.__wrapped__(hook, HookContext(batch=batch), None)
+    hook(HookContext(batch=batch), None)
 
 
 def _line_batch(num_atoms: int) -> Batch:
