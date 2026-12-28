@@ -21,6 +21,8 @@ for both single and batched systems.
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 
@@ -92,11 +94,20 @@ from nvalchemiops.jax.neighbors.naive_dual_cutoff import (
 # Utility functions
 from nvalchemiops.jax.neighbors.neighbor_utils import (
     NeighborOverflowError,
+    TileBufferOverflow,
+    _validate_dual_cutoff_order,
     allocate_cell_list,
     compute_naive_num_shifts,
     estimate_max_neighbors,
+    get_fixed_capacity_neighbor_list_from_neighbor_matrix,
     get_neighbor_list_from_neighbor_matrix,
     prepare_batch_idx_ptr,
+)
+from nvalchemiops.jax.neighbors.prepared_neighbor_list import (
+    NeighborListState,
+    _execute_prepared_neighbor_list,
+    check_neighbor_list_state,
+    prepare_neighbor_list,
 )
 
 # Rebuild detection
@@ -114,11 +125,13 @@ from nvalchemiops.neighbors.base_dispatch import (
     NEIGHBOR_LIST_STRATEGIES,
     neighbor_list_strategy_run_args,
 )
+from nvalchemiops.neighbors.cell_list import compute_batch_pair_centric_n_outer
+from nvalchemiops.neighbors.cell_list._grid_selection import _validate_grid_policy
 
 
 def neighbor_list(
     positions: jax.Array,
-    cutoff: float,
+    cutoff: float | None = None,
     cell: jax.Array | None = None,
     pbc: jax.Array | None = None,
     batch_idx: jax.Array | None = None,
@@ -129,13 +142,19 @@ def neighbor_list(
     return_neighbor_list: bool = False,
     method: str | None = None,
     wrap_positions: bool = True,
-    **kwargs: dict,
+    *,
+    grid_policy: str = "configured",
+    state: NeighborListState | None = None,
+    **kwargs: Any,
 ):
-    """Compute neighbor list using the appropriate method based on the provided parameters.
+    """Compute an eager neighbor list or execute a prepared route.
 
-    This is the main entry point for JAX users of the neighbor list API. It automatically
-    selects the most appropriate algorithm (naive :math:`O(N^2)` or cell list :math:`O(N)`) based on system
-    size and parameters.
+    Without ``state``, this convenience entry point may select an algorithm,
+    inspect host values, and allocate buffers. That dispatcher is intentionally
+    eager and is not a supported ``jax.jit`` boundary. With a state returned by
+    :func:`prepare_neighbor_list`, it executes the resolved route and returns
+    ``(results, next_state)``. Method-specific functions with explicit buffers
+    and capacities remain the lower-overhead compiled interface.
 
     Parameters
     ----------
@@ -144,9 +163,10 @@ def neighbor_list(
         Each row represents one atom's (x, y, z) position.
         Unwrapped (box-crossing) coordinates are supported when PBC is used;
         the kernel wraps positions internally.
-    cutoff : float
+    cutoff : float, optional
         Cutoff distance for neighbor detection in Cartesian units.
         Must be positive. Atoms within this distance are considered neighbors.
+        May be omitted when ``state`` is supplied.
     cell : jax.Array, shape (3, 3) or (num_systems, 3, 3), optional
         Cell matrix defining the simulation box.
     pbc : jax.Array, shape (3,) or (num_systems, 3), dtype=bool, optional
@@ -157,7 +177,8 @@ def neighbor_list(
         Cumulative atom counts defining system boundaries.
     cutoff2 : float, optional
         Second cutoff distance for neighbor detection in Cartesian units.
-        Must be positive. Atoms within this distance are considered neighbors.
+        Must be positive and greater than or equal to ``cutoff``. Atoms within
+        this distance are considered neighbors.
     half_fill : bool, optional
         If True, only store half of the neighbor relationships to avoid double counting.
         Another half could be reconstructed by swapping source and target indices and inverting unit shifts.
@@ -194,7 +215,22 @@ def neighbor_list(
         wrapped (e.g. by a preceding integration step) to save two
         GPU kernel launches per call. Only applies to naive methods; cell list
         methods handle wrapping internally.
-    **kwargs : dict, optional
+    grid_policy : {"configured", "adaptive"}, default "configured"
+        Grid-sizing policy for supported pair-centric cell-list paths.
+        ``"adaptive"`` opts into geometry/population-based grid selection;
+        ``"configured"`` derives cells per axis from cell dimensions and the
+        cutoff, then applies the configured per-axis minimum and available cell
+        capacity. Other neighbor methods retain their grid behavior. JAX
+        adaptive selection is eager-only.
+    state : NeighborListState, optional
+        State returned by :func:`prepare_neighbor_list`. Its fixed
+        configuration takes precedence. Prepared execution accepts positions,
+        an applicable current cell, selective ``rebuild_flags``, and current
+        ``pair_params`` as runtime inputs and returns ``(results, next_state)``.
+        A ``NeighborListState`` uses configured grid sizing. Adaptive
+        ``grid_policy`` is available only for eager calls without a
+        ``NeighborListState``.
+    **kwargs : Any, optional
         Additional keyword arguments to pass to the method.
 
         max_neighbors : int, optional
@@ -203,6 +239,14 @@ def neighbor_list(
         max_neighbors2 : int, optional
             Maximum number of neighbors per atom within cutoff2.
             Can be provided to aid in allocation for naive dual cutoff method.
+        max_tiles_per_group : int, optional
+            Capacity factor for the intermediate tile-pair buffer used by
+            cluster-tile methods. For ``g`` row groups, the buffer holds
+            ``g * min(g, max_tiles_per_group)`` tile pairs. Increasing the value
+            up to ``g`` uses more memory and accommodates more candidate tile
+            pairs. Eager calls estimate the value when it is ``None``.
+            Transformed or compiled calls require a positive static Python
+            integer. See :ref:`cluster-tile-buffer-capacity` for sizing details.
         neighbor_matrix : jax.Array, optional
             Pre-shaped array of shape (num_rows, max_neighbors) for neighbor indices,
             where ``num_rows`` is ``total_atoms`` normally and
@@ -248,8 +292,19 @@ def neighbor_list(
             cell list construction.
         max_atoms_per_system : int, optional
             Maximum number of atoms per system. Used in batch naive implementation
-            with PBC. If not provided, it will be computed automatically.
+            with PBC for full-row launch sizing. Every compact partial path,
+            including geometry and pair-output paths, ignores this bound.
             Can be provided to avoid CUDA synchronization.
+        target_indices : jax.Array, optional
+            Select central atoms for a compact partial neighbor list. Repeated
+            and empty valid targets are supported. Topology-only naive partial
+            calls may use CUDA ``method="naive_tile"`` explicitly.
+            ``method="naive"`` lets the direct naive family choose its strategy
+            automatically; ``method=None`` uses calibrated method selection.
+            Explicit tile rejects CPU. Distances, vectors, and pair-function
+            outputs are scalar-only and reject explicit tile. Eager calls reject
+            out-of-bounds indices; under ``jax.jit`` callers must prevalidate
+            them.
         return_distances : bool, default=False
             Also return per-pair distances ``|r_ij|``, differentiable w.r.t.
             positions (and cell). Matrix layout is
@@ -264,13 +319,27 @@ def neighbor_list(
             Boolean flags selecting which systems to re-enumerate; systems whose
             flag is ``False`` keep their previous output.
 
-    Note
-    ----
+    Notes
+    -----
+    Cost estimation, automatic dispatch, host-side inspection of capacity
+    diagnostics, and capacity growth belong outside ``jax.jit``. The direct
+    compiled boundaries are
+    :func:`naive_neighbor_list`, :func:`batch_naive_neighbor_list`,
+    their dual-cutoff variants,
+    :func:`cell_list`, :func:`batch_cell_list`,
+    :func:`cluster_tile_neighbor_list`, and
+    :func:`batch_cluster_tile_neighbor_list`. Their allocation-driving values
+    must be static, and matrix/segmented outputs require fixed capacity.
+    Naive scalar and tile strategies support this boundary. Cell-list compiled
+    calls support atom-centric queries directly. Pair-centric queries require
+    static launch metadata computed from concrete cell-list sizing outside
+    ``jax.jit``.
+
     ``pair_fn`` is supported by the JAX bindings for single-cutoff neighbor
     lists. The naive and atom-centric cell-list paths use JAX kernel wrappers,
     while tiled paths use ``jax_callable``. Cluster-tile pair outputs are
-    limited to CUDA float32 eligible systems; COO pair outputs on that path are
-    eager-only. ``target_indices`` is supported by naive and cell-list paths,
+    limited to CUDA float32 eligible systems; compact COO pair outputs on that
+    path use eager shape compaction. ``target_indices`` is supported by naive and cell-list paths,
     including batched naive/cell-list and low-level cell-list query wrappers,
     with compact target rows. The ``pair_centric`` strategy and cluster-tile
     methods reject ``target_indices``; use ``atom_centric`` for equivalent
@@ -287,11 +356,22 @@ def neighbor_list(
           - With PBC, matrix format: ``(neighbor_matrix, num_neighbors, neighbor_matrix_shifts)``
           - With PBC, list format: ``(neighbor_list, neighbor_ptr, neighbor_list_shifts)``
 
+          For naive and cell-list methods, supplying ``coo_capacity`` makes the
+          list format fixed-capacity and appends
+          ``(num_neighbors, metadata_valid)`` after the topology arrays.
+          ``neighbor_ptr`` describes the stored prefix; ``num_neighbors``
+          contains the required count for every row when ``metadata_valid`` is
+          true, and contains ``-1`` otherwise.
+
         **Dual cutoff:**
           - No PBC, matrix format: ``(neighbor_matrix1, num_neighbors1, neighbor_matrix2, num_neighbors2)``
           - No PBC, list format: ``(neighbor_list1, neighbor_ptr1, neighbor_list2, neighbor_ptr2)``
           - With PBC, matrix format: ``(neighbor_matrix1, num_neighbors1, neighbor_matrix_shifts1, neighbor_matrix2, num_neighbors2, neighbor_matrix_shifts2)``
           - With PBC, list format: ``(neighbor_list1, neighbor_ptr1, neighbor_list_shifts1, neighbor_list2, neighbor_ptr2, neighbor_list_shifts2)``
+
+          For naive dual-cutoff methods with ``coo_capacity``, each cutoff group
+          appends its own ``(num_neighbors, metadata_valid)`` pair. ``cutoff2``
+          must be greater than or equal to ``cutoff``.
 
         **Components returned:**
 
@@ -303,8 +383,8 @@ def neighbor_list(
               for partial lists. Row ``r`` contains neighbors for atom ``r`` or
               ``target_indices[r]`` respectively.
             - If ``return_neighbor_list=True``: Returns ``neighbor_list`` with shape
-              (2, num_pairs), dtype int32, in COO format [source_rows, target_atoms].
-              With ``target_indices``, source rows are compact row ids.
+              (2, num_pairs), dtype int32, in COO format [central_rows, neighbor_atoms].
+              With ``target_indices``, central rows are compact row ids.
 
         - **num_neighbor_data** (array): Information about the number of neighbors for each atom,
           format depends on ``return_neighbor_list``:
@@ -350,9 +430,23 @@ def neighbor_list(
     batch_naive_neighbor_list : Batched naive algorithm
     batch_cell_list : Batched cell list algorithm
     batch_cluster_tile_neighbor_list : Batched cluster-pair tile algorithm
+    prepare_neighbor_list : Prepare managed repeated execution
+    check_neighbor_list_state : Report sticky prepared-state failures
     """
+    _validate_grid_policy(grid_policy)
+    if state is not None:
+        if grid_policy == "adaptive":
+            raise ValueError(
+                "grid_policy='adaptive' is not supported with NeighborListState; "
+                "NeighborListState uses configured grid sizing"
+            )
+        return _execute_prepared_neighbor_list(positions, cell, state, kwargs=kwargs)
+    if cutoff is None:
+        raise ValueError("cutoff is required when state is not provided")
     if batch_ptr is not None and batch_ptr.shape[0] < 2:
         raise ValueError("batch_ptr must have length at least 2")
+    if cutoff2 is not None:
+        _validate_dual_cutoff_order(cutoff, cutoff2, cutoff1_name="cutoff")
 
     use_pair_fn_option = bool(kwargs.pop("use_pair_fn", False))
     selected_atom_centric_path = str(kwargs.pop("atom_centric_path", "auto"))
@@ -487,6 +581,7 @@ def neighbor_list(
                 fill_value=fill_value,
                 return_neighbor_list=return_neighbor_list,
                 strategy=selected_cell_strategy,
+                grid_policy=grid_policy,
                 atom_centric_path=selected_atom_centric_path,
                 **kwargs,
             )
@@ -528,6 +623,7 @@ def neighbor_list(
                 fill_value=fill_value,
                 return_neighbor_list=return_neighbor_list,
                 strategy=selected_cell_strategy,
+                grid_policy=grid_policy,
                 atom_centric_path=selected_atom_centric_path,
                 **kwargs,
             )
@@ -608,6 +704,9 @@ def neighbor_list(
 __all__ = [
     # High-level API
     "neighbor_list",
+    "NeighborListState",
+    "prepare_neighbor_list",
+    "check_neighbor_list_state",
     "estimate_neighbor_list_costs",
     "suggest_neighbor_list_method",
     # Unbatched neighbor list
@@ -644,9 +743,12 @@ __all__ = [
     "check_neighbor_list_rebuild_needed",
     # Utilities
     "compute_naive_num_shifts",
+    "get_fixed_capacity_neighbor_list_from_neighbor_matrix",
     "get_neighbor_list_from_neighbor_matrix",
     "prepare_batch_idx_ptr",
     "allocate_cell_list",
     "estimate_max_neighbors",
+    "compute_batch_pair_centric_n_outer",
     "NeighborOverflowError",
+    "TileBufferOverflow",
 ]

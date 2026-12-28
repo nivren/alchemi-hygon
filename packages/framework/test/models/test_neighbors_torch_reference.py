@@ -22,7 +22,7 @@ import torch
 
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi._backend import resolve_neighbor_list_backend
-from nvalchemi.models.lj import LennardJonesModelWrapper
+
 from nvalchemi.models.base import NeighborListFormat
 from nvalchemi.neighbors import compute_neighbors
 
@@ -59,7 +59,7 @@ def test_compute_neighbors_torch_reference_preserves_batch_boundaries():
         coo_batch,
         cutoff=2.0,
         format=NeighborListFormat.COO,
-        backend="auto",
+        backend="torch_reference",
     )
     assert coo_batch.neighbor_list.tolist() == [[0, 1], [1, 0], [2, 3], [3, 2]]
 
@@ -255,20 +255,3 @@ def test_compute_neighbors_periodic_cell_list_supports_full_and_half():
     )
     assert half.neighbor_list.shape == (1, 2)
     assert half.neighbor_list_shifts.shape == (1, 3)
-
-
-def test_make_neighbor_hooks_accepts_backend_and_compatibility_alias():
-    """The public spelling is backend; the old alias remains unambiguous."""
-    model = LennardJonesModelWrapper(
-        epsilon=1.0,
-        sigma=1.0,
-        cutoff=2.0,
-        backend="torch_reference",
-    )
-    assert model.make_neighbor_hooks(backend="torch_reference")[0].backend == "torch_reference"
-    assert (
-        model.make_neighbor_hooks(neighbor_backend="torch_reference")[0].backend
-        == "torch_reference"
-    )
-    with pytest.raises(ValueError, match="must agree"):
-        model.make_neighbor_hooks(backend="torch_reference", neighbor_backend="warp")

@@ -51,6 +51,7 @@ from nvalchemiops.backend import BackendSelection
 from nvalchemiops.executor import execute_selected
 
 from nvalchemi._backend import resolve_compute_backend
+from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
 __all__ = [
     "fire_step",
@@ -103,7 +104,6 @@ def _fire_step_op(
 ) -> None:
     import warp as wp
     from nvalchemiops.dynamics.optimizers.fire import fire_step as _fire_step
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
@@ -185,7 +185,6 @@ def _fire_update_op(
 ) -> None:
     import warp as wp
     from nvalchemiops.dynamics.optimizers.fire import fire_update as _fire_update
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
@@ -583,6 +582,18 @@ def fire_update(
 # ---------------------------------------------------------------------------
 
 
+def _fire2_coord_cell(*args, **kwargs):
+    from nvalchemiops.torch.fire2 import fire2_step_coord_cell
+
+    return fire2_step_coord_cell(*args, **kwargs)
+
+
+def _fire2_coord(*args, **kwargs):
+    from nvalchemiops.torch.fire2 import fire2_step_coord
+
+    return fire2_step_coord(*args, **kwargs)
+
+
 def fire2_step_coord(
     positions: torch.Tensor,
     velocities: torch.Tensor,
@@ -760,6 +771,7 @@ def fire2_step_coord_cell(
     tmax: float = 0.08,
     tmin: float = 0.005,
     maxstep: float = 0.1,
+    cell_force_scale: float = 1.0,
     backend: str | None = None,
     selection: BackendSelection | None = None,
 ) -> None:
@@ -803,6 +815,8 @@ def fire2_step_coord_cell(
         Scratch buffer ``[M]`` for max force norm; allocated if None.
     delaystep, dtgrow, dtshrink, alphashrink, alpha0, tmax, tmin, maxstep
         FIRE2 hyperparameters (same semantics as :func:`fire2_step_coord`).
+    cell_force_scale : float
+        Multiplier on the atom count normalizing cell forces.  Default 1.0.
     """
     resolved = resolve_compute_backend(
         backend,
@@ -838,6 +852,7 @@ def fire2_step_coord_cell(
         tmax: float = 0.08,
         tmin: float = 0.005,
         maxstep: float = 0.1,
+        cell_force_scale: float = 1.0,
     ) -> None:
         from nvalchemiops.torch.fire2 import fire2_step_coord_cell as _fire2_coord_cell
 
@@ -864,6 +879,7 @@ def fire2_step_coord_cell(
             tmax=tmax,
             tmin=tmin,
             maxstep=maxstep,
+            cell_force_scale=cell_force_scale,
         )
 
     return execute_selected(
@@ -892,4 +908,5 @@ def fire2_step_coord_cell(
         tmax=tmax,
         tmin=tmin,
         maxstep=maxstep,
+        cell_force_scale=cell_force_scale,
     )

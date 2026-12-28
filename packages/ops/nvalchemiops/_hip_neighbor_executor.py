@@ -1,5 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Public executor adapter for the narrow native-HIP Batch neighbor path.
 
 The native stages intentionally expose caller-owned buffers.  This module is
@@ -18,7 +30,7 @@ low-level plan.
 
 from __future__ import annotations
 
-from typing import Any
+import math
 
 import torch
 
@@ -63,7 +75,7 @@ def _validate_request(
         raise RuntimeError(
             "native HIP neighbor executor requires a visible HIP Torch device"
         )
-    if not isinstance(cutoff, (int, float)) or cutoff <= 0:
+    if not isinstance(cutoff, (int, float)) or not math.isfinite(cutoff) or cutoff <= 0:
         raise ValueError("cutoff must be positive")
     if cell is None or pbc is None:
         raise _unsupported("a periodic cell and pbc tensor are required")
@@ -99,7 +111,7 @@ def _current_cell_metadata(
         raise ValueError("cell-list allocation limits must be positive")
     try:
         inverse_cells = torch.linalg.inv(cells).contiguous()
-    except RuntimeError as exc:
+    except torch.linalg.LinAlgError as exc:
         raise RuntimeError(
             "Cell with volume == 0.0 detected and is not supported"
         ) from exc
@@ -116,9 +128,10 @@ def _current_cell_metadata(
         dimensions.scatter_(1, largest, torch.where(over_limit[:, None], reduced, values))
         over_limit = dimensions.to(torch.float64).prod(1) > _MAX_NBINS
     cells_per_dimension = dimensions.to(torch.int32)
-    neighbor_search_radius = (
-        torch.ceil(cutoff * reciprocal_norm * dimensions).to(torch.int64) + 1
-    ).to(torch.int32)
+    radius = torch.ceil(cutoff * reciprocal_norm * dimensions).to(torch.int64) + 1
+    if bool(((radius < 1) | (radius > torch.iinfo(torch.int32).max - _MAX_NBINS)).any()):
+        raise ValueError("neighbor search radius exceeds int32 indexing range")
+    neighbor_search_radius = radius.to(torch.int32)
     cell_counts = torch.prod(cells_per_dimension.to(torch.int64), dim=1)
     max_int32 = torch.iinfo(torch.int32).max
     if bool(torch.any(cell_counts > max_int32)):
@@ -143,23 +156,16 @@ def _capacity_bounds(
     neighbor_search_radius: torch.Tensor,
 ) -> tuple[int, int]:
     """Return an initial capacity and a finite conservative retry bound."""
-    ptr_cpu = ptr.detach().cpu().tolist()
-    radii_cpu = neighbor_search_radius.detach().cpu().tolist()
-    system_bounds = []
-    for system, radius in enumerate(radii_cpu):
-        atom_count = int(ptr_cpu[system + 1]) - int(ptr_cpu[system])
-        image_cells = 1
-        for value in radius:
-            image_cells *= 2 * int(value) + 1
-        system_bounds.append(max(1, atom_count * image_cells))
-    initial = max(
-        1,
-        max(
-            (int(ptr_cpu[system + 1]) - int(ptr_cpu[system]) for system in range(len(ptr_cpu) - 1)),
-            default=1,
-        ),
-    )
-    return initial, max(system_bounds, default=1)
+    # The initial allocation depends only on population. Bound retries
+    # by the row index width even when image products exceed int64.
+    if ptr.numel() <= 1:
+        return 1, 1
+    populations = ptr.diff().long()
+    limit = torch.iinfo(torch.int32).max
+    bounds = populations.clone()
+    for radius in neighbor_search_radius.long().unbind(1):
+        bounds = (bounds * (2 * radius + 1)).clamp_max_(limit)
+    return max(1, int(populations.max())), max(1, int(bounds.max()))
 
 
 def _allocate_outputs(
@@ -201,7 +207,7 @@ def _allocate_outputs(
     )
 
 
-def neighbor_list(
+def _build_snapshot(
     positions: torch.Tensor,
     cutoff: float,
     cell: torch.Tensor | None = None,
@@ -234,135 +240,111 @@ def neighbor_list(
         target_indices,
         kwargs,
     )
-    if return_neighbor_list and (return_distances or return_vectors):
-        raise _unsupported("COO pair geometry is not admitted")
     assert cell is not None and pbc is not None
-    positions_work = positions.contiguous()
-    ptr = _prepare_batch_ptr(positions_work, batch_idx, batch_ptr)
-    num_systems = int(ptr.numel() - 1)
-    cells, periodic = _normalize_periodic_geometry(
-        cell,
-        pbc,
-        num_systems=num_systems,
-        device=positions_work.device,
-        dtype=positions_work.dtype,
-    )
-    if cells.shape[0] == 0:
-        raise ValueError("native HIP neighbor executor requires at least one system")
-    if max_neighbors is not None:
-        if isinstance(max_neighbors, bool) or not isinstance(max_neighbors, int):
-            raise TypeError("max_neighbors must be an int or None")
-        if max_neighbors <= 0:
-            raise ValueError("native HIP neighbor executor requires positive max_neighbors")
-    resolved_fill = positions_work.shape[0] if fill_value is None else int(fill_value)
-    if resolved_fill < positions_work.shape[0]:
-        raise ValueError("fill_value must be >= num atoms so it cannot collide with an index")
+    # Native launches use getCurrentCUDAStream() on the current device.
+    with torch.cuda.device(positions.device):
+        positions_work = positions.contiguous()
+        ptr = _prepare_batch_ptr(positions_work, batch_idx, batch_ptr)
+        num_systems = int(ptr.numel() - 1)
+        cells, periodic = _normalize_periodic_geometry(
+            cell,
+            pbc,
+            num_systems=num_systems,
+            device=positions_work.device,
+            dtype=positions_work.dtype,
+        )
+        if cells.shape[0] == 0:
+            raise ValueError("native HIP neighbor executor requires at least one system")
+        if max_neighbors is not None:
+            if isinstance(max_neighbors, bool) or not isinstance(max_neighbors, int):
+                raise TypeError("max_neighbors must be an int or None")
+            if max_neighbors <= 0:
+                raise ValueError("native HIP neighbor executor requires positive max_neighbors")
+        resolved_fill = positions_work.shape[0] if fill_value is None else int(fill_value)
+        if resolved_fill < positions_work.shape[0]:
+            raise ValueError("fill_value must be >= num atoms so it cannot collide with an index")
 
-    if positions_work.shape[0] == 0:
-        capacity = 0 if max_neighbors is None else max_neighbors
-        matrix = torch.empty(
-            (0, capacity), dtype=torch.int32, device=positions_work.device
+        if positions_work.shape[0] == 0:
+            capacity = 0 if max_neighbors is None else max_neighbors
+            matrix = torch.empty(
+                (0, capacity), dtype=torch.int32, device=positions_work.device
+            )
+            counts = torch.empty((0,), dtype=torch.int32, device=positions_work.device)
+            shifts = torch.empty(
+                (0, capacity, 3), dtype=torch.int32, device=positions_work.device
+            )
+            return _result(
+                matrix,
+                counts,
+                shifts,
+                return_neighbor_list=return_neighbor_list,
+                distances=(
+                    torch.empty((0, capacity), dtype=positions_work.dtype, device=positions_work.device)
+                    if return_distances else None
+                ),
+                vectors=(
+                    torch.empty((0, capacity, 3), dtype=positions_work.dtype, device=positions_work.device)
+                    if return_vectors else None
+                ),
+            )
+
+        batch_idx_work = torch.repeat_interleave(
+            torch.arange(num_systems, device=positions_work.device, dtype=torch.int32),
+            ptr[1:] - ptr[:-1],
+        ).contiguous()
+        if batch_idx is not None:
+            supplied_batch_idx = batch_idx.to(device=positions_work.device, dtype=torch.int32)
+            if not torch.equal(supplied_batch_idx, batch_idx_work):
+                raise ValueError("batch_idx and batch_ptr describe different layouts")
+        cells_per_dimension, neighbor_search_radius, cell_offsets, inverse_cells = (
+            _current_cell_metadata(cells, cutoff)
         )
-        counts = torch.empty((0,), dtype=torch.int32, device=positions_work.device)
-        shifts = torch.empty(
-            (0, capacity, 3), dtype=torch.int32, device=positions_work.device
+        total_cells = int(torch.prod(cells_per_dimension.to(torch.int64), dim=1).sum().item())
+        atom_periodic_shifts = torch.empty(
+            (positions_work.shape[0], 3), dtype=torch.int32, device=positions_work.device
         )
-        return _result(
-            matrix,
-            counts,
-            shifts,
-            return_neighbor_list=return_neighbor_list,
-            distances=(
-                torch.empty((0, capacity), dtype=positions_work.dtype, device=positions_work.device)
-                if return_distances else None
-            ),
-            vectors=(
-                torch.empty((0, capacity, 3), dtype=positions_work.dtype, device=positions_work.device)
-                if return_vectors else None
-            ),
+        atom_to_cell_mapping = torch.empty_like(atom_periodic_shifts)
+        cell_keys = torch.empty(
+            (positions_work.shape[0],), dtype=torch.int32, device=positions_work.device
+        )
+        cell_counts = torch.empty((total_cells,), dtype=torch.int32, device=positions_work.device)
+        cell_starts = torch.empty_like(cell_counts)
+        cell_atom_list = torch.empty_like(cell_keys)
+        cell_cursor = torch.empty_like(cell_counts)
+        cell_counts.zero_()
+        scan_bytes = cell_starts_hip_workspace_size(cell_counts, cell_starts)
+        scan_workspace = torch.empty(
+            (scan_bytes,), dtype=torch.uint8, device=positions_work.device
+        )
+        build_plan = _TrustedBatchCellBuildPlan.initialize(
+            positions_work,
+            inverse_cells,
+            cells_per_dimension,
+            periodic,
+            batch_idx_work,
+            cell_offsets,
+            atom_periodic_shifts,
+            atom_to_cell_mapping,
+            cell_keys,
+            cell_counts,
+            cell_starts,
+            cell_atom_list,
+            cell_cursor,
+            scan_workspace,
         )
 
-    batch_idx_work = torch.repeat_interleave(
-        torch.arange(num_systems, device=positions_work.device, dtype=torch.int32),
-        ptr[1:] - ptr[:-1],
-    ).contiguous()
-    if batch_idx is not None:
-        supplied_batch_idx = batch_idx.to(device=positions_work.device, dtype=torch.int32)
-        if not torch.equal(supplied_batch_idx, batch_idx_work):
-            raise ValueError("batch_idx and batch_ptr describe different layouts")
-    cells_per_dimension, neighbor_search_radius, cell_offsets, inverse_cells = (
-        _current_cell_metadata(cells, cutoff)
-    )
-    total_cells = int(torch.prod(cells_per_dimension.to(torch.int64), dim=1).sum().item())
-    atom_periodic_shifts = torch.empty(
-        (positions_work.shape[0], 3), dtype=torch.int32, device=positions_work.device
-    )
-    atom_to_cell_mapping = torch.empty_like(atom_periodic_shifts)
-    cell_keys = torch.empty(
-        (positions_work.shape[0],), dtype=torch.int32, device=positions_work.device
-    )
-    cell_counts = torch.empty((total_cells,), dtype=torch.int32, device=positions_work.device)
-    cell_starts = torch.empty_like(cell_counts)
-    cell_atom_list = torch.empty_like(cell_keys)
-    cell_cursor = torch.empty_like(cell_counts)
-    cell_counts.zero_()
-    scan_bytes = cell_starts_hip_workspace_size(cell_counts, cell_starts)
-    scan_workspace = torch.empty(
-        (scan_bytes,), dtype=torch.uint8, device=positions_work.device
-    )
-    build_plan = _TrustedBatchCellBuildPlan.initialize(
-        positions_work,
-        inverse_cells,
-        cells_per_dimension,
-        periodic,
-        batch_idx_work,
-        cell_offsets,
-        atom_periodic_shifts,
-        atom_to_cell_mapping,
-        cell_keys,
-        cell_counts,
-        cell_starts,
-        cell_atom_list,
-        cell_cursor,
-        scan_workspace,
-    )
-
-    initial, upper = _capacity_bounds(ptr, neighbor_search_radius)
-    capacity = initial if max_neighbors is None else max_neighbors
-    while True:
-        outputs = _allocate_outputs(
-            positions_work.shape[0],
-            capacity,
-            positions_work.dtype,
-            positions_work.device,
-            return_distances=return_distances,
-            return_vectors=return_vectors,
-        )
-        (
-            candidate_matrix,
-            candidate_shifts,
-            candidate_counts,
-            public_matrix,
-            public_shifts,
-            public_counts,
-            distances,
-            vectors,
-        ) = outputs
-        # The topology workspace validator inspects candidate_counts before
-        # the first query writes it.  This buffer is an output of the query,
-        # but it must still have a deterministic pre-query value because the
-        # executor allocates the workspace before entering the fused build /
-        # query / materialization runtime.
-        candidate_counts.zero_()
-        topology_workspace = allocate_batch_query_topology_composite_workspace(
-            candidate_matrix, candidate_counts
-        )
-        try:
-            run_native_hip_batch_neighbor_into(
-                build_plan,
-                cells,
-                cutoff,
-                neighbor_search_radius,
+        initial, upper = _capacity_bounds(ptr, neighbor_search_radius)
+        capacity = initial if max_neighbors is None else max_neighbors
+        while True:
+            outputs = _allocate_outputs(
+                positions_work.shape[0],
+                capacity,
+                positions_work.dtype,
+                positions_work.device,
+                return_distances=return_distances,
+                return_vectors=return_vectors,
+            )
+            (
                 candidate_matrix,
                 candidate_shifts,
                 candidate_counts,
@@ -371,31 +353,62 @@ def neighbor_list(
                 public_counts,
                 distances,
                 vectors,
-                topology_workspace,
-                fill_value=resolved_fill,
-                gradient_order=2 if (return_distances or return_vectors) else 0,
+            ) = outputs
+            # The topology workspace validator inspects candidate_counts before
+            # the first query writes it.  This buffer is an output of the query,
+            # but it must still have a deterministic pre-query value because the
+            # executor allocates the workspace before entering the fused build /
+            # query / materialization runtime.
+            candidate_counts.zero_()
+            topology_workspace = allocate_batch_query_topology_composite_workspace(
+                candidate_matrix, candidate_counts
             )
-        except RuntimeError as exc:
-            if "capacity overflow" not in str(exc):
-                raise
-            if max_neighbors is not None:
-                # Hooks use the common overflow type to discover a larger
-                # capacity after a cell contraction, then rebuild explicitly.
-                raise NeighborOverflowError(str(exc)) from exc
-            if capacity >= upper:
-                raise NeighborOverflowError(
-                    "native HIP neighbor capacity exceeded conservative retry bound"
-                ) from exc
-            capacity = min(capacity * 2, upper)
-            continue
-        return _result(
-            public_matrix,
-            public_counts,
-            public_shifts,
-            return_neighbor_list=return_neighbor_list,
-            distances=distances,
-            vectors=vectors,
-        )
+            try:
+                run_native_hip_batch_neighbor_into(
+                    build_plan,
+                    cells,
+                    cutoff,
+                    neighbor_search_radius,
+                    candidate_matrix,
+                    candidate_shifts,
+                    candidate_counts,
+                    public_matrix,
+                    public_shifts,
+                    public_counts,
+                    distances,
+                    vectors,
+                    topology_workspace,
+                    fill_value=resolved_fill,
+                    gradient_order=2 if (return_distances or return_vectors) else 0,
+                )
+            except RuntimeError as exc:
+                if "capacity overflow" not in str(exc):
+                    raise
+                if max_neighbors is not None:
+                    # Hooks use the common overflow type to discover a larger
+                    # capacity after a cell contraction, then rebuild explicitly.
+                    raise NeighborOverflowError(str(exc)) from exc
+                if capacity >= upper:
+                    raise NeighborOverflowError(
+                        "native HIP neighbor capacity exceeded conservative retry bound"
+                    ) from exc
+                capacity = min(capacity * 2, upper)
+                continue
+            return _result(
+                public_matrix,
+                public_counts,
+                public_shifts,
+                return_neighbor_list=return_neighbor_list,
+                distances=distances,
+                vectors=vectors,
+            )
+
+
+def neighbor_list(*args, return_distances=False, return_vectors=False, **kwargs):
+    """Keep the registry entry topology-only even for preselected callers."""
+    if return_distances or return_vectors:
+        raise _unsupported("registered HIP path provides topology only")
+    return _build_snapshot(*args, **kwargs)
 
 
 __all__ = ["neighbor_list"]

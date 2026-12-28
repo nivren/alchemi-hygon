@@ -98,8 +98,19 @@ def main():
             problematic_files.append(filename)
             continue
 
-        found = False
+        # Also accept the single-year port headers with the full Apache template.
+        # The GPL scan below still applies to every file.
+        owners = {
+            "# SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors",
+            "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+        }
+        template = [line for line in pyheader[1:] if line]
+        found = data[0].rstrip() in owners and [
+            line.rstrip() for line in data[1 : len(template) + 1]
+        ] == template
         for i, line in enumerate(data):
+            if found:
+                break
             if COPYRIGHT_RE.search(line):
                 found = True
                 # Check 1st line manually

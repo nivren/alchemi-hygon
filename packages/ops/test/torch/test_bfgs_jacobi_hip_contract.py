@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """CPU/fake gates for explicit Jacobi dispatch and shared joint-solver atomicity."""
 
 from __future__ import annotations
@@ -164,7 +176,8 @@ def test_single_width_avoids_worker_creation(monkeypatch):
     monkeypatch.setattr(solver, "_validate", lambda *a: None)
     monkeypatch.setattr(solver, "_eigh", lambda a: sentinel)
     monkeypatch.setattr(
-        solver, "_GroupScheduler", lambda *a: pytest.fail("worker created")
+        "nvalchemiops.torch._bfgs_jacobi_scheduler._GroupScheduler",
+        lambda *a: pytest.fail("worker created"),
     )
     assert solver._grouped_eigh([torch.eye(3)]) == [sentinel]
 

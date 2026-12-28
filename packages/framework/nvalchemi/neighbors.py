@@ -156,11 +156,14 @@ def _write_neighbor_data_to_batch(
         if nl_shifts is not None:
             data_dict["neighbor_list_shifts"] = nl_shifts
 
-        batch._storage.groups["edges"] = SegmentedLevelStorage(
-            data=data_dict,
-            device=batch.device,
-            segment_lengths=seg_lengths,
-            validate=False,
+        batch.set_level(
+            "edges",
+            SegmentedLevelStorage(
+                data=data_dict,
+                device=batch.device,
+                segment_lengths=seg_lengths,
+                validate=False,
+            ),
         )
     else:
         atoms_group = batch._atoms_group
@@ -170,6 +173,8 @@ def _write_neighbor_data_to_batch(
         atoms_group["num_neighbors"] = num_neighbors
         if neighbor_matrix_shifts is not None:
             atoms_group["neighbor_matrix_shifts"] = neighbor_matrix_shifts
+        elif backend != "warp" and "neighbor_matrix_shifts" in atoms_group:
+            del atoms_group["neighbor_matrix_shifts"]
 
     batch._neighbor_list_cutoff = cutoff
 

@@ -41,10 +41,10 @@ __global__ void batch_query_geometry_kernel(
   const int32_t* shift = public_shifts + vector_offset;
   scalar_t distance_sq = static_cast<scalar_t>(0);
   for (int cartesian = 0; cartesian < 3; ++cartesian) {
-    scalar_t value = source[cartesian] - target[cartesian];
-    value -= static_cast<scalar_t>(shift[0]) * geometry[0 * 3 + cartesian];
-    value -= static_cast<scalar_t>(shift[1]) * geometry[1 * 3 + cartesian];
-    value -= static_cast<scalar_t>(shift[2]) * geometry[2 * 3 + cartesian];
+    scalar_t value = target[cartesian] - source[cartesian];
+    value += static_cast<scalar_t>(shift[0]) * geometry[0 * 3 + cartesian];
+    value += static_cast<scalar_t>(shift[1]) * geometry[1 * 3 + cartesian];
+    value += static_cast<scalar_t>(shift[2]) * geometry[2 * 3 + cartesian];
     vectors[vector_offset + cartesian] = value;
     distance_sq += value * value;
   }

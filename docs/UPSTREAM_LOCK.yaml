@@ -3,17 +3,19 @@
   "repositories": {
     "nvalchemi-toolkit": {
       "url": "https://github.com/NVIDIA/nvalchemi-toolkit.git",
-      "commit": "4dfe3723def34df3fadb245981081ccf8c94c257",
-      "version": "0.2.0",
-      "tag": null,
+      "commit": "613b499f97694a0db988fddcaa790568f5415187",
+      "version": "0.4.0",
+      "tag": "v0.4.0",
       "license": "Apache-2.0",
       "license_files": [
         ".licenses/README.md",
         ".licenses/Third_party_attr.txt",
         ".licenses/details.json",
         ".licenses/generate_licenses.sh",
+        ".licenses/inventory.py",
         ".licenses/license-overrides.json",
         ".licenses/summary.md",
+        ".licenses/test_inventory.py",
         ".licenses/version-pins.txt",
         "LICENSE",
         "test/_license/config.json",
@@ -22,14 +24,16 @@
       ],
       "import_path": "packages/framework",
       "history": "git subtree add without squash",
-      "date": "2026-09-05",
-      "compatibility": "Python 3.12; torch 2.9 satisfies >=2.8; ops 0.4.1 satisfies framework >=0.4.1; 97 explicit cross-package imports statically resolved; runtime not verified"
+      "date": "2026-12-27",
+      "compatibility": "Candidate only. Framework requires Ops >=0.6.0,<0.7.0. Ops torch extra requires Torch >=2.10. Original public runtime blocked without Warp. See reports/upstream-s1-2026-12.md.",
+      "tree": "204b1d3fdc1c64eef5cb0cc5800bc77d2763427a",
+      "import_commit": "3aedb9d0a4990a9adb12b016bf916f76c714bc10"
     },
     "nvalchemi-toolkit-ops": {
       "url": "https://github.com/NVIDIA/nvalchemi-toolkit-ops.git",
-      "commit": "26dbceb61e30cca80e1a5805eebeb51d7dc68fd1",
-      "version": "0.4.1",
-      "tag": null,
+      "commit": "a0900f6fafebefb32731a461fae12dec71905288",
+      "version": "0.6.0",
+      "tag": "v0.6.0",
       "license": "Apache-2.0",
       "license_files": [
         ".licenses/README.md",
@@ -42,8 +46,14 @@
       ],
       "import_path": "packages/ops",
       "history": "git subtree add without squash",
-      "date": "2026-09-05",
-      "compatibility": "Python 3.12; torch 2.9 satisfies >=2.8; ops 0.4.1 satisfies framework >=0.4.1; 97 explicit cross-package imports statically resolved; runtime not verified"
+      "date": "2026-12-27",
+      "compatibility": "Candidate only. Framework requires Ops >=0.6.0,<0.7.0. Ops torch extra requires Torch >=2.10. Original public runtime blocked without Warp. See reports/upstream-s1-2026-12.md.",
+      "tree": "952575ab9c3624386fa35111f13c548688789ead",
+      "import_commit": "cf7527f3bb50a558ae577bbf897a61c6ca2b93cb"
     }
-  }
+  },
+  "status": "Candidate",
+  "candidate_id": "upstream-2026-12-tags",
+  "stable_product": "9ee1a1af05fecbf01f163d2480b4763bfc3e6822",
+  "stable_lock": "docs/history/UPSTREAM_LOCK-9ee1a1a.yaml"
 }

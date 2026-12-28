@@ -1,6 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Contract tests for capability-aware backend selection."""
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from __future__ import annotations
 
@@ -96,7 +107,9 @@ def test_periodic_half_list_is_rejected_by_the_capability_table() -> None:
         )
 
 
-def test_auto_warns_once_and_records_the_verified_choice() -> None:
+def test_auto_warns_once_and_records_the_verified_choice(monkeypatch) -> None:
+    from dataclasses import replace
+
     backend_module._AUTO_WARNED.clear()
     request = dict(
         operation="neighbor_list",
@@ -104,12 +117,24 @@ def test_auto_warns_once_and_records_the_verified_choice() -> None:
         dtype=torch.float32,
         features={"no_pbc", "full", "vectors"},
     )
+    with pytest.raises(BackendUnavailableError):
+        resolve_backend("auto", **request)
+    dense = next(
+        item
+        for item in backend_capabilities()
+        if item.implementation_id == "torch_reference.neighbor.dense-v1"
+    )
+    monkeypatch.setattr(
+        backend_module,
+        "DEFAULT_IMPLEMENTATION_REGISTRY",
+        ImplementationRegistry([replace(dense, auto_enabled=True)]),
+    )
     with pytest.warns(BackendAutoSelectionWarning, match="torch_reference"):
         first = resolve_backend("auto", **request)
     second = resolve_backend("auto", **request)
     assert first.selected == second.selected == "torch_reference"
     assert first.implementation_id == "torch_reference.neighbor.dense-v1"
-    assert "highest-priority verified capability" in first.reason
+    assert "only eligible verified capability" in first.reason
 
 
 def test_legacy_default_is_a_warp_selection_without_a_warp_probe() -> None:
@@ -141,10 +166,13 @@ def test_unknown_backend_and_unregistered_optimization_fail_explicitly() -> None
 
 def test_capability_inventory_is_operation_scoped() -> None:
     capabilities = backend_capabilities(operation="neighbor_list")
-    assert {(capability.family, capability.strategy) for capability in capabilities} == {
+    assert {
+        (capability.family, capability.strategy) for capability in capabilities
+    } == {
         ("torch_reference", "dense"),
         ("torch_reference", "cell_list"),
         ("hip", "cell_list"),
+        ("hip", "cell_list_torch_geometry"),
         ("warp", None),
     }
 
@@ -165,7 +193,9 @@ def test_registry_rejects_duplicate_implementation_ids() -> None:
 
 
 def test_auto_never_selects_an_operation_strategy_without_a_profile() -> None:
-    with pytest.raises(BackendUnavailableError, match="does not select an operation strategy"):
+    with pytest.raises(
+        BackendUnavailableError, match="does not select an operation strategy"
+    ):
         resolve_backend(
             "auto",
             operation="neighbor_list",
@@ -218,9 +248,7 @@ def test_legacy_metadata_has_no_registry_executor() -> None:
 
 
 def test_registered_ops_entrypoints_are_loaded_and_called() -> None:
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64
-    )
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64)
     neighbor_selection = resolve_backend(
         "torch_reference",
         operation="neighbor_list",
@@ -396,6 +424,7 @@ assert [item.implementation_id for item in catalog.default_implementations()] ==
     'torch_reference.neighbor.dense-v1',
     'torch_reference.neighbor.cell_list-v1',
     'hip.neighbor.cell_list-v1',
+    'hip.neighbor.cell_list_torch_geometry-v1',
     'torch_reference.lj_energy_forces-v1',
     'torch_reference.bfgs-ase-v1',
     'hip.bfgs-ase-rocsolver-v1',
@@ -412,6 +441,7 @@ assert [item.implementation_id for item in catalog.default_implementations()] ==
     'torch_reference.nose_hoover-v1',
     'torch_reference.periodic_wrap-v1',
     'torch_reference.segmented_reduce-v1',
+    'torch_reference.storage-v1',
 ]
 """
     environment = dict(os.environ)

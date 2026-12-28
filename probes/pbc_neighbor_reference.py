@@ -8,12 +8,13 @@ import json
 
 import torch
 
-from nvalchemi.data import AtomicData, Batch
+from nvalchemi.data import AtomicData, Batch, storage_backend
 from nvalchemi.hooks import NeighborListHook
 from nvalchemi.hooks._context import HookContext
 from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 
 
+@storage_backend("torch_reference")
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")

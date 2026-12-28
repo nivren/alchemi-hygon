@@ -42,6 +42,7 @@ from nvalchemiops.backend import BackendSelection
 from nvalchemiops.executor import execute_selected
 
 from nvalchemi._backend import resolve_compute_backend
+from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
 __all__ = [
     "nhc_compute_masses",
@@ -320,8 +321,6 @@ def _nhc_position_update_warp(
     """
     import warp as wp
     from nvalchemiops.dynamics.integrators import nhc_position_update as _nhc_pos_update
-
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
 
     dtype = positions.dtype
     vec_t = _vec_type(dtype)

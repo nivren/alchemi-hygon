@@ -30,8 +30,11 @@ import torch
 
 from nvalchemiops.torch.interactions.electrostatics.k_vectors import (
     _generate_miller_indices,
+    generate_ewald_miller_indices,
+    generate_k_squared_pme,
     generate_k_vectors_ewald_summation,
     generate_k_vectors_pme,
+    k_vectors_from_miller_indices,
 )
 
 try:
@@ -62,6 +65,30 @@ def generate_kvectors_for_pme_reference(cell, mesh_dimensions):
     return kvectors
 
 
+def _legacy_ewald_k_vectors(cell, k_cutoff, miller_bounds=None):
+    """Reproduce the pre-refactor Ewald vector enumeration exactly."""
+    if cell.ndim == 2:
+        cell = cell.unsqueeze(0)
+    if miller_bounds is None:
+        max_h, max_k, max_l = 2 * _generate_miller_indices(cell, k_cutoff) + 1
+    else:
+        max_h, max_k, max_l = (2 * bound + 1 for bound in miller_bounds)
+
+    h_range = torch.fft.fftfreq(max_h, device=cell.device, dtype=cell.dtype) * max_h
+    k_range = torch.fft.fftfreq(max_k, device=cell.device, dtype=cell.dtype) * max_k
+    l_range = torch.fft.fftfreq(max_l, device=cell.device, dtype=cell.dtype) * max_l
+    h_grid, k_grid, l_grid = torch.meshgrid(h_range, k_range, l_range, indexing="ij")
+    miller_indices = torch.stack(
+        [h_grid.flatten(), k_grid.flatten(), l_grid.flatten()], dim=1
+    )
+    h, k, m = miller_indices.unbind(dim=1)
+    halfspace = (h > 0) | ((h == 0) & (k > 0)) | ((h == 0) & (k == 0) & (m > 0))
+    reciprocal_cell = 2.0 * torch.pi * torch.linalg.inv_ex(cell.transpose(1, 2))[0]
+    return (
+        miller_indices[halfspace].to(reciprocal_cell.dtype) @ reciprocal_cell
+    ).squeeze(0)
+
+
 ###########################################################################################
 ########################### Ewald K-Vector Tests ##########################################
 ###########################################################################################
@@ -84,6 +111,108 @@ class TestKVectorsEwald:
         assert k_vectors.ndim == 2
         assert k_vectors.shape[1] == 3
         assert k_vectors.shape[0] > 0
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize(
+        ("dtype", "batch_size", "miller_bounds"),
+        [
+            (torch.float32, 0, None),
+            (torch.float64, 1, (2, 3, 4)),
+            (torch.float64, 2, None),
+        ],
+    )
+    def test_miller_topology_preserves_legacy_vectors(
+        self, device, dtype, batch_size, miller_bounds
+    ):
+        """Refactoring preserves historical values, order, and squeeze behavior."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.tensor(
+            [[6.0, 0.0, 0.0], [0.5, 7.0, 0.0], [0.2, 0.1, 8.0]],
+            dtype=dtype,
+            device=device,
+        )
+        if batch_size:
+            cell = cell.expand(batch_size, -1, -1).clone()
+            cell[1:] *= 1.1
+        k_cutoff = 2.0
+        indices = generate_ewald_miller_indices(cell, k_cutoff, miller_bounds)
+
+        actual = k_vectors_from_miller_indices(cell, indices)
+        expected = _legacy_ewald_k_vectors(cell, k_cutoff, miller_bounds)
+        public = generate_k_vectors_ewald_summation(cell, k_cutoff, miller_bounds)
+
+        assert indices.dtype == torch.int64
+        # Torch's float32 fftfreq grid can contain sub-ULP non-integer values;
+        # retained integer topology intentionally removes those artifacts.
+        torch.testing.assert_close(actual, expected, rtol=5e-7, atol=5e-7)
+        assert torch.equal(public, expected)
+        h, k, m = indices.unbind(dim=1)
+        assert torch.all(
+            (h > 0) | ((h == 0) & (k > 0)) | ((h == 0) & (k == 0) & (m > 0))
+        )
+        assert torch.unique(indices, dim=0).shape[0] == indices.shape[0]
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    def test_miller_topology_rounds_fft_grid_before_integer_conversion(self, device):
+        """Integer topology does not truncate sub-ULP FFT-grid representation errors."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        dtype = torch.float32
+        bound = 20
+        cell = torch.eye(3, dtype=dtype, device=device)
+        indices = generate_ewald_miller_indices(cell, 1.0, (bound, 0, 0))
+        expected = torch.stack(
+            [
+                torch.arange(1, bound + 1, dtype=torch.int64, device=device),
+                torch.zeros(bound, dtype=torch.int64, device=device),
+                torch.zeros(bound, dtype=torch.int64, device=device),
+            ],
+            dim=1,
+        )
+
+        assert torch.equal(indices, expected)
+        assert torch.all(indices.any(dim=1))
+        assert torch.unique(indices, dim=0).shape[0] == indices.shape[0]
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    def test_miller_topology_empty_and_batched_materialization(self, device):
+        """Empty topology and shared batched topology retain public shapes."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.stack(
+            [
+                torch.eye(3, dtype=torch.float64, device=device) * side
+                for side in (8.0, 9.0)
+            ]
+        )
+        indices = generate_ewald_miller_indices(cell, 1.0, (0, 0, 0))
+        assert indices.shape == (0, 3)
+        assert k_vectors_from_miller_indices(cell, indices).shape == (2, 0, 3)
+
+    @pytest.mark.parametrize(
+        "bad_indices",
+        [
+            torch.zeros((3,), dtype=torch.int64),
+            torch.zeros((2, 2), dtype=torch.int64),
+            torch.zeros((2, 3), dtype=torch.float64),
+        ],
+    )
+    def test_miller_materialization_rejects_invalid_structure(self, bad_indices):
+        """Materialization rejects unsupported index ranks, widths, and dtypes."""
+        cell = torch.eye(3, dtype=torch.float64)
+        with pytest.raises(ValueError, match="miller_indices"):
+            k_vectors_from_miller_indices(cell, bad_indices)
+
+    @pytest.mark.cuda
+    def test_miller_materialization_rejects_device_mismatch(self):
+        """Torch rejects retained topology on a different device than the cell."""
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.eye(3, dtype=torch.float64, device="cpu")
+        indices = torch.zeros((0, 3), dtype=torch.int64, device="cuda")
+        with pytest.raises(ValueError, match="same device"):
+            k_vectors_from_miller_indices(cell, indices)
 
     @pytest.mark.parametrize("device", ["cuda", "cpu"])
     def test_output_shape_batch(self, device):
@@ -240,6 +369,207 @@ class TestKVectorsPME:
         assert k_squared_safe.shape == (16, 16, 9)
 
     @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize("batch_size", [1, 3])
+    def test_direct_k_squared_matches_vector_path(self, device, batch_size):
+        """Test separate squared components against Cartesian vectors."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        device = torch.device(device)
+        base = torch.tensor(
+            [[10.0, 0.7, 0.2], [0.0, 12.0, 0.4], [0.0, 0.0, 14.0]],
+            dtype=torch.float64,
+            device=device,
+        )
+        cells = torch.stack([base * (1.0 + 0.1 * i) for i in range(batch_size)])
+        mesh_dims = (8, 10, 12)
+
+        _, expected = generate_k_vectors_pme(cells, mesh_dims)
+        actual = generate_k_squared_pme(cells, mesh_dims)
+
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize(
+        ("dtype", "skew"),
+        [
+            (torch.float32, 1000.0),
+            (torch.float32, 10000.0),
+            (torch.float64, 10000.0),
+            (torch.float64, 1000000.0),
+        ],
+    )
+    @pytest.mark.parametrize("batched", [False, True])
+    @pytest.mark.parametrize("precomputed", [False, True])
+    def test_k_squared_preserves_small_skew_cell_modes(
+        self, device, dtype, skew, batched, precomputed
+    ):
+        """Small reciprocal modes survive cancellation in skew cells."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.tensor(
+            [[1.0, -skew, 0.0], [0.0, skew, 0.0], [0.0, 0.0, 1.0]],
+            dtype=dtype,
+            device=device,
+        )
+        if batched:
+            cell = torch.stack((cell, torch.diag(cell.new_tensor([8.0, 9.0, 10.0]))))
+        reciprocal_cell = (
+            2.0 * torch.pi * torch.linalg.inv(cell) if precomputed else None
+        )
+        _, expected = generate_k_vectors_pme(cell, (4, 4, 4), reciprocal_cell)
+        actual = generate_k_squared_pme(cell, (4, 4, 4), reciprocal_cell)
+
+        assert actual.shape == expected.shape
+        assert actual.dtype == dtype
+        rtol = 1e-6 if dtype == torch.float32 else 1e-12
+        nonzero = expected > 1e-12
+        torch.testing.assert_close(
+            actual[nonzero], expected[nonzero], rtol=rtol, atol=0.0
+        )
+        torch.testing.assert_close(
+            actual[..., 1, 3, 0], expected[..., 1, 3, 0], rtol=rtol, atol=0.0
+        )
+        assert torch.all(actual[..., 0, 0, 0] == actual.new_tensor(1e-12))
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize("batched", [False, True])
+    @pytest.mark.parametrize("precomputed", [False, True])
+    def test_k_squared_skew_cell_gradients_match_vector_path(
+        self, device, batched, precomputed
+    ):
+        """The small-mode cell derivative matches the Cartesian vector path."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.tensor(
+            [[1.0, -1000.0, 0.0], [0.0, 1000.0, 0.0], [0.0, 0.0, 1.0]],
+            dtype=torch.float64,
+            device=device,
+        )
+        if batched:
+            cell = torch.stack((cell, cell * 1.1))
+        cell.requires_grad_()
+
+        def loss(value, generator):
+            reciprocal_cell = (
+                2.0 * torch.pi * torch.linalg.inv(value) if precomputed else None
+            )
+            result = generator(value, (4, 4, 4), reciprocal_cell)
+            squared = result[1] if isinstance(result, tuple) else result
+            return squared[..., 1, 3, 0].sum()
+
+        expected = torch.autograd.grad(loss(cell, generate_k_vectors_pme), cell)[0]
+        actual = torch.autograd.grad(loss(cell, generate_k_squared_pme), cell)[0]
+
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize(
+        "generator", [generate_k_vectors_pme, generate_k_squared_pme]
+    )
+    @pytest.mark.parametrize("argument", ["cell", "reciprocal_cell"])
+    @pytest.mark.parametrize(
+        "shape", [(2, 2), (3, 4), (4, 3), (1, 2, 2), (3,), (1, 1, 3, 3)]
+    )
+    def test_pme_cell_shapes_are_validated(self, device, generator, argument, shape):
+        """Both PME generators reject malformed direct and reciprocal cells."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        cell = torch.eye(3, dtype=torch.float64, device=device)
+        malformed = torch.zeros(shape, dtype=cell.dtype, device=device)
+        kwargs = {"cell": cell, "reciprocal_cell": None}
+        kwargs[argument] = malformed
+
+        with pytest.raises(ValueError, match=f"^{argument} must have shape"):
+            generator(mesh_dimensions=(4, 4, 4), **kwargs)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    def test_vector_path_accepts_single_precomputed_reciprocal_cell(self, device):
+        """A documented 2-D reciprocal cell matches both implicit paths."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        device = torch.device(device)
+        cell = torch.tensor(
+            [[10.0, 0.7, 0.2], [0.0, 12.0, 0.4], [0.0, 0.0, 14.0]],
+            dtype=torch.float64,
+            device=device,
+        )
+        mesh_dims = (8, 10, 12)
+
+        expected = generate_k_vectors_pme(cell, mesh_dims)
+        reciprocal_cell = 2.0 * torch.pi * torch.linalg.inv(cell)
+        actual = generate_k_vectors_pme(
+            cell,
+            mesh_dims,
+            reciprocal_cell=reciprocal_cell,
+        )
+        expected_squared = generate_k_squared_pme(cell, mesh_dims)
+        actual_squared = generate_k_squared_pme(
+            cell,
+            mesh_dims,
+            reciprocal_cell=reciprocal_cell,
+        )
+
+        torch.testing.assert_close(actual[0], expected[0])
+        torch.testing.assert_close(actual[1], expected[1])
+        torch.testing.assert_close(actual_squared, expected_squared)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    def test_precomputed_reciprocal_cell_accepts_matching_batch(self, device):
+        """Matching batched reciprocal cells preserve both PME grid paths."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        device = torch.device(device)
+        base = torch.tensor(
+            [[10.0, 0.7, 0.2], [0.0, 12.0, 0.4], [0.0, 0.0, 14.0]],
+            dtype=torch.float64,
+            device=device,
+        )
+        cells = torch.stack((base, base * 1.1))
+        mesh_dims = (8, 10, 12)
+        reciprocal_cells = 2.0 * torch.pi * torch.linalg.inv(cells)
+
+        expected_vectors, expected_squared = generate_k_vectors_pme(cells, mesh_dims)
+        actual_vectors, actual_squared = generate_k_vectors_pme(
+            cells,
+            mesh_dims,
+            reciprocal_cell=reciprocal_cells,
+        )
+        direct_squared = generate_k_squared_pme(
+            cells,
+            mesh_dims,
+            reciprocal_cell=reciprocal_cells,
+        )
+
+        assert actual_vectors.shape[0] == 2
+        torch.testing.assert_close(actual_vectors, expected_vectors)
+        torch.testing.assert_close(actual_squared, expected_squared)
+        torch.testing.assert_close(direct_squared, expected_squared)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    @pytest.mark.parametrize(
+        "generator",
+        (generate_k_vectors_pme, generate_k_squared_pme),
+    )
+    def test_precomputed_reciprocal_cell_rejects_mismatched_batch(
+        self, device, generator
+    ):
+        """A single reciprocal cell cannot describe a multi-cell batch."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        device = torch.device(device)
+        base = torch.tensor(
+            [[10.0, 0.7, 0.2], [0.0, 12.0, 0.4], [0.0, 0.0, 14.0]],
+            dtype=torch.float64,
+            device=device,
+        )
+        cells = torch.stack((base, base * 1.1))
+        reciprocal_cell = 2.0 * torch.pi * torch.linalg.inv(base)
+
+        with pytest.raises(ValueError, match="batch dimension must match"):
+            generator(cells, (8, 10, 12), reciprocal_cell=reciprocal_cell)
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
     def test_k_squared_positive(self, device):
         """Test that k_squared_safe is always positive (avoids division by zero)."""
         if device == "cuda" and not torch.cuda.is_available():
@@ -384,6 +714,27 @@ class TestKVectorGradients:
 
         assert cell.grad is not None
         assert torch.isfinite(cell.grad).all()
+
+    @pytest.mark.parametrize("device", ["cuda", "cpu"])
+    def test_direct_k_squared_cell_gradient_matches_vector_path(self, device):
+        """Test separate squared-component gradients against the vector path."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        device = torch.device(device)
+        cell = torch.tensor(
+            [[[10.0, 0.7, 0.2], [0.0, 12.0, 0.4], [0.0, 0.0, 14.0]]],
+            dtype=torch.float64,
+            device=device,
+            requires_grad=True,
+        )
+        mesh_dims = (8, 10, 12)
+
+        _, vector_k_squared = generate_k_vectors_pme(cell, mesh_dims)
+        expected = torch.autograd.grad(vector_k_squared.sum(), cell)[0]
+        direct_k_squared = generate_k_squared_pme(cell, mesh_dims)
+        actual = torch.autograd.grad(direct_k_squared.sum(), cell)[0]
+
+        torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":

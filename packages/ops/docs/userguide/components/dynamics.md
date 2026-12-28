@@ -24,6 +24,7 @@ ALCHEMI Toolkit-Ops provides integrators for different statistical ensembles:
 | **Velocity Verlet** | NVE | Energy | Testing, production NVE runs |
 | **Langevin (BAOAB)** | NVT | Temperature | Canonical sampling, equilibration |
 | **Nosé-Hoover Chain** | NVT | Temperature | Deterministic thermostat, long runs |
+| **CSVR (Bussi)** | NVT | Temperature | Canonical sampling with minimal dynamics perturbation |
 | **NPT (MTK)** | NPT | Temperature, Pressure | Constant pressure simulations |
 | **NPH (MTK)** | NPH | Enthalpy, Pressure | Adiabatic constant pressure |
 | **Velocity Rescaling** | - | - | Quick equilibration (non-canonical) |
@@ -138,7 +139,72 @@ print(f"Target: {temperature.numpy()[0]}, Actual: {T_out.numpy()[0]}")
 
 :::
 
+:::{tab-item} FIRE2 Optimization
+:sync: fire2
+
+```python
+import warp as wp
+from nvalchemiops.dynamics.optimizers import fire2_step
+
+# One system of num_atoms atoms (FIRE2 requires batch_idx)
+positions = wp.array(pos_np, dtype=wp.vec3d, device="cuda:0")
+velocities = wp.zeros(num_atoms, dtype=wp.vec3d, device="cuda:0")
+forces = wp.zeros(num_atoms, dtype=wp.vec3d, device="cuda:0")
+batch_idx = wp.zeros(num_atoms, dtype=wp.int32, device="cuda:0")
+
+# Per-system adaptive state and scratch (all single-entry arrays)
+alpha = wp.array([0.09], dtype=wp.float64, device="cuda:0")
+dt = wp.array([0.005], dtype=wp.float64, device="cuda:0")
+nsteps_inc = wp.array([0], dtype=wp.int32, device="cuda:0")
+vf = wp.array([0.0], dtype=wp.float64, device="cuda:0")
+v_sumsq = wp.array([0.0], dtype=wp.float64, device="cuda:0")
+f_sumsq = wp.array([0.0], dtype=wp.float64, device="cuda:0")
+max_norm = wp.array([0.0], dtype=wp.float64, device="cuda:0")
+max_force = wp.zeros(1, dtype=wp.float64, device="cuda:0")
+
+for _ in range(max_steps):
+    forces = compute_forces(positions)  # User-defined
+
+    max_force.zero_()
+    wp.launch(
+        max_force_component_kernel,
+        dim=forces.shape[0],
+        inputs=[forces, max_force],
+        device=forces.device,
+    )
+    if wp.utils.array_sum(max_force) < force_tol:
+        break
+
+    fire2_step(
+        positions, velocities, forces,
+        batch_idx=batch_idx,
+        alpha=alpha, dt=dt, nsteps_inc=nsteps_inc,
+        vf=vf, v_sumsq=v_sumsq, f_sumsq=f_sumsq, max_norm=max_norm,
+    )
+```
+
+You own the loop and the convergence test; `fire2_step` adapts the
+timestep and mixing and applies one bounded step per call.
+:::
+
 ::::
+
+The optimization examples read the largest per-atom force magnitude
+without converting the force array to NumPy. Define this reduction once;
+the max stays on the device and only the final scalar returns to Python:
+
+```python
+@wp.kernel
+def max_force_component_kernel(
+    forces: wp.array(dtype=wp.vec3d),
+    max_force: wp.array(dtype=wp.float64),
+):
+    i = wp.tid()
+    wp.atomic_max(max_force, 0, wp.length(forces[i]))
+```
+
+Allocate ``max_force`` once. Before each convergence check, zero it, launch
+the kernel, and read the result with ``wp.utils.array_sum(max_force)``.
 
 ## Batch Mode: Simulating Multiple Systems
 
@@ -273,6 +339,48 @@ $$
 
 - Martyna, Tobias, Klein (1994). J Chem Phys, 101, 4177
 
+### CSVR (NVT)
+
+Stochastic velocity rescaling scales the velocities of each system by one factor
+$\alpha$, chosen so that the kinetic energy $K$ relaxes to $\bar K = N_f k_B T / 2$
+with time constant $\tau$ and samples the canonical distribution:
+
+$$
+\alpha^2 = c + r\,(R_1^2 + S) + 2 R_1 \sqrt{c\,r},
+\qquad c = e^{-\Delta t/\tau},
+\qquad r = \frac{(1-c)\,\bar K}{N_f K}
+$$
+
+where $R_1 \sim \mathcal{N}(0, 1)$ and $S \sim \chi^2_{N_f-1}$.
+
+```python
+from nvalchemiops.dynamics.integrators import (
+    csvr_thermostat,
+    velocity_verlet_position_update,
+    velocity_verlet_velocity_finalize,
+)
+
+for step in range(num_steps):
+    csvr_thermostat(
+        velocities, masses, target_temp, tau, dt, ndof,
+        random_seed=seed + step, ke=ke, scale=scale,
+    )
+    velocity_verlet_position_update(positions, velocities, forces, masses, dt)
+    forces = compute_forces(positions)
+    velocity_verlet_velocity_finalize(velocities, forces, masses, dt)
+```
+
+**Key Properties:**
+
+- Maintains canonical (NVT) ensemble
+- $\tau$ controls the thermalization rate; $\tau = 0$ resamples the kinetic energy each call
+- Stochastic (requires a new random seed each step)
+- Energy given to the bath, `ke * (1 - scale**2)`, gives a conserved effective energy
+
+**References:**
+
+- Bussi, Donadio, Parrinello (2007). J. Chem. Phys. 126, 014101
+
 ### Velocity Rescaling
 
 Simple rescaling of velocities to match target temperature:
@@ -286,7 +394,7 @@ $$
 - Very fast equilibration
 - **Does NOT** produce canonical ensemble
 - Useful for initial equilibration before switching to proper thermostat
-- Can cause artifacts if used for production runs
+- Can cause artifacts if used for production runs; use CSVR for a canonical alternative
 
 ### NPT (Isothermal-Isobaric)
 
@@ -365,6 +473,7 @@ uphill_flag = wp.array([0], dtype=wp.int32, device="cuda:0")
 vf = wp.array([0.0], dtype=wp.float64, device="cuda:0")
 vv = wp.array([0.0], dtype=wp.float64, device="cuda:0")
 ff = wp.array([0.0], dtype=wp.float64, device="cuda:0")
+max_force = wp.zeros(1, dtype=wp.float64, device="cuda:0")
 
 for step in range(max_steps):
     # Compute forces
@@ -378,8 +487,15 @@ for step in range(max_steps):
         uphill_flag, vf, vv, ff
     )
 
-    # Check convergence
-    fmax = wp.max(wp.abs(forces)).numpy()
+    # Check convergence: largest per-atom force magnitude below the tolerance
+    max_force.zero_()
+    wp.launch(
+        max_force_component_kernel,
+        dim=forces.shape[0],
+        inputs=[forces, max_force],
+        device=forces.device,
+    )
+    fmax = wp.utils.array_sum(max_force)
     if fmax < force_tolerance:
         break
 ```
@@ -445,6 +561,113 @@ fire2_step_coord_cell(
 - Normalizes stress-derived cell forces by the number of atoms in each system; `cell_force_scale=1.0` is the default extra multiplier
 - Improved convergence compared to original FIRE
 - PyTorch adapters handle tensor conversion automatically
+
+### L-BFGS (Limited-memory Quasi-Newton)
+
+L-BFGS approximates the inverse Hessian from the last few position and force
+differences to pick a search direction, then steps along it as far as a
+`maxstep` trust region allows. It reads no energies; the only per-step input
+is one force evaluation.
+
+**Choosing between FIRE2 and L-BFGS.** Both methods take one force evaluation
+per step. FIRE2 has little optimizer state; L-BFGS stores `2 * history_size`
+history vectors. Their evaluation counts and step costs depend on the system,
+force model, precision, and optimizer settings. Use the measurements in the
+benchmark section as a starting point, then compare both methods on your
+workload.
+
+**Prepare the state once.** `lbfgs_prepare_state` allocates, initializes and
+validates every array and returns an `LBFGSState`; calling it again is how you
+restart. A step allocates nothing, so it stays capturable in a CUDA graph. The
+arrays stay yours — `LBFGSState` is a plain dataclass with a `validate()`
+method, so you can build one from buffers you already have. See the
+`nvalchemiops.dynamics.optimizers.lbfgs` module documentation for shapes and
+the required initial contents.
+
+Every array follows the coordinate dtype: an fp32 state is fp32 throughout, an
+fp64 state fp64 throughout, and a mixed one is rejected rather than silently
+half-converted. `curvature_eps` follows from that, defaulting to `1e-6` for
+float32 and `1e-10` for float64 — a pair resolvable in fp64 is noise in fp32,
+so one value cannot serve both.
+
+**You own the loop and the stopping rule.** Each `lbfgs_step` consumes exactly
+one force evaluation: it updates the history, restarts a direction that stops
+descending, and takes one bounded step. No tolerance, no terminal status —
+exactly as with FIRE2.
+
+```python
+import warp as wp
+from nvalchemiops.dynamics.optimizers import lbfgs_prepare_state, lbfgs_step
+
+state = lbfgs_prepare_state(num_atoms, num_systems, device=device)
+max_force = wp.zeros(1, dtype=wp.float64, device=device)
+
+for _ in range(max_steps):
+    forces = model(positions)
+
+    # Test *before* stepping: these forces describe the positions you have,
+    # and after a step they describe the previous point.
+    max_force.zero_()
+    wp.launch(
+        max_force_component_kernel,
+        dim=forces.shape[0],
+        inputs=[forces, max_force],
+        device=forces.device,
+    )
+    if wp.utils.array_sum(max_force) < force_tol:
+        break
+
+    lbfgs_step(
+        positions=positions,
+        forces=forces,
+        state=state,
+        batch_idx=batch_idx,
+        maxstep=0.2,      # A, largest displacement in one step
+    )
+```
+
+The PyTorch binding mutates the same state in place; the JAX binding *returns*
+a new one, since JAX arrays are immutable, and both state classes are
+registered pytrees there.
+
+Two consequences of testing before stepping. A restart direction is the force
+*normalized*, so the trust region caps it at exactly `maxstep` however small
+the force — stepping a geometry that has already arrived kicks it. And nothing
+can stall: a short enough step along a descent direction always makes
+progress, and an uphill direction is replaced by steepest descent.
+
+**No energy is read.** The step length comes from the trust region, not from
+an Armijo test comparing energies — which would compare *total energies*
+against a direction built from *forces*, and reject good steps for any model
+whose forces are not the gradient of its reported energy. The cost is that the
+energy may rise on a step; the force still converges.
+
+**Batching.** Systems are identified by a sorted `batch_idx` and relax
+independently, each with its own history and trust-region step. Every system
+steps on every call, so a batch is done when its slowest member is; compact
+the batch on the host to retire finished systems earlier.
+
+**Variable cell.** The packed layout interleaves each system's atoms with its
+two cell entries, so the `LBFGSState` must be sized for
+`num_atoms + 2 * num_systems` degrees of freedom, and a second
+`LBFGSCellState` carries the chart. Align the cell first with
+`nvalchemiops.dynamics.utils.cell_filter.align_cell` — the same requirement,
+helper and six-component convention `fire2_step_coord_cell` has; preparation
+checks it. The one L-BFGS-specific rule is that the reference cell is **fixed**
+for the whole relaxation, because stored pairs compare cell coordinates across
+steps; reset the state if you must re-reference. Apply your thresholds to the
+**Cartesian** forces and the stress, never to the packed norms. Systems with
+no atoms are rejected on this path (there is no scale `kappa` could take),
+though empty input on the coordinate-only path remains a no-op.
+
+The full contract — alignment, the six-component convention, the fixed
+reference, topology, and ragged and empty-system behaviour — is stated once in
+the `nvalchemiops.dynamics.optimizers.lbfgs` module documentation. This page
+and both bindings defer to it.
+
+**Memory.** The history dominates: `2 * history_size` vectors of `num_dofs`
+each, roughly 180 bytes per degree of freedom at `history_size = 6` with
+float32 coordinates. A `history_size` between 3 and 7 is typical.
 
 ## Temperature Control Utilities
 

@@ -14,9 +14,6 @@ wrapper (a :func:`torch.library.custom_op` for ``torch.compile`` / autograd
 compatibility) around a GPU kernel in :mod:`nvalchemiops`; the kernels that
 realise each method are collected in a collapsible panel at the end of every
 section, so the implemented equations can be inspected directly.
-The local ASE-compatible BFGS extension described below has an Ops tensor
-reference and explicit HIP eigensolver implementations; its optimizer API is
-validated for eager inference.
 
 .. note::
 
@@ -193,6 +190,29 @@ Control parameters are :math:`\Delta t` (fs), target ``pressure``
    .. autofunction:: nph_barostat_half_step
    .. autofunction:: nph_velocity_half_step
 
+ASE-compatible BFGS on the Hygon branch
+========================================
+
+The local eager optimizers ``ASECompatibleBFGS`` and
+``ASECompatibleBFGSVariableCell`` use dense FP64 Hessians with absolute
+eigenvalues, per-system step limits and strict generalized-force convergence.
+The variable-cell form includes three additional rows of cell coordinates
+following ASE's UnitCellFilter. Dense storage grows quadratically with the
+number of degrees of freedom.
+
+Use a ``NeighborListHook`` at ``BEFORE_COMPUTE`` for models that need it.
+Select ``storage_backend("torch_reference")`` around batch construction and
+execution. For a fused workflow with ASE BFGS, input gradients are enabled
+during model evaluation so optimizer updates can use inference geometry.
+Preserve system IDs across reordering. Save the batch geometry alongside the
+optimizer state and use the same model and backend when restoring it.
+
+``backend="torch_reference"`` is the BFGS default. On HIP its eigensolver
+may synchronize and invoke host LAPACK. On the tested BW1000 configuration
+with DTK 26.10, ``backend="hip"`` selects the checked rocSOLVER path and
+``backend="hip.bfgs-ase-jacobi-streams-v1"`` selects grouped Jacobi.
+Both are explicit choices. Solver failures are reported to the caller.
+
 FIRE relaxation
 ===============
 
@@ -215,10 +235,67 @@ is clamped to ``[dt_min, dt_max]`` (fs). ``FIREVariableCell`` extends the same
 mixing to the cell degrees of freedom using NPH-style cell propagation at zero
 target pressure.
 
+.. warning::
+   Deprecated. ``FIRE`` and ``FIREVariableCell`` are deprecated. Use ``FIRE2`` /
+   ``FIRE2VariableCell`` or ``LBFGS`` / ``LBFGSVariableCell`` instead.
+
 FIRE2 (Shuang et al., 2020) improves the restart conditions and the mixing
 rule; it uses a distinct set of hyperparameters (``delaystep``, ``dtgrow``,
 ``dtshrink``, ``alpha0``, ...) and places the whole step before the force
 evaluation.
+
+.. rubric:: Migrating from FIRE to FIRE2
+
+Replace ``FIRE`` with ``FIRE2`` (and ``FIREVariableCell`` with
+``FIRE2VariableCell``); ``model``, ``dt``, ``n_steps``, ``hooks`` and
+``convergence_hook`` keep the same meaning. The remaining hyperparameters are
+renamed and have different defaults, so do not carry old values over unchanged:
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``FIRE``
+     - ``FIRE2``
+     - Notes
+   * - ``dt_max`` (default ``10 * dt``)
+     - ``tmax`` (default 0.08)
+     - Absolute, not relative to ``dt``.
+   * - ``dt_min`` (default ``0.02 * dt``)
+     - ``tmin`` (default 0.005)
+     - Absolute, not relative to ``dt``.
+   * - ``maxstep`` (0.2)
+     - ``maxstep`` (0.1)
+     - Same name, smaller default.
+   * - ``n_min`` (5)
+     - ``delaystep`` (60)
+     - Steps of downhill motion before the timestep may grow.
+   * - ``f_inc`` (1.1)
+     - ``dtgrow`` (1.05)
+     - Timestep growth factor.
+   * - ``f_dec`` (0.5)
+     - ``dtshrink`` (0.75)
+     - Timestep shrink factor.
+   * - ``alpha_start`` (0.1)
+     - ``alpha0`` (0.09)
+     - Initial mixing parameter.
+   * - ``f_alpha`` (0.99)
+     - ``alphashrink`` (0.985)
+     - Mixing parameter decrease factor.
+   * - ``uphill``
+     - none
+     - Not supported.
+
+Behavioural differences to be aware of:
+
+* ``FIRE2`` clamps the timestep to ``[tmin, tmax]``, so an initial ``dt`` above
+  ``tmax`` is reduced after the first adaptation. ``dt=0.05`` works with the
+  defaults; if you used a larger ``dt`` with ``FIRE``, either lower it or raise
+  ``tmax`` explicitly.
+* Convergence typically takes a different number of steps, and ``n_steps``
+  budgets tuned for ``FIRE`` may need adjusting.
+* ``FIRE2VariableCell`` additionally accepts ``cell_force_scale``.
+* ``FIRE2`` is not yet supported under ``DomainParallel``; keep using ``FIRE``
+  there (it still works, and emits the deprecation warning).
 
 .. dropdown:: Underlying ``nvalchemiops`` kernels
 
@@ -232,83 +309,60 @@ evaluation.
    .. autofunction:: fire2_step_coord
    .. autofunction:: fire2_step_coord_cell
 
-Local ASE-compatible BFGS
-------------------------
+L-BFGS relaxation
+==================
 
-``ASECompatibleBFGS`` is an alchemi-hygon extension absent from the reviewed
-NVIDIA baseline. It uses ASE 3.29.0 dense-Hessian updates, absolute eigenvalues
-and per-system ``maxstep`` scaling. It supports nonempty heterogeneous
-fixed-cell FP64 systems in a ``Batch`` on CPU or CUDA/HIP, with initial force
-evaluation, strict ``max_force_norm < fmax`` stopping and tensor restart.
-Model/Batch/Hooks use the existing APIs; models requiring neighbors need a
-``NeighborListHook`` at ``BEFORE_COMPUTE``.
+L-BFGS (Liu & Nocedal, 1989) is a quasi-Newton geometry optimizer: it builds a
+curvature-corrected descent direction from the last ``history_size``
+position/force pairs via the two-loop recursion, then steps along it within a
+``maxstep`` trust region. Like FIRE2, it reads no energy, owns no convergence
+tolerance, and places the whole step before the force evaluation — one force
+evaluation per step, with no damped-MD trajectory to tune (it does
+automatically reset its curvature history on a bad direction; see below).
 
-The optimizer defaults to explicit ``backend="torch_reference"``; there is
-no upstream legacy BFGS for ``None``/``warp`` to select. Explicit ``backend="hip"`` selects
-the local rocSOLVER eigensolver on the verified HCU Torch/DTK26.04 build; other
-builds fail until requalified. It retains the same BFGS mathematics and does
-not enable automatic selection. The Torch reference library was observed
-calling host LAPACK. On the admitted build the native solver uses checked
-batched Jacobi at all widths: a real CSP Hessian exposed incorrect output and
-a VMFault in strided-batched divide-and-conquer. No spectrum modification or
-failure-triggered solver switching is applied.
+Each accepted step keeps a curvature pair
 
-An additional explicit implementation,
-``backend="hip.bfgs-ase-jacobi-streams-v1"``, uses the local dynamic FP64
-HIP Jacobi kernel. One equal-width group is solved as a batch on the caller's
-stream; multiple widths use two host workers and two HIP streams on the same
-device. The worker count does not restrict the number of structures or the
-matrix widths. There is no 147/285 dimension whitelist or four-matrix limit;
-memory and integer representation determine capacity. All candidate groups
-must pass the existing eigensystem guards before any state is committed.
-The implementation is an explicit opt-in; ``hip`` and the optimizer default
-remain unchanged. Only the qualified HCU Torch/DTK26.04 gfx936 environment
-is admitted. Matrix arithmetic stays on-device, while sweep checks still
-involve scalar host synchronization. Eager FP64 is the validated scope;
-fake metadata registration does not establish compile or autograd support.
+.. math::
 
-For example, using an already configured model and list of neighbor hooks::
+   \mathbf{s} = \mathbf{x}_k - \mathbf{x}_{k-1},
+   \qquad
+   \mathbf{y} = \mathbf{F}_{k-1} - \mathbf{F}_{k},
 
-    optimizer = ASECompatibleBFGSVariableCell(
-        model=model, hooks=neighbor_hooks,
-        backend="hip.bfgs-ase-jacobi-streams-v1", fmax=0.05
-    )
-    relaxed = optimizer.run(batch, n_steps=500)
+and the two-loop recursion combines the last ``history_size`` pairs into a
+direction :math:`\mathbf{d}`, seeded by the curvature ratio :math:`\gamma =
+(\mathbf{s}\cdot\mathbf{y})/(\mathbf{y}\cdot\mathbf{y})` of the most recent
+pair — the standard L-BFGS inverse-Hessian approximation, expressed here in
+forces rather than the gradient :math:`\mathbf{g} = -\mathbf{F}` the
+recursion is classically written in. A pair only enters the history if
 
-The fixed-cell class accepts the same backend value. Filter parameters,
-system IDs, Batch force sharing and restart formats are unchanged.
+.. math::
 
-Multiple systems require unique integer ``system_id``. State follows these IDs
-through reordering and native sampler/FusedStage refill. Equal DOFs are stacked
-for batched arithmetic/eigh; heterogeneous DOFs are grouped without padding.
-Use ``bfgs_states`` and ``last_steps`` for per-ID access. Native masked stages
-consume shared, already primed forces without a separate model evaluation.
-Save the Batch, model and pipeline/sampler state separately from optimizer
-``state_dict()``. Single-system snapshot formats remain compatible.
+   \mathbf{s}\cdot\mathbf{y} > \epsilon\,
+       \sqrt{(\mathbf{s}\cdot\mathbf{s})\,(\mathbf{y}\cdot\mathbf{y})},
 
-.. currentmodule:: nvalchemi.dynamics.optimizers.bfgs_ase
+i.e. the cosine between :math:`\mathbf{s}` and :math:`\mathbf{y}` clears
+``curvature_eps`` :math:`\epsilon` (default :math:`10^{-6}` for float32,
+:math:`10^{-10}` for float64); a rejected pair is simply dropped, not stored.
+If the resulting direction is not itself downhill
+(:math:`\mathbf{F}\cdot\mathbf{d} \le 0`), the curvature history is reset —
+as if the system were freshly admitted — and the step falls back to
+steepest descent along :math:`\mathbf{F}`. The step length is then set by
+scaling :math:`\mathbf{d}` so the largest per-atom displacement is at most
+``maxstep`` (:math:`\mathrm{\AA}`) — a trust region on ``alpha``, not a
+per-displacement clamp, since the stored pair uses :math:`\mathbf{s} =
+\alpha\,\mathbf{d}`. Nothing here reads an energy, so there is no line
+search, and the objective can rise on a step.
 
-.. autoclass:: ASECompatibleBFGS
-   :members: state_dict, load_state_dict, bfgs_state, bfgs_states, last_steps
+``LBFGSVariableCell`` extends the same recursion to the cell degrees of
+freedom (two extra packed rows per system), mirroring
+``FIRE2VariableCell``'s NPH-style cell coupling; the cell must be aligned to
+lower-triangular form (:class:`~nvalchemi.dynamics.hooks.AlignCellHook`)
+before the reference chart is captured — checked once, at admission, not
+on every step.
 
-``ASECompatibleBFGSVariableCell`` adds ASE ``UnitCellFilter``'s complete
-``3N+9`` coordinates, with ``mask``, ``cell_factor``, ``hydrostatic_strain``,
-``constant_volume``, ``orig_cell`` and ``scalar_pressure`` parameters. It uses
-the same Ops mathematics and explicit backends. An FP64 ``Batch`` needs
-independent energy/force/cell/stress slots and a stress-producing model. The
-stress input uses ASE's tensile-positive convention, in eV/angstrom cubed.
-neighbor hook must rebuild using the current cell; omit native cell-alignment
-hooks to preserve the ASE chart. ``maxstep`` and strict ``fmax`` apply to all
-``N+3`` generalized rows. Constant volume follows ASE's trace projection and
-does not exactly constrain volume at each step. Batch energy remains physical;
-``get_enthalpy(batch)`` returns ``E+pV``. Atoms constraints, other ASE Filters,
-autograd through the optimizer and compile are outside this contract.
-Filter parameters apply independently to each system; default ``cell_factor``
-is its atom count. ``filter_states`` exposes reference cells/parameters by ID.
-Generalized force stopping can accept a structure whose physical Cartesian
-force norm exceeds ``fmax``; this is the ASE UnitCellFilter criterion.
+.. dropdown:: Underlying ``nvalchemiops`` kernels
 
-.. currentmodule:: nvalchemi.dynamics.optimizers.bfgs_ase_cell
+   .. currentmodule:: nvalchemiops.torch.lbfgs
 
-.. autoclass:: ASECompatibleBFGSVariableCell
-   :members: state_dict, load_state_dict, bfgs_state, bfgs_states, filter_state, filter_states, get_enthalpy
+   .. autofunction:: lbfgs_step_coord
+   .. autofunction:: lbfgs_step_coord_cell

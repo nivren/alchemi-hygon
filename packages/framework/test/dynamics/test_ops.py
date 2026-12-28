@@ -28,8 +28,13 @@ from __future__ import annotations
 import pytest
 import torch
 
+# FIRE is deprecated in favour of FIRE2; these tests still exercise it.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:FIRE(VariableCell)? is deprecated:DeprecationWarning"
+)
+
 # ---------------------------------------------------------------------------
-# Fixtures are shared by test/dynamics/conftest.py.
+# Fixtures
 # ---------------------------------------------------------------------------
 
 
@@ -44,6 +49,11 @@ def _batch_idx(sizes: list[int], device: torch.device) -> torch.Tensor:
 @pytest.fixture(params=[torch.float32, torch.float64])
 def dtype(request):
     return request.param
+
+
+@pytest.fixture(params=["cpu"])
+def device(request):
+    return torch.device(request.param)
 
 
 # ---------------------------------------------------------------------------
@@ -65,44 +75,44 @@ class TestVelocityVerlet:
         batch = _batch_idx(sizes, device)
         return positions, velocities, forces, masses, dt, batch
 
-    def test_position_update_shape(self, dtype, device, backend):
+    def test_position_update_shape(self, dtype, device):
         from nvalchemi.dynamics._ops.velocity_verlet import vv_position_update
 
         pos, vel, frc, mass, dt, batch = self._make(2, 8, dtype, device)
         pos_orig = pos.clone()
         vel_orig = vel.clone()
-        vv_position_update(pos, vel, frc, mass, dt, batch, backend=backend)
+        vv_position_update(pos, vel, frc, mass, dt, batch)
         assert pos.shape == pos_orig.shape
         assert vel.shape == vel_orig.shape
         assert pos.dtype == dtype
         # positions must change
         assert not torch.allclose(pos, pos_orig)
 
-    def test_position_update_single_system(self, dtype, device, backend):
+    def test_position_update_single_system(self, dtype, device):
         from nvalchemi.dynamics._ops.velocity_verlet import vv_position_update
 
         pos, vel, frc, mass, dt, _ = self._make(1, 4, dtype, device)
         batch = torch.zeros(4, dtype=torch.int32, device=device)
         pos_orig = pos.clone()
-        vv_position_update(pos, vel, frc, mass, dt, batch, backend=backend)
+        vv_position_update(pos, vel, frc, mass, dt, batch)
         assert not torch.allclose(pos, pos_orig)
 
-    def test_velocity_finalize_shape(self, dtype, device, backend):
+    def test_velocity_finalize_shape(self, dtype, device):
         from nvalchemi.dynamics._ops.velocity_verlet import vv_velocity_finalize
 
         _, vel, frc, mass, dt, batch = self._make(2, 8, dtype, device)
         vel_orig = vel.clone()
-        vv_velocity_finalize(vel, frc, mass, dt, batch, backend=backend)
+        vv_velocity_finalize(vel, frc, mass, dt, batch)
         assert vel.shape == vel_orig.shape
         assert vel.dtype == dtype
         assert not torch.allclose(vel, vel_orig)
 
-    def test_velocity_finalize_multi_system(self, dtype, device, backend):
+    def test_velocity_finalize_multi_system(self, dtype, device):
         from nvalchemi.dynamics._ops.velocity_verlet import vv_velocity_finalize
 
         _, vel, frc, mass, dt, batch = self._make(3, 9, dtype, device)
         vel_orig = vel.clone()
-        vv_velocity_finalize(vel, frc, mass, dt, batch, backend=backend)
+        vv_velocity_finalize(vel, frc, mass, dt, batch)
         assert not torch.allclose(vel, vel_orig)
 
 
@@ -212,7 +222,7 @@ class TestThermostatUtils:
             compute_kinetic_energy,
             initialize_velocities,
         )
-        from nvalchemi.dynamics.hooks._utils import KB_EV
+        from nvalchemi.dynamics._units import KB_EV
 
         M, N = 1, 200  # large enough for good statistics
         vel = torch.zeros(N, 3, dtype=dtype, device=device)
@@ -233,7 +243,7 @@ class TestThermostatUtils:
             compute_kinetic_energy,
             initialize_velocities,
         )
-        from nvalchemi.dynamics.hooks._utils import KB_EV
+        from nvalchemi.dynamics._units import KB_EV
 
         M, N = 1, 200
         vel = torch.zeros(N, 3, dtype=dtype, device=device)
@@ -283,7 +293,7 @@ class TestThermostatUtils:
             compute_kinetic_energy,
             initialize_velocities,
         )
-        from nvalchemi.dynamics.hooks._utils import KB_EV
+        from nvalchemi.dynamics._units import KB_EV
 
         M, N = 1, 200
         torch.manual_seed(7)
@@ -314,7 +324,7 @@ class TestThermostatUtils:
             compute_kinetic_energy,
             initialize_velocities,
         )
-        from nvalchemi.dynamics.hooks._utils import KB_EV
+        from nvalchemi.dynamics._units import KB_EV
 
         N_per = 100
         M = 3
@@ -638,7 +648,7 @@ class TestFireOps:
             batch,
         )
 
-    def test_fire_step_mutates_positions(self, dtype, device, backend):
+    def test_fire_step_mutates_positions(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire_step
 
         M, N = 2, 8
@@ -680,13 +690,12 @@ class TestFireOps:
             f_inc,
             uphll,
             batch_idx=batch,
-            backend=backend,
         )
         assert pos.shape == pos_orig.shape
         assert pos.dtype == dtype
         assert not torch.allclose(pos, pos_orig)
 
-    def test_fire_step_single_system(self, dtype, device, backend):
+    def test_fire_step_single_system(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire_step
 
         M, N = 1, 5
@@ -728,11 +737,10 @@ class TestFireOps:
             f_inc,
             uphll,
             batch_idx=batch,
-            backend=backend,
         )
         assert not torch.allclose(pos, pos_orig)
 
-    def test_fire_step_uphill_flag_shape(self, dtype, device, backend):
+    def test_fire_step_uphill_flag_shape(self, dtype, device):
         """uphill_flag must be [M] int32."""
         from nvalchemi.dynamics._ops.fire import fire_step
 
@@ -777,11 +785,10 @@ class TestFireOps:
             f_inc,
             uphll,
             batch_idx=batch,
-            backend=backend,
         )
         assert not torch.allclose(pos, pos_orig)
 
-    def test_fire_update_mutates_velocities(self, dtype, device, backend):
+    def test_fire_update_mutates_velocities(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire_update
 
         M, N = 2, 8
@@ -821,7 +828,6 @@ class TestFireOps:
             f_dec,
             f_inc,
             batch_idx=batch,
-            backend=backend,
         )
         assert vel.shape == vel_orig.shape
         assert not torch.allclose(vel, vel_orig)
@@ -878,26 +884,26 @@ class TestFire2Ops:
         batch = _batch_idx(sizes, device)
         return positions, velocities, forces, alpha, dt, nsteps_inc, batch
 
-    def test_fire2_coord_mutates_positions(self, dtype, device, backend):
+    def test_fire2_coord_mutates_positions(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire2_step_coord
 
         M, N = 2, 8
         pos, vel, frc, alpha, dt, nsteps_inc, batch = self._make(M, N, dtype, device)
         pos_orig = pos.clone()
-        fire2_step_coord(pos, vel, frc, batch, alpha, dt, nsteps_inc, backend=backend)
+        fire2_step_coord(pos, vel, frc, batch, alpha, dt, nsteps_inc)
         assert pos.shape == pos_orig.shape
         assert not torch.allclose(pos, pos_orig)
 
-    def test_fire2_coord_single_system(self, dtype, device, backend):
+    def test_fire2_coord_single_system(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire2_step_coord
 
         M, N = 1, 4
         pos, vel, frc, alpha, dt, nsteps_inc, batch = self._make(M, N, dtype, device)
         pos_orig = pos.clone()
-        fire2_step_coord(pos, vel, frc, batch, alpha, dt, nsteps_inc, backend=backend)
+        fire2_step_coord(pos, vel, frc, batch, alpha, dt, nsteps_inc)
         assert not torch.allclose(pos, pos_orig)
 
-    def test_fire2_coord_scratch_buffers(self, dtype, device, backend):
+    def test_fire2_coord_scratch_buffers(self, dtype, device):
         from nvalchemi.dynamics._ops.fire import fire2_step_coord
 
         M, N = 2, 6
@@ -917,9 +923,70 @@ class TestFire2Ops:
             vf=vf,
             v_sumsq=v_sumsq,
             f_sumsq=f_sumsq,
-            backend=backend,
         )
         assert not torch.allclose(pos, pos_orig)
+
+
+# ---------------------------------------------------------------------------
+# L-BFGS ops (pass-through to nvalchemiops.torch.lbfgs)
+# ---------------------------------------------------------------------------
+
+
+class TestLBFGSOps:
+    def _make(self, M: int, N: int, dtype, device, *, cell: bool = False):
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_state
+
+        torch.manual_seed(7)
+        positions = torch.randn(N, 3, dtype=dtype, device=device)
+        forces = torch.randn(N, 3, dtype=dtype, device=device)
+        sizes = [N // M] * M
+        sizes[-1] += N - sum(sizes)
+        batch = _batch_idx(sizes, device)
+        state = lbfgs_prepare_state(
+            N + (2 * M if cell else 0), M, dtype=dtype, device=device
+        )
+        return positions, forces, state, batch, sizes
+
+    def test_lbfgs_coord_mutates_positions(self, dtype, device):
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_step_coord
+
+        pos, frc, state, batch, _ = self._make(2, 8, dtype, device)
+        pos_orig = pos.clone()
+        lbfgs_step_coord(pos, frc, state, batch)
+        assert not torch.allclose(pos, pos_orig)
+        assert (state.iteration == 0).all()
+
+    def test_lbfgs_coord_single_system(self, dtype, device):
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_step_coord
+
+        pos, frc, state, batch, _ = self._make(1, 4, dtype, device)
+        pos_orig = pos.clone()
+        lbfgs_step_coord(pos, frc, state, batch, maxstep=0.1)
+        # A first (restart) step moves the largest-force atom exactly maxstep.
+        step = (pos - pos_orig).norm(dim=-1).max()
+        assert torch.isclose(step, torch.tensor(0.1, dtype=dtype, device=device))
+
+    def test_lbfgs_coord_cell_mutates_positions_and_cell(self, dtype, device):
+        from nvalchemi.dynamics._ops.lbfgs import (
+            lbfgs_prepare_cell_state,
+            lbfgs_step_coord_cell,
+        )
+
+        M, N = 2, 6
+        pos, frc, state, batch, sizes = self._make(M, N, dtype, device, cell=True)
+        cell = 5.0 * torch.eye(3, dtype=dtype, device=device).repeat(M, 1, 1)
+        stress = 0.01 * torch.eye(3, dtype=dtype, device=device).repeat(M, 1, 1)
+        atom_ptr = torch.tensor([0, *torch.tensor(sizes).cumsum(0).tolist()])
+        cell_state = lbfgs_prepare_cell_state(
+            atom_ptr.to(device=device, dtype=torch.int32),
+            cell,
+            dtype=dtype,
+            device=device,
+        )
+        pos_orig, cell_orig = pos.clone(), cell.clone()
+        lbfgs_step_coord_cell(pos, cell, frc, stress, state, cell_state, batch)
+        assert not torch.allclose(pos, pos_orig)
+        assert not torch.allclose(cell, cell_orig)
 
 
 # ---------------------------------------------------------------------------
@@ -1172,7 +1239,7 @@ class TestIntegrators:
             lang.step(batch)
         assert batch.positions.shape == (4, 3)
 
-    def test_fire_step(self, backend):
+    def test_fire_step(self):
         from nvalchemi.data import Batch
         from nvalchemi.dynamics.optimizers.fire import FIRE
         from nvalchemi.models.demo import DemoModel, DemoModelWrapper
@@ -1181,7 +1248,7 @@ class TestIntegrators:
         model.eval()
         data = self._make_batch(4, seed=2)
         batch = Batch.from_data_list([data])
-        fire = FIRE(model=model, dt=0.1, backend=backend)
+        fire = FIRE(model=model, dt=0.1)
         for _ in range(3):
             fire.step(batch)
         assert batch.positions.shape == (4, 3)

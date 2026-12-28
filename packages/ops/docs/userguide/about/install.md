@@ -66,6 +66,25 @@ CUDA 12 environment is required.
 $ pip install 'nvalchemi-toolkit-ops[torch]'
 ```
 
+For a CUDA 12 environment, install the `torch-cu12` extra from the PyTorch
+CUDA 12.6 index. pip reads only the published package metadata, so the index
+must be on the command line. Without it, pip installs a CUDA 13 build of
+PyTorch from PyPI.
+
+```bash
+$ pip install 'nvalchemi-toolkit-ops[torch-cu12]' \
+    --extra-index-url https://download.pytorch.org/whl/cu126
+```
+
+With `uv pip`, select the PyTorch backend instead:
+
+```bash
+$ uv pip install 'nvalchemi-toolkit-ops[torch-cu12]' --torch-backend cu126
+```
+
+PyTorch publishes no CUDA 12 build of PyTorch 2.15 or newer, so the
+`torch-cu12` extra installs PyTorch 2.14 at most.
+
 Verify the PyTorch bindings are available:
 
 ```bash
@@ -93,7 +112,7 @@ $ python -c "from nvalchemiops.jax import neighbors; print('JAX bindings availab
 
 ### From Github Source
 
-This approach is useful for obtain nightly builds by installing directly
+This approach is useful for obtaining nightly builds by installing directly
 from the source repository:
 
 ```bash
@@ -102,7 +121,7 @@ $ pip install git+https://www.github.com/NVIDIA/nvalchemi-toolkit-ops.git
 
 ### Installation via `uv`
 
-Maintainers generally use `uv`, and is the most reliable (and fastest) way
+Maintainers generally use `uv`, which is the most reliable (and fastest) way
 to spin up a virtual environment to use ALCHEMI Toolkit-Ops. Assuming `uv`
 is in your path, here are a few ways to get started:
 
@@ -158,8 +177,6 @@ $ uv pip install git+https://www.github.com/NVIDIA/nvalchemi-toolkit-ops.git
 
 </details>
 
-Includes Sphinx and related tools for building documentation.
-
 ### Adding `nvalchemi-toolkit-ops` as a dependency
 
 <details>
@@ -199,11 +216,11 @@ wheels can be obtained from the [Warp GitHub Releases](https://github.com/NVIDIA
 page. Copy the URL of the appropriate `+cu13` wheel for your platform and pass it to
 `pip install`. Select the wheel matching your architecture:
 
-- **x86**: `manylinux_2_34_x86_64` variant
+- **x86**: `manylinux_2_28_x86_64` variant
 - **Arm** (e.g. DGX Spark): `manylinux_2_34_aarch64` variant
 
 ```bash
-$ uv pip install https://github.com/NVIDIA/warp/releases/download/v1.12.1/warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_aarch64.whl
+$ uv pip install https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0+cu13-py3-none-manylinux_2_34_aarch64.whl
 ```
 
 ```{tip}
@@ -249,8 +266,8 @@ $ uv pip install 'jax[cuda13]'
 
 ```bash
 $ uv venv --seed --python 3.12
-$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.12.1/\
-warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_x86_64.whl"
+$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.17.0/\
+warp_lang-1.17.0+cu13-py3-none-manylinux_2_28_x86_64.whl"
 $ uv pip install nvalchemi-toolkit-ops \
     "$WARP_CU13_WHEEL" \
     torch==2.11.0 \
@@ -263,8 +280,8 @@ $ uv pip install nvalchemi-toolkit-ops \
 
 ```bash
 $ uv venv --seed --python 3.12
-$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.12.1/\
-warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_aarch64.whl"
+$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.17.0/\
+warp_lang-1.17.0+cu13-py3-none-manylinux_2_34_aarch64.whl"
 $ uv pip install nvalchemi-toolkit-ops \
     "$WARP_CU13_WHEEL" \
     torch==2.11.0 \
@@ -285,8 +302,8 @@ $ uv pip install nvalchemi-toolkit-ops \
 $ git clone git@github.com:NVIDIA/nvalchemi-toolkit-ops.git
 $ cd nvalchemi-toolkit-ops
 $ uv sync --group dev
-$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.12.1/\
-warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_x86_64.whl"
+$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.17.0/\
+warp_lang-1.17.0+cu13-py3-none-manylinux_2_28_x86_64.whl"
 $ uv pip install \
     "$WARP_CU13_WHEEL" \
     torch==2.11.0 \
@@ -302,8 +319,8 @@ $ uv pip install \
 $ git clone git@github.com:NVIDIA/nvalchemi-toolkit-ops.git
 $ cd nvalchemi-toolkit-ops
 $ uv sync --group dev
-$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.12.1/\
-warp_lang-1.12.1+cu13-py3-none-manylinux_2_34_aarch64.whl"
+$ WARP_CU13_WHEEL="https://github.com/NVIDIA/warp/releases/download/v1.17.0/\
+warp_lang-1.17.0+cu13-py3-none-manylinux_2_34_aarch64.whl"
 $ uv pip install \
     "$WARP_CU13_WHEEL" \
     torch==2.11.0 \

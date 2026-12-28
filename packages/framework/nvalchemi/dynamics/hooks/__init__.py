@@ -33,11 +33,11 @@ Hooks are organized into the following modules:
    * - :mod:`safety`
      - Numerical safety guards (NaN detection, force clamping).
    * - :mod:`monitors`
-     - Long-running diagnostic monitors (energy drift).
+     - Long-running diagnostic monitors (energy drift, conservation series).
    * - :mod:`freeze`
      - Freeze selected atoms by category during dynamics.
    * - :mod:`cell_align`
-     - Align periodic cells to upper-triangular form for variable-cell optimization.
+     - Align periodic cells to lower-triangular form for variable-cell optimization.
    * - :mod:`nvalchemi.hooks.physicsnemo_profiling`
      - PyTorch profiler trace capture through PhysicsNeMo.
 
@@ -48,25 +48,27 @@ a :class:`~nvalchemi.hooks.DynamicsContext` plus a stage enum in their
 
 from __future__ import annotations
 
-from importlib import import_module
-
+from nvalchemi._optional import resolve_export
 
 _EXPORTS = {
-    "AlignCellHook": ("nvalchemi.dynamics.hooks.cell_align", "AlignCellHook"),
-    "FreezeAtomsHook": ("nvalchemi.dynamics.hooks.freeze", "FreezeAtomsHook"),
-    "LoggingHook": ("nvalchemi.dynamics.hooks.logging", "LoggingHook"),
-    "EnergyDriftMonitorHook": (
-        "nvalchemi.dynamics.hooks.monitors",
-        "EnergyDriftMonitorHook",
-    ),
-    "MaxForceClampHook": ("nvalchemi.dynamics.hooks.safety", "MaxForceClampHook"),
-    "NaNDetectorHook": ("nvalchemi.dynamics.hooks.safety", "NaNDetectorHook"),
-    "ConvergedSnapshotHook": (
-        "nvalchemi.dynamics.hooks.snapshot",
-        "ConvergedSnapshotHook",
-    ),
-    "SnapshotHook": ("nvalchemi.dynamics.hooks.snapshot", "SnapshotHook"),
-    "StageTimingHook": ("nvalchemi.hooks.stage_timing", "StageTimingHook"),
+    "AlignCellHook": "nvalchemi.dynamics.hooks.cell_align",
+    "ConvergedSnapshotHook": "nvalchemi.dynamics.hooks.snapshot",
+    "EnergyDriftMonitorHook": "nvalchemi.dynamics.hooks.monitors",
+    "FreezeAtomsHook": "nvalchemi.dynamics.hooks.freeze",
+    "LoggingHook": "nvalchemi.dynamics.hooks.logging",
+    "MaxForceClampHook": "nvalchemi.dynamics.hooks.safety",
+    "NaNDetectorHook": "nvalchemi.dynamics.hooks.safety",
+    "PairSwapHook": "nvalchemi.dynamics.hooks.swap",
+    "SnapshotHook": "nvalchemi.dynamics.hooks.snapshot",
+    "StabilityMetrics": "nvalchemi.dynamics.hooks.monitors",
+    "StabilityMonitor": "nvalchemi.dynamics.hooks.monitors",
+    "StageTimingHook": "nvalchemi.hooks.stage_timing",
+    "TorchProfilerHook": "nvalchemi.hooks.physicsnemo_profiling",
+    "apply_pair_swaps": "nvalchemi.dynamics.hooks.swap",
+    "even_odd_pairs": "nvalchemi.dynamics.hooks.swap",
+    "kinetic_energy_per_graph": "nvalchemi.dynamics.hooks._utils",
+    "nonfinite_graph_mask": "nvalchemi.dynamics.hooks.safety",
+    "total_momentum": "nvalchemi.dynamics.hooks.monitors",
 }
 
 __all__ = [
@@ -77,28 +79,31 @@ __all__ = [
     "LoggingHook",
     "MaxForceClampHook",
     "NaNDetectorHook",
+    "PairSwapHook",
     "SnapshotHook",
+    "StabilityMetrics",
+    "StabilityMonitor",
     "StageTimingHook",
     "TorchProfilerHook",
+    "apply_pair_swaps",
+    "even_odd_pairs",
+    "kinetic_energy_per_graph",
+    "nonfinite_graph_mask",
+    "total_momentum",
 ]
 
 _REMOVED_PROFILER_HOOKS = {"ProfilerHook"}
 
 
 def __getattr__(name: str) -> object:
-    """Load optional profiler support or reject removed hook names."""
-    if name in _EXPORTS:
-        module_name, symbol = _EXPORTS[name]
-        value = getattr(import_module(module_name), symbol)
-        globals()[name] = value
-        return value
-    if name == "TorchProfilerHook":
-        from nvalchemi.hooks.physicsnemo_profiling import TorchProfilerHook
-
-        return TorchProfilerHook
+    """Raise a targeted import error for removed profiler hook names."""
     if name in _REMOVED_PROFILER_HOOKS:
         raise ImportError(
             f"nvalchemi.dynamics.hooks.{name} was removed. "
             "Use nvalchemi.dynamics.hooks.TorchProfilerHook for PyTorch traces or nvalchemi.dynamics.hooks.StageTimingHook for per-stage timing instead."
         )
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -48,13 +48,17 @@ batching and size-aware sampling handle load balancing automatically.
 - **Bring your own model** --- wrap MACE, AIMNet2, or any PyTorch MLIP in a
   few lines with a standardized `ModelConfig` interface.
 - **Compose, don't configure** --- fuse stages on one GPU with `+`, distribute
-  across GPUs with `|`, and inject behavior at nine hook points per step.
+  across GPUs with `|`, and inject behavior at admission and per-step hook points.
 - **GPU-native data** --- `AtomicData` and `Batch` are Pydantic-validated,
   `jaxtyping`-annotated graph structures that live on-device.
 - **Inflight batching** --- converged samples are replaced mid-run so the GPU
   never idles during high-throughput screening.
 - **Zarr-backed I/O** --- write trajectories with zero-copy GPU buffering;
   reload through a CUDA-stream-prefetching `DataLoader`.
+- **Agent-ready** --- install the `nvalchemi-toolkit` agent skill so coding
+  assistants can write `nvalchemi` code. It works with most agent harnesses,
+  for example Claude Code, Codex, Cursor, and OpenCode
+  ([install the skill →](agent_skills)).
 
 [Read the introduction →](introduction_guide)
 

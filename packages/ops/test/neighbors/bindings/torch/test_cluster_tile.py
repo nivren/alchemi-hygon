@@ -15,10 +15,22 @@
 
 """Tests for the single-system cluster-pair tile neighbor list PyTorch bindings."""
 
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from itertools import product
+
+import numpy as np
 import pytest
 import torch
 
-from nvalchemiops.neighbors.neighbor_utils import NeighborOverflowError
+from nvalchemiops.neighbors.neighbor_utils import (
+    NeighborOverflowError,
+    TileBufferOverflow,
+)
+from nvalchemiops.torch.neighbors import neighbor_list, prepare_neighbor_list
 from nvalchemiops.torch.neighbors.cell_list import cell_list
 from nvalchemiops.torch.neighbors.cluster_tile import (
     TILE_GROUP_SIZE,
@@ -61,10 +73,293 @@ def _orthorhombic_cell(
     return (torch.eye(3, dtype=dtype, device=device) * cell_size).reshape(1, 3, 3)
 
 
+def _compact_coo_pair_sets(
+    neighbor_list: torch.Tensor,
+    neighbor_ptr: torch.Tensor,
+    shifts: torch.Tensor,
+) -> list[frozenset[tuple[int, int, int, int]]]:
+    """Validate CSR ownership and return order-independent rows."""
+    pointer = neighbor_ptr.cpu().tolist()
+    pairs = neighbor_list.cpu()
+    shifts_cpu = shifts.cpu()
+    natom = neighbor_ptr.shape[0] - 1
+    assert pointer[0] == 0
+    assert pointer[-1] == neighbor_list.shape[1]
+    assert all(start <= stop for start, stop in zip(pointer[:-1], pointer[1:]))
+    rows = []
+    for source, (start, stop) in enumerate(zip(pointer[:-1], pointer[1:])):
+        assert torch.all(pairs[0, start:stop] == source)
+        rows.append(
+            frozenset(
+                (
+                    int(pairs[1, slot]),
+                    int(shifts_cpu[slot, 0]),
+                    int(shifts_cpu[slot, 1]),
+                    int(shifts_cpu[slot, 2]),
+                )
+                for slot in range(start, stop)
+            )
+        )
+    assert len(rows) == natom
+    return rows
+
+
+def _minimum_image_reference(
+    displacement: np.ndarray,
+    cell: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Find a pair's closest lattice image by independent bounded enumeration."""
+    lattice = np.asarray(cell, dtype=np.float64).T
+    reciprocal = np.linalg.inv(lattice)
+    displacement = np.asarray(displacement, dtype=np.float64)
+    fractional = reciprocal @ displacement
+    best_shift = -np.floor(fractional + 0.5).astype(np.int64)
+    best_displacement = displacement + lattice @ best_shift
+    best_distance_sq = float(best_displacement @ best_displacement)
+
+    # Any improving image v satisfies |(lattice^-1 v)_k| <= ||row_k|| |v|.
+    # floor/ceil make these inclusive integer bounds slightly conservative.
+    bounds = np.linalg.norm(reciprocal, axis=1) * np.sqrt(best_distance_sq)
+    lower = np.floor(-fractional - bounds).astype(np.int64)
+    upper = np.ceil(-fractional + bounds).astype(np.int64)
+    for candidate in product(
+        range(int(lower[0]), int(upper[0]) + 1),
+        range(int(lower[1]), int(upper[1]) + 1),
+        range(int(lower[2]), int(upper[2]) + 1),
+    ):
+        shift = np.asarray(candidate, dtype=np.int64)
+        image = displacement + lattice @ shift
+        distance_sq = float(image @ image)
+        if distance_sq < best_distance_sq:
+            best_shift = shift
+            best_distance_sq = distance_sq
+    return best_shift, best_distance_sq
+
+
+def _lattice_neighbor_rows_reference(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    cutoff: float,
+) -> list[frozenset[tuple[int, int, int, int]]]:
+    """Return full directed rows using an independent CPU lattice search."""
+    positions_cpu = positions.detach().cpu().double().numpy()
+    cell_cpu = cell.detach().cpu().double().numpy()
+    rows: list[set[tuple[int, int, int, int]]] = [
+        set() for _ in range(positions_cpu.shape[0])
+    ]
+    cutoff_sq = cutoff * cutoff
+    for source in range(positions_cpu.shape[0]):
+        for target in range(positions_cpu.shape[0]):
+            if source == target:
+                continue
+            shift, distance_sq = _minimum_image_reference(
+                positions_cpu[target] - positions_cpu[source], cell_cpu
+            )
+            if distance_sq < cutoff_sq:
+                rows[source].add(
+                    (
+                        target,
+                        int(shift[0]),
+                        int(shift[1]),
+                        int(shift[2]),
+                    )
+                )
+    return [frozenset(row) for row in rows]
+
+
+def _run_isolated_fullgraph_overflow(kind: str) -> subprocess.CompletedProcess[str]:
+    """Run one invalid fullgraph call in a fresh process and cache."""
+    script = textwrap.dedent(
+        f"""
+        import torch
+        from nvalchemiops.torch.neighbors.cluster_tile import cluster_tile_neighbor_list
+
+        positions = torch.zeros((64, 3), dtype=torch.float32, device="cuda")
+        cell = torch.eye(3, dtype=torch.float32, device="cuda").reshape(1, 3, 3) * 6.0
+
+        if {kind!r} == "compact_tile":
+            @torch.compile(fullgraph=True)
+            def run(values):
+                return cluster_tile_neighbor_list(
+                    values, 2.0, cell, format="tile", max_neighbors=64,
+                    max_tiles_per_group=1,
+                )
+            run(positions)
+        elif {kind!r} == "prepared_matrix":
+            num_tiles, tile_row_group, tile_col_group, *_ = cluster_tile_neighbor_list(
+                positions, 2.0, cell, format="tile",
+            )
+            neighbor_matrix = torch.empty((64, 1), dtype=torch.int32, device="cuda")
+            num_neighbors = torch.zeros(64, dtype=torch.int32, device="cuda")
+            neighbor_shifts = torch.empty((64, 1, 3), dtype=torch.int32, device="cuda")
+
+            @torch.compile(fullgraph=True)
+            def run(values):
+                return cluster_tile_neighbor_list(
+                    values, 2.0, cell, max_neighbors=1,
+                    max_tiles_per_group=16,
+                    neighbor_matrix=neighbor_matrix,
+                    num_neighbors=num_neighbors,
+                    neighbor_matrix_shifts=neighbor_shifts,
+                    num_tiles=num_tiles,
+                    tile_row_group=tile_row_group,
+                    tile_col_group=tile_col_group,
+                )
+            run(positions)
+        else:
+            num_tiles, tile_row_group, tile_col_group, *_ = cluster_tile_neighbor_list(
+                positions, 2.0, cell, format="tile",
+            )
+            capacity = 64
+            neighbor_list = torch.empty((2, capacity), dtype=torch.int32, device="cuda")
+            neighbor_shifts = torch.empty((capacity, 3), dtype=torch.int32, device="cuda")
+            pair_offsets = torch.tensor([0, capacity], dtype=torch.int32, device="cuda")
+            pair_counts = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+            @torch.compile(fullgraph=True)
+            def run(values):
+                return cluster_tile_neighbor_list(
+                    values, 2.0, cell, max_neighbors=64, format="coo",
+                    max_pairs=capacity, max_tiles_per_group=16,
+                    rebuild_flags=torch.ones(1, dtype=torch.bool, device="cuda"),
+                    return_state=True,
+                    num_tiles=num_tiles,
+                    tile_row_group=tile_row_group,
+                    tile_col_group=tile_col_group,
+                    neighbor_list=neighbor_list,
+                    pair_offsets=pair_offsets,
+                    pair_counts=pair_counts,
+                    neighbor_list_shifts=neighbor_shifts,
+                )
+            run(positions)
+        torch.cuda.synchronize()
+        """
+    )
+    with tempfile.TemporaryDirectory() as cache_dir:
+        env = os.environ.copy()
+        env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_dir, "inductor")
+        env["WARP_CACHE_PATH"] = os.path.join(cache_dir, "warp")
+        return subprocess.run(  # noqa: S603 - test intentionally isolates CUDA asserts
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+
+def _run_isolated_exact_coo_overflow() -> subprocess.CompletedProcess[str]:
+    """Run the exact-COO device assertion in a fresh CUDA process."""
+    script = textwrap.dedent(
+        """
+        import torch
+        from nvalchemiops.torch.neighbors.cluster_tile import cluster_tile_neighbor_list
+
+        positions = torch.zeros((64, 3), dtype=torch.float32, device="cuda")
+        cell = torch.eye(3, dtype=torch.float32, device="cuda").reshape(1, 3, 3) * 8.0
+
+        @torch.compile(fullgraph=True)
+        def run(values):
+            return cluster_tile_neighbor_list(
+                values,
+                2.0,
+                cell,
+                format="coo",
+                max_neighbors=64,
+                max_pairs=1,
+                max_tiles_per_group=2,
+            )
+
+        print("OVERFLOW_CALL_STARTED:exact_coo", flush=True)
+        run(positions)
+        torch.cuda.synchronize()
+        print("OVERFLOW_CALL_RETURNED:exact_coo", flush=True)
+        """
+    )
+    with tempfile.TemporaryDirectory() as cache_dir:
+        env = os.environ.copy()
+        env["CUDA_LAUNCH_BLOCKING"] = "1"
+        env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_dir, "inductor")
+        env["WARP_CACHE_PATH"] = os.path.join(cache_dir, "warp")
+        return subprocess.run(  # noqa: S603 - test intentionally isolates CUDA asserts
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=180,
+        )
+
+
 # =============================================================================
 # Correctness
 # =============================================================================
 class TestTileNeighborListCorrectness:
+    def test_current_stream_consumes_event_gated_input(
+        self, device, dtype, torch_stream_runner
+    ):
+        """Cluster-tile temporaries and outputs stay on the caller's stream."""
+        source = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=dtype, device=device
+        )
+        positions = torch.empty_like(source)
+        cell = _orthorhombic_cell(4.0, device, dtype)
+        _, snapshot, expected = torch_stream_runner(
+            source,
+            positions,
+            lambda value: cluster_tile_neighbor_list(
+                value,
+                1.0,
+                cell,
+                max_neighbors=8,
+                return_vectors=True,
+                return_distances=True,
+            ),
+        )
+        matrix, counts, shifts, distances, vectors = snapshot
+        (
+            expected_matrix,
+            expected_counts,
+            expected_shifts,
+            expected_distances,
+            expected_vectors,
+        ) = expected
+        torch.testing.assert_close(counts, expected_counts)
+        assert torch.any(counts > 0)
+        active = torch.arange(matrix.shape[1], device=device)[None, :] < counts[:, None]
+        torch.testing.assert_close(matrix[active], expected_matrix[active])
+        torch.testing.assert_close(shifts[active], expected_shifts[active])
+        torch.testing.assert_close(distances, expected_distances)
+        torch.testing.assert_close(vectors, expected_vectors)
+
+    def test_compact_coo_current_stream_geometry(
+        self, device, dtype, torch_stream_runner
+    ):
+        """Exact COO fill and prefix packing stay on the caller's stream."""
+        source = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        positions = torch.empty_like(source)
+        cell = _orthorhombic_cell(8.0, device, dtype)
+        _, snapshot, expected = torch_stream_runner(
+            source,
+            positions,
+            lambda value: cluster_tile_neighbor_list(
+                value,
+                1.0,
+                cell,
+                format="coo",
+                max_pairs=8,
+                max_tiles_per_group=1,
+                return_vectors=True,
+                return_distances=True,
+            ),
+        )
+        for result, reference in zip(snapshot, expected, strict=True):
+            torch.testing.assert_close(result, reference)
+
     def test_single_atom_no_neighbors(self, device, dtype):
         """Single atom system should have no neighbors."""
         positions = torch.tensor([[0.0, 0.0, 0.0]], dtype=dtype, device=device)
@@ -91,6 +386,819 @@ class TestTileNeighborListCorrectness:
         assert nn.cpu().tolist() == [1, 1]
         assert int(nm[0, 0].item()) == 1
         assert int(nm[1, 0].item()) == 0
+
+    def test_skewed_cell_exact_minimum_image_regression(self, device, dtype):
+        """The closest image is selected even when fractional rounding fails."""
+        positions = torch.tensor(
+            [[4.0, 5.0, 0.0], [8.3, 3.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.0, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        cutoff = 4.8
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=8,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 2) == expected
+        assert counts.cpu().tolist() == [1, 1]
+        for source in range(2):
+            target = int(matrix[source, 0].item())
+            displacement = (
+                positions[target]
+                - positions[source]
+                + cell[0].T @ shifts[source, 0].to(dtype)
+            )
+            torch.testing.assert_close(vectors[source, 0], displacement)
+            torch.testing.assert_close(
+                distances[source, 0], torch.linalg.vector_norm(displacement)
+            )
+
+        pairs, pointer, coo_shifts, coo_distances, coo_vectors = (
+            cluster_tile_neighbor_list(
+                positions,
+                cutoff,
+                cell,
+                format="coo",
+                max_pairs=8,
+                return_distances=True,
+                return_vectors=True,
+            )
+        )
+        assert _compact_coo_pair_sets(pairs, pointer, coo_shifts) == expected
+        for slot in range(pairs.shape[1]):
+            source = int(pairs[0, slot].item())
+            target = int(pairs[1, slot].item())
+            displacement = (
+                positions[target]
+                - positions[source]
+                + cell[0].T @ coo_shifts[slot].to(dtype)
+            )
+            torch.testing.assert_close(coo_vectors[slot], displacement)
+            torch.testing.assert_close(
+                coo_distances[slot], torch.linalg.vector_norm(displacement)
+            )
+
+        tile = cluster_tile_neighbor_list(positions, cutoff, cell, format="tile")
+        num_tiles, tile_rows, tile_cols = tile[:3]
+        assert int(num_tiles[0].item()) == 1
+        assert tile_rows[:1].cpu().tolist() == [0]
+        assert tile_cols[:1].cpu().tolist() == [0]
+
+    def test_cross_group_aabb_image_rescues_skewed_pair(self, device, dtype):
+        """A non-nearest center image keeps a valid cross-group tile."""
+        site_positions = torch.tensor(
+            [
+                [8.3, 0.0, 4.9],
+                [8.3, 8.0, 4.9],
+                [4.0, 2.0, 5.1],
+                [4.0, 9.98, 5.1],
+            ],
+            dtype=dtype,
+            device=device,
+        )
+        positions = site_positions.repeat_interleave(16, dim=0)
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.0, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        cutoff = 4.2
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        assert (32, 0, 1, 0) in expected[16]
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=64,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 64) == expected
+        pair_slots = torch.nonzero(matrix[16, : counts[16]] == 32).flatten()
+        assert pair_slots.numel() == 1
+        pair_slot = int(pair_slots[0].item())
+        assert shifts[16, pair_slot].cpu().tolist() == [0, 1, 0]
+        expected_vector = torch.tensor([-0.3, 4.0, 0.2], dtype=dtype, device=device)
+        torch.testing.assert_close(
+            vectors[16, pair_slot], expected_vector, atol=2.0e-5, rtol=0.0
+        )
+        torch.testing.assert_close(
+            distances[16, pair_slot],
+            torch.linalg.vector_norm(expected_vector),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+
+        num_tiles, tile_rows, tile_cols, sorted_atom_index = cluster_tile_neighbor_list(
+            positions, cutoff, cell, format="tile"
+        )[:4]
+        tile_count = int(num_tiles[0].item())
+        tile_pairs = set(
+            zip(
+                tile_rows[:tile_count].cpu().tolist(),
+                tile_cols[:tile_count].cpu().tolist(),
+                strict=True,
+            )
+        )
+        atom_group = [-1] * positions.shape[0]
+        for sorted_slot, atom in enumerate(sorted_atom_index.cpu().tolist()):
+            if 0 <= atom < positions.shape[0]:
+                atom_group[atom] = sorted_slot // TILE_GROUP_SIZE
+        source_group, target_group = atom_group[16], atom_group[32]
+        assert source_group != target_group
+        assert (min(source_group, target_group), max(source_group, target_group)) in (
+            tile_pairs
+        )
+
+    def test_cross_group_aabb_integer_boundary_keeps_near_cutoff_pair(
+        self, device, dtype
+    ):
+        """A translated box pair near an integer bound keeps only valid pairs."""
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.0, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        lattice_translation = cell[0].T @ torch.tensor(
+            [100.0, -100.0, 0.0], dtype=dtype, device=device
+        )
+        site_positions = torch.tensor(
+            [
+                [8.3, 0.0, 4.9],
+                [8.3, 8.0, 4.9],
+                [4.838, 1.9999, 4.9],
+                [4.835, 1.9999, 4.9],
+            ],
+            dtype=dtype,
+            device=device,
+        )
+        site_positions[2:] += lattice_translation
+        positions = site_positions.repeat_interleave(16, dim=0)
+        cutoff = 3.9999
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        assert (32, -100, 100, 0) in expected[0]
+        assert not any(pair[0] == 48 for pair in expected[0])
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=64,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 64) == expected
+        pair_slot = torch.nonzero(matrix[0, : counts[0]] == 32).flatten()
+        assert pair_slot.numel() == 1
+        pair_slot = int(pair_slot[0].item())
+        assert shifts[0, pair_slot].cpu().tolist() == [-100, 100, 0]
+
+        positions_cpu = positions.detach().cpu().double().numpy()
+        cell_cpu = cell[0].detach().cpu().double().numpy()
+        outside_shift, outside_distance_sq = _minimum_image_reference(
+            positions_cpu[48] - positions_cpu[0], cell_cpu
+        )
+        outside_distance = np.sqrt(outside_distance_sq)
+        assert outside_shift.tolist() == [-100, 100, 0]
+        assert cutoff < outside_distance < cutoff + 0.002
+        expected_vector = (
+            positions_cpu[32] - positions_cpu[0]
+        ) + cell_cpu.T @ np.array([-100.0, 100.0, 0.0])
+        expected_distance = float(np.linalg.norm(expected_vector))
+        assert expected_distance < cutoff
+        assert cutoff - expected_distance < 0.002
+        torch.testing.assert_close(
+            vectors[0, pair_slot],
+            torch.as_tensor(expected_vector, dtype=dtype, device=device),
+            atol=2.0e-4,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            distances[0, pair_slot],
+            torch.tensor(expected_distance, dtype=dtype, device=device),
+            atol=2.0e-4,
+            rtol=0.0,
+        )
+
+        tile = cluster_tile_neighbor_list(positions, cutoff, cell, format="tile")
+        num_tiles, tile_rows, tile_cols, sorted_atoms, sorted_x, sorted_y, sorted_z = (
+            tile
+        )
+        tile_count = int(num_tiles[0].item())
+        tile_pairs = set(
+            zip(
+                tile_rows[:tile_count].cpu().tolist(),
+                tile_cols[:tile_count].cpu().tolist(),
+                strict=True,
+            )
+        )
+        sorted_atoms = sorted_atoms.cpu().tolist()
+        sorted_positions = torch.stack((sorted_x, sorted_y, sorted_z), dim=-1)
+        sorted_positions = sorted_positions.detach().cpu().double().numpy()
+        atom_group = [-1] * positions.shape[0]
+        group_bounds = {}
+        for slot, atom in enumerate(sorted_atoms):
+            if 0 <= atom < positions.shape[0]:
+                atom_group[atom] = slot // TILE_GROUP_SIZE
+        for group in {atom_group[0], atom_group[32]}:
+            group_slots = [
+                slot
+                for slot, atom in enumerate(sorted_atoms)
+                if 0 <= atom < positions.shape[0] and atom_group[atom] == group
+            ]
+            group_coords = sorted_positions[group_slots]
+            lower = group_coords.min(axis=0)
+            upper = group_coords.max(axis=0)
+            group_bounds[group] = (0.5 * (lower + upper), 0.5 * (upper - lower))
+
+        source_group, target_group = atom_group[0], atom_group[32]
+        assert source_group != target_group
+        required_edge = (
+            min(source_group, target_group),
+            max(source_group, target_group),
+        )
+        assert required_edge in tile_pairs
+        for source, row in enumerate(expected):
+            for target, *_shift in row:
+                edge = (
+                    min(atom_group[source], atom_group[target]),
+                    max(atom_group[source], atom_group[target]),
+                )
+                assert edge in tile_pairs
+
+        row_group, col_group = (
+            max(source_group, target_group),
+            min(source_group, target_group),
+        )
+        row_center, row_extent = group_bounds[row_group]
+        col_center, col_extent = group_bounds[col_group]
+        center_delta = row_center - col_center
+        inverse_cell = np.linalg.inv(cell_cpu)
+        fractional = center_delta @ inverse_cell
+        box_extent = row_extent + col_extent
+        reciprocal = inverse_cell
+        bound = np.array(
+            [
+                np.abs(reciprocal[:, axis]) @ box_extent
+                + cutoff * np.linalg.norm(reciprocal[:, axis])
+                for axis in range(3)
+            ]
+        )
+        lower_bound = -fractional - bound
+        assert int(np.rint(lower_bound[1])) == -101
+        assert abs(lower_bound[1] + 101.0) < 1.0e-4
+
+    def test_large_translation_aabb_pruning_uses_relative_shifts(self, device, dtype):
+        """Large lattice translations still retain a nearby cross-group pair."""
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.1, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        lattice_index = -(2**20)
+        displacement = lattice_index * cell[0, 1] + torch.tensor(
+            [2.0, -9.0, 0.0], dtype=dtype, device=device
+        )
+        half_separation = torch.tensor([0.0, 8.0, 0.0], dtype=dtype, device=device)
+        positions = torch.cat(
+            (
+                torch.zeros((32, 3), dtype=dtype, device=device),
+                (displacement - half_separation).expand(16, 3),
+                (displacement + half_separation).expand(16, 3),
+            )
+        )
+        cutoff = 2.25
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        expected_pair = (48, 0, 2**20, 0)
+        assert expected_pair in expected[0]
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=64,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 64) == expected
+        pair_slots = torch.nonzero(matrix[0, : counts[0]] == 48).flatten()
+        assert pair_slots.numel() == 1
+        pair_slot = int(pair_slots[0].item())
+        assert shifts[0, pair_slot].cpu().tolist() == [0, 2**20, 0]
+
+        positions_cpu = positions.detach().cpu().double().numpy()
+        cell_cpu = cell[0].detach().cpu().double().numpy()
+        expected_vector = (
+            positions_cpu[48] - positions_cpu[0]
+        ) + cell_cpu.T @ np.array([0.0, 2**20, 0.0])
+        expected_distance = float(np.linalg.norm(expected_vector))
+        assert np.allclose(expected_vector, [2.0, -1.0, 0.0], atol=1.0e-6)
+        assert expected_distance < cutoff
+        assert cutoff - expected_distance > 0.01
+        torch.testing.assert_close(
+            vectors[0, pair_slot],
+            torch.as_tensor(expected_vector, dtype=dtype, device=device),
+            atol=1.0e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            distances[0, pair_slot],
+            torch.tensor(expected_distance, dtype=dtype, device=device),
+            atol=1.0e-5,
+            rtol=0.0,
+        )
+
+        tile = cluster_tile_neighbor_list(positions, cutoff, cell, format="tile")
+        num_tiles, tile_rows, tile_cols, sorted_atoms = tile[:4]
+        tile_count = int(num_tiles[0].item())
+        tile_pairs = set(
+            zip(
+                tile_rows[:tile_count].cpu().tolist(),
+                tile_cols[:tile_count].cpu().tolist(),
+                strict=True,
+            )
+        )
+        atom_group = [-1] * positions.shape[0]
+        for slot, atom in enumerate(sorted_atoms.cpu().tolist()):
+            if 0 <= atom < positions.shape[0]:
+                atom_group[atom] = slot // TILE_GROUP_SIZE
+        source_group, target_group = atom_group[0], atom_group[48]
+        assert source_group != target_group
+        assert (
+            min(source_group, target_group),
+            max(source_group, target_group),
+        ) in tile_pairs
+        for source, row in enumerate(expected):
+            for target, *_shift in row:
+                edge = (
+                    min(atom_group[source], atom_group[target]),
+                    max(atom_group[source], atom_group[target]),
+                )
+                assert edge in tile_pairs
+
+    @pytest.mark.parametrize("fixed_cell", [False, True])
+    @pytest.mark.parametrize(
+        ("primary_cutoff", "secondary_cutoff"), [(2.0, 4.8), (4.8, 2.0)]
+    )
+    def test_dual_cutoff_certificate_uses_outer_triclinic_radius(
+        self, device, dtype, fixed_cell, primary_cutoff, secondary_cutoff
+    ):
+        """The larger radius keeps the closest-image search in either cutoff order."""
+        positions = torch.tensor(
+            [[4.0, 5.0, 0.0], [8.3, 3.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.0, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        inner_cutoff, outer_cutoff = 2.0, 4.8
+        expected_inner = _lattice_neighbor_rows_reference(
+            positions, cell[0], inner_cutoff
+        )
+        expected_outer = _lattice_neighbor_rows_reference(
+            positions, cell[0], outer_cutoff
+        )
+        assert expected_inner == [frozenset(), frozenset()]
+        assert (1, 0, 0, 0) in expected_outer[0]
+        assert (0, 0, 0, 0) in expected_outer[1]
+
+        if fixed_cell:
+            state = prepare_neighbor_list(
+                positions,
+                primary_cutoff,
+                cell=cell[0],
+                pbc=torch.ones(3, dtype=torch.bool, device=device),
+                method="cluster_tile",
+                cutoff2=secondary_cutoff,
+                fixed_cell=True,
+                max_neighbors=8,
+                max_tiles_per_group=1,
+            )
+            dual = neighbor_list(positions, cell=cell[0], state=state)
+        else:
+            dual = cluster_tile_neighbor_list(
+                positions,
+                primary_cutoff,
+                cell,
+                max_neighbors=8,
+                cutoff2=secondary_cutoff,
+            )
+        expected_primary = (
+            expected_inner if primary_cutoff == inner_cutoff else expected_outer
+        )
+        expected_secondary = (
+            expected_inner if secondary_cutoff == inner_cutoff else expected_outer
+        )
+        assert _per_atom_neighbor_sets(*dual[:3], 2) == expected_primary
+        assert _per_atom_neighbor_sets(*dual[3:], 2) == expected_secondary
+        assert dual[1].cpu().tolist() == [len(row) for row in expected_primary]
+        assert dual[4].cpu().tolist() == [len(row) for row in expected_secondary]
+        if primary_cutoff == inner_cutoff:
+            assert dual[5][0, 0].cpu().tolist() == [0, 0, 0]
+
+    @pytest.mark.parametrize("flip_qr_sign", [False, True], ids=["qr", "qr_neg"])
+    @pytest.mark.parametrize("rotated", [False, True], ids=["skewed", "rotated"])
+    def test_qr_height_certificate_sheared_translated_pair(
+        self, device, dtype, rotated, flip_qr_sign, monkeypatch
+    ):
+        """QR heights certify a strongly sheared cell after fractional failure.
+
+        QR is unique only up to the signs of ``diag(R)``, and LAPACK builds
+        differ in which sign they return. ``qr_neg`` flips them to cover a
+        LAPACK that returns negative diagonal entries.
+        """
+        if flip_qr_sign:
+            real_qr = torch.linalg.qr
+
+            def negated_qr(matrix, *args, **kwargs):
+                q, r = real_qr(matrix, *args, **kwargs)
+                return torch.return_types.linalg_qr((-q, -r))
+
+            monkeypatch.setattr(torch.linalg, "qr", negated_qr)
+        base_cell = torch.tensor(
+            [[10.0, 0.0, 0.0], [19.5, 10.0, 0.0], [6.5, 13.0, 10.0]],
+            dtype=dtype,
+            device=device,
+        )
+        rotation = torch.tensor(
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            dtype=dtype,
+            device=device,
+        )
+        lattice_shift = torch.tensor([0, 1, 0], dtype=torch.int32, device=device)
+        atom_translation = torch.tensor([1, -1, 0], dtype=torch.int32, device=device)
+        expected_shift = lattice_shift - atom_translation
+        expected_vector = torch.tensor([1.6, 0.2, -0.1], dtype=dtype, device=device)
+        p0 = torch.tensor([1.0, -2.0, 3.0], dtype=dtype, device=device)
+        p1 = (
+            p0
+            + expected_vector
+            - base_cell.T @ lattice_shift.to(dtype)
+            + base_cell.T @ atom_translation.to(dtype)
+        )
+        cell_mat = base_cell
+        positions = torch.stack((p0, p1))
+        if rotated:
+            cell_mat = base_cell @ rotation
+            positions = positions @ rotation
+            expected_vector = expected_vector @ rotation
+        positions = positions + torch.tensor(
+            [31.0, -12.0, 7.0], dtype=dtype, device=device
+        )
+        cell = cell_mat.unsqueeze(0).contiguous()
+        cutoff = 2.0
+
+        cell_cpu = cell_mat.detach().cpu().double()
+        reciprocal_bound = cutoff * torch.linalg.vector_norm(
+            torch.linalg.inv(cell_cpu), dim=0
+        )
+        qr_heights = torch.linalg.qr(cell_cpu.T).R.diagonal().abs()
+        assert reciprocal_bound.max().item() > 0.5
+        assert cutoff < (0.5 - 1.0e-4) * qr_heights[1:].min().item()
+
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        assert expected == [
+            frozenset(((1, *expected_shift.cpu().tolist()),)),
+            frozenset(((0, *(-expected_shift).cpu().tolist()),)),
+        ]
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=4,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 2) == expected
+        torch.testing.assert_close(
+            shifts[:, 0], torch.stack((expected_shift, -expected_shift))
+        )
+        torch.testing.assert_close(
+            vectors[:, 0],
+            torch.stack((expected_vector, -expected_vector)),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            distances[:, 0],
+            torch.linalg.vector_norm(expected_vector).expand(2),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+
+        pairs, pointer, coo_shifts, coo_distances, coo_vectors = (
+            cluster_tile_neighbor_list(
+                positions,
+                cutoff,
+                cell,
+                format="coo",
+                max_pairs=4,
+                return_distances=True,
+                return_vectors=True,
+            )
+        )
+        assert _compact_coo_pair_sets(pairs, pointer, coo_shifts) == expected
+        np.testing.assert_allclose(
+            coo_vectors.cpu().numpy(),
+            np.stack((expected_vector.cpu().numpy(), -expected_vector.cpu().numpy())),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            coo_distances,
+            torch.linalg.vector_norm(expected_vector).expand(2),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+
+        tile = cluster_tile_neighbor_list(positions, cutoff, cell, format="tile")
+        assert int(tile[0][0].item()) == 1
+        assert tile[1][:1].cpu().tolist() == [0]
+        assert tile[2][:1].cpu().tolist() == [0]
+
+    @pytest.mark.parametrize("fixed_cell", [False, True])
+    def test_qr_height_uncertified_pair_near_cutoff_matches_reference(
+        self, device, dtype, fixed_cell
+    ):
+        """A radius just above half-height retains the complete image search."""
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [4.0, 4.9, 0.0]], dtype=dtype, device=device
+        )
+        cell = torch.tensor(
+            [[[10.0, 0.0, 0.0], [4.0, 10.0, 0.0], [0.0, 0.0, 10.0]]],
+            dtype=dtype,
+            device=device,
+        )
+        cutoff = 5.11
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        assert expected == [frozenset(((1, 0, -1, 0),)), frozenset(((0, 0, 1, 0),))]
+
+        if fixed_cell:
+            state = prepare_neighbor_list(
+                positions,
+                cutoff,
+                cell=cell[0],
+                pbc=torch.ones(3, dtype=torch.bool, device=device),
+                method="cluster_tile",
+                fixed_cell=True,
+                max_neighbors=4,
+                max_tiles_per_group=1,
+                return_distances=True,
+                return_vectors=True,
+            )
+            matrix, counts, shifts, distances, vectors = neighbor_list(
+                positions, cell=cell[0], state=state
+            )
+        else:
+            matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+                positions,
+                cutoff,
+                cell,
+                max_neighbors=4,
+                return_distances=True,
+                return_vectors=True,
+            )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 2) == expected
+        torch.testing.assert_close(
+            shifts[:, 0],
+            torch.tensor([[0, -1, 0], [0, 1, 0]], dtype=torch.int32, device=device),
+        )
+        torch.testing.assert_close(
+            vectors[:, 0],
+            torch.tensor([[0.0, -5.1, 0.0], [0.0, 5.1, 0.0]], device=device),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            distances[:, 0],
+            torch.tensor([5.1, 5.1], device=device),
+            atol=2.0e-5,
+            rtol=0.0,
+        )
+
+    def test_certified_rounding_translations_cutoff_boundary_and_dual_cutoff(
+        self, device, dtype
+    ):
+        """Certified wrapping keeps translated shifts and strict cutoff behavior."""
+        positions = torch.tensor(
+            [[1.0, 2.0, 3.0], [23.5, -18.0, 3.0], [24.0, 2.0, 3.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = _orthorhombic_cell(20.0, device, dtype)
+        cutoff = 3.0
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=8,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, 3) == expected
+        assert not any(target == 2 for target, *_ in expected[0])
+        assert shifts[0, 0].cpu().tolist() == [-1, 1, 0]
+        torch.testing.assert_close(
+            vectors[0, 0], torch.tensor([2.5, 0.0, 0.0], device=device)
+        )
+        torch.testing.assert_close(distances[0, 0], torch.tensor(2.5, device=device))
+        for source in range(positions.shape[0]):
+            for slot in range(int(counts[source].item())):
+                target = int(matrix[source, slot].item())
+                displacement = (
+                    positions[target]
+                    - positions[source]
+                    + cell[0].T @ shifts[source, slot].to(dtype)
+                )
+                torch.testing.assert_close(vectors[source, slot], displacement)
+                torch.testing.assert_close(
+                    distances[source, slot], torch.linalg.vector_norm(displacement)
+                )
+
+        coo_pairs, pointer, coo_shifts, coo_distances, coo_vectors = (
+            cluster_tile_neighbor_list(
+                positions,
+                cutoff,
+                cell,
+                format="coo",
+                max_pairs=16,
+                return_distances=True,
+                return_vectors=True,
+            )
+        )
+        assert _compact_coo_pair_sets(coo_pairs, pointer, coo_shifts) == expected
+        for slot in range(coo_pairs.shape[1]):
+            source = int(coo_pairs[0, slot].item())
+            target = int(coo_pairs[1, slot].item())
+            displacement = (
+                positions[target]
+                - positions[source]
+                + cell[0].T @ coo_shifts[slot].to(dtype)
+            )
+            torch.testing.assert_close(coo_vectors[slot], displacement)
+            torch.testing.assert_close(
+                coo_distances[slot], torch.linalg.vector_norm(displacement)
+            )
+
+        dual = cluster_tile_neighbor_list(
+            positions, 2.0, cell, max_neighbors=8, cutoff2=cutoff
+        )
+        expected_primary = _lattice_neighbor_rows_reference(positions, cell[0], 2.0)
+        expected_secondary = _lattice_neighbor_rows_reference(
+            positions, cell[0], cutoff
+        )
+        assert _per_atom_neighbor_sets(*dual[:3], 3) == expected_primary
+        assert _per_atom_neighbor_sets(*dual[3:], 3) == expected_secondary
+
+    @pytest.mark.parametrize(
+        "cell_values",
+        [
+            [[10.0, 0.0, 0.0], [0.0, 11.0, 0.0], [0.0, 0.0, 12.0]],
+            [
+                [9.32327, -3.61615, 0.0],
+                [3.97777, 10.25560, 0.0],
+                [0.0, 0.0, 12.0],
+            ],
+            [[10.0, 0.0, 0.0], [2.3, 9.7, 0.0], [1.1, -0.7, 10.2]],
+            [[10.0, 0.0, 0.0], [22.0, 10.0, 0.0], [2.0, 1.0, 10.0]],
+        ],
+        ids=["orthogonal", "rotated", "mild-skew", "strong-skew"],
+    )
+    def test_output_formats_match_independent_lattice_reference(
+        self, device, dtype, cell_values
+    ):
+        """Matrix, COO, and half-filled tiles preserve exact lattice neighbors."""
+        natom = 65
+        cutoff = 2.8
+        cell = torch.tensor([cell_values], dtype=dtype, device=device)
+        cell_cpu = cell.cpu().double()[0]
+        generator = torch.Generator().manual_seed(207)
+        fractional = torch.rand((natom, 3), generator=generator, dtype=torch.float64)
+        fractional[0] = torch.tensor([0.3, 0.3, 0.3], dtype=torch.float64)
+        inside_delta = torch.tensor([cutoff - 0.05, 0.0, 0.0], dtype=torch.float64)
+        outside_delta = torch.tensor([cutoff + 0.05, 0.0, 0.0], dtype=torch.float64)
+        fractional[1] = torch.remainder(
+            fractional[0] + torch.linalg.solve(cell_cpu.T, inside_delta), 1.0
+        )
+        fractional[2] = torch.remainder(
+            fractional[0] + torch.linalg.solve(cell_cpu.T, outside_delta), 1.0
+        )
+        positions = (fractional @ cell_cpu).to(device=device, dtype=dtype).contiguous()
+        expected = _lattice_neighbor_rows_reference(positions, cell[0], cutoff)
+        assert any(expected)
+        assert not any(target == 2 for target, *_ in expected[0])
+        assert not any(target == 0 for target, *_ in expected[2])
+
+        matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+            positions,
+            cutoff,
+            cell,
+            max_neighbors=natom,
+            return_distances=True,
+            return_vectors=True,
+        )
+        assert _per_atom_neighbor_sets(matrix, counts, shifts, natom) == expected
+        positions_ref = positions.cpu().double().numpy()
+        cell_ref = cell.cpu().double().numpy()[0]
+        for source, row in enumerate(expected):
+            for slot in range(int(counts[source].item())):
+                target = int(matrix[source, slot].item())
+                shift = shifts[source, slot].cpu().numpy()
+                expected_vector = (
+                    positions_ref[target] - positions_ref[source] + cell_ref.T @ shift
+                )
+                expected_vector_t = torch.tensor(
+                    expected_vector, dtype=dtype, device=device
+                )
+                torch.testing.assert_close(
+                    vectors[source, slot],
+                    expected_vector_t,
+                    atol=2.0e-4,
+                    rtol=2.0e-4,
+                )
+                torch.testing.assert_close(
+                    distances[source, slot],
+                    torch.linalg.vector_norm(expected_vector_t),
+                    atol=2.0e-4,
+                    rtol=2.0e-4,
+                )
+
+        pairs, pointer, coo_shifts, coo_distances, coo_vectors = (
+            cluster_tile_neighbor_list(
+                positions,
+                cutoff,
+                cell,
+                max_neighbors=natom,
+                max_pairs=natom * (natom - 1),
+                format="coo",
+                return_distances=True,
+                return_vectors=True,
+            )
+        )
+        assert _compact_coo_pair_sets(pairs, pointer, coo_shifts) == expected
+        for slot in range(pairs.shape[1]):
+            source = int(pairs[0, slot].item())
+            target = int(pairs[1, slot].item())
+            shift = coo_shifts[slot].cpu().numpy()
+            expected_vector = (
+                positions_ref[target] - positions_ref[source] + cell_ref.T @ shift
+            )
+            expected_vector_t = torch.tensor(
+                expected_vector, dtype=dtype, device=device
+            )
+            torch.testing.assert_close(
+                coo_vectors[slot],
+                expected_vector_t,
+                atol=2.0e-4,
+                rtol=2.0e-4,
+            )
+            torch.testing.assert_close(
+                coo_distances[slot],
+                torch.linalg.vector_norm(expected_vector_t),
+                atol=2.0e-4,
+                rtol=2.0e-4,
+            )
+
+        tile = cluster_tile_neighbor_list(positions, cutoff, cell, format="tile")
+        num_tiles, tile_rows, tile_cols, sorted_atom_index = tile[:4]
+        tile_count = int(num_tiles[0].item())
+        tile_pairs = set(
+            zip(
+                tile_rows[:tile_count].cpu().tolist(),
+                tile_cols[:tile_count].cpu().tolist(),
+                strict=True,
+            )
+        )
+        assert all(row <= col for row, col in tile_pairs)
+        atom_group = [-1] * natom
+        for sorted_slot, atom in enumerate(sorted_atom_index.cpu().tolist()):
+            if 0 <= atom < natom:
+                atom_group[atom] = sorted_slot // TILE_GROUP_SIZE
+        required_tiles = set()
+        for source, row in enumerate(expected):
+            for target, *_shift in row:
+                if source < target:
+                    group_a = atom_group[source]
+                    group_b = atom_group[target]
+                    required_tiles.add((min(group_a, group_b), max(group_a, group_b)))
+        assert required_tiles <= tile_pairs
 
     @requires_vesin
     def test_cubic_system(self, device, dtype):
@@ -247,11 +1355,10 @@ class TestTileNeighborListCorrectness:
         i_ref, j_ref, u_ref, _ = brute_force_neighbors(positions, cell, pbc, cutoff)
         assert_neighbor_lists_equal((i_got, j_got, u_got), (i_ref, j_ref, u_ref))
 
-    @requires_vesin
     def test_return_neighbor_list(self, device, dtype):
         """COO output (``format="coo"``) matches matrix output."""
         positions, cell, _ = create_random_system(
-            num_atoms=64,
+            num_atoms=65,
             cell_size=10.0,
             dtype=dtype,
             device=device,
@@ -267,14 +1374,164 @@ class TestTileNeighborListCorrectness:
             format="coo",
         )
         assert neighbor_list.shape[0] == 2
+        coo_rows = _compact_coo_pair_sets(neighbor_list, neighbor_ptr, shifts)
         # Compare pair counts against the matrix-mode result.
-        nm, nn, _nms = cluster_tile_neighbor_list(
+        nm, nn, nms = cluster_tile_neighbor_list(
             positions,
             cutoff,
             cell,
             max_neighbors=128,
         )
         assert int(nn.sum().item()) == int(neighbor_list.shape[1])
+        assert coo_rows == _per_atom_neighbor_sets(nm, nn, nms, positions.shape[0])
+
+    def test_compact_coo_uses_global_capacity(self, device, dtype):
+        """Exact COO is bounded globally rather than by a matrix row capacity."""
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.8, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = _orthorhombic_cell(8.0, device, dtype)
+
+        pairs, pointer, shifts = cluster_tile_neighbor_list(
+            positions,
+            1.0,
+            cell,
+            format="coo",
+            max_neighbors=1,
+            max_pairs=6,
+            max_tiles_per_group=1,
+        )
+
+        assert pairs.shape == (2, 6)
+        assert pointer.tolist() == [0, 2, 4, 6]
+        _compact_coo_pair_sets(pairs, pointer, shifts)
+
+    def test_compact_coo_dense_tiles_exact_and_one_short(self, device, dtype):
+        """Dense diagonal and off-diagonal tiles fill exact CSR capacity."""
+        natom = 48
+        expected_pairs = natom * (natom - 1)
+        positions = torch.zeros((natom, 3), dtype=dtype, device=device)
+        cell = _orthorhombic_cell(8.0, device, dtype)
+
+        pairs, pointer, shifts = cluster_tile_neighbor_list(
+            positions,
+            1.0,
+            cell,
+            format="coo",
+            max_pairs=expected_pairs,
+            max_tiles_per_group=2,
+        )
+
+        assert pairs.shape == (2, expected_pairs)
+        assert torch.equal(
+            pointer[1:] - pointer[:-1],
+            torch.full((natom,), natom - 1, dtype=torch.int32, device=device),
+        )
+        rows = _compact_coo_pair_sets(pairs, pointer, shifts)
+        assert all(len(row) == natom - 1 for row in rows)
+
+        with pytest.raises(NeighborOverflowError) as caught:
+            cluster_tile_neighbor_list(
+                positions,
+                1.0,
+                cell,
+                format="coo",
+                max_pairs=expected_pairs - 1,
+                max_tiles_per_group=2,
+            )
+        assert caught.value.max_neighbors == expected_pairs - 1
+        assert caught.value.num_neighbors == expected_pairs
+
+    def test_compact_coo_half_cell_tie_keeps_reverse_shift(self, device, dtype):
+        """A half-cell tie emits opposite shifts for the two CSR rows."""
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = _orthorhombic_cell(4.0, device, dtype)
+
+        pairs, pointer, shifts = cluster_tile_neighbor_list(
+            positions,
+            2.1,
+            cell,
+            format="coo",
+            max_pairs=2,
+            max_tiles_per_group=1,
+        )
+
+        rows = _compact_coo_pair_sets(pairs, pointer, shifts)
+        assert len(rows[0]) == len(rows[1]) == 1
+        forward = next(iter(rows[0]))
+        reverse = next(iter(rows[1]))
+        assert forward[0] == 1
+        assert reverse[0] == 0
+        assert reverse[1:] == tuple(-value for value in forward[1:])
+
+    def test_compact_coo_ignores_oversized_physical_tail(self, device, dtype):
+        """Only the logical compact capacity may be written or returned."""
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.8, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        cell = _orthorhombic_cell(8.0, device, dtype)
+        logical_capacity = 8
+        physical_capacity = 13
+        pair_buffer = torch.full(
+            (2, physical_capacity), -91, dtype=torch.int32, device=device
+        )
+        shift_buffer = torch.full(
+            (physical_capacity, 3), -92, dtype=torch.int32, device=device
+        )
+        vector_buffer = torch.full(
+            (physical_capacity, 3), -93.0, dtype=dtype, device=device
+        )
+        distance_buffer = torch.full(
+            (physical_capacity,), -94.0, dtype=dtype, device=device
+        )
+
+        pairs, pointer, shifts, exact_distances, exact_vectors = (
+            cluster_tile_neighbor_list(
+                positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=logical_capacity,
+                max_tiles_per_group=1,
+                neighbor_list=pair_buffer,
+                neighbor_list_shifts=shift_buffer,
+                return_vectors=True,
+                return_distances=True,
+                neighbor_vectors=vector_buffer,
+                neighbor_distances=distance_buffer,
+            )
+        )
+
+        _compact_coo_pair_sets(pairs, pointer, shifts)
+        count = pairs.shape[1]
+        expected_vectors = (
+            positions[pairs[1].long()]
+            - positions[pairs[0].long()]
+            + shifts.to(dtype) @ cell[0]
+        )
+        torch.testing.assert_close(vector_buffer[:count], expected_vectors)
+        torch.testing.assert_close(
+            distance_buffer[:count], expected_vectors.norm(dim=-1)
+        )
+        torch.testing.assert_close(exact_vectors, expected_vectors)
+        torch.testing.assert_close(exact_distances, expected_vectors.norm(dim=-1))
+        assert pairs.data_ptr() != pair_buffer.data_ptr()
+        assert shifts.data_ptr() != shift_buffer.data_ptr()
+        assert exact_vectors.data_ptr() != vector_buffer.data_ptr()
+        assert exact_distances.data_ptr() != distance_buffer.data_ptr()
+        assert torch.all(pair_buffer[:, logical_capacity:] == -91)
+        assert torch.all(shift_buffer[logical_capacity:] == -92)
+        assert torch.all(vector_buffer[logical_capacity:] == -93)
+        assert torch.all(distance_buffer[logical_capacity:] == -94)
 
     def test_component_API_matches_convenience(self, device, dtype):
         """Explicit component calls produce the same state as the convenience wrapper."""
@@ -406,6 +1663,208 @@ class TestTileNeighborListEdgeCases:
 # Errors
 # =============================================================================
 class TestTileNeighborListErrors:
+    @staticmethod
+    def _empty_query_args() -> tuple[tuple[torch.Tensor | object, ...], dict]:
+        """Return CPU component inputs suitable for pre-launch validation."""
+        natom, max_neighbors = 2, 4
+        args = (
+            torch.empty(0, dtype=torch.int32),
+            torch.empty(0, dtype=torch.float32),
+            torch.empty(0, dtype=torch.float32),
+            torch.empty(0, dtype=torch.float32),
+            torch.zeros(1, dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+            torch.eye(3, dtype=torch.float32),
+            2.0,
+            natom,
+            torch.empty((natom, max_neighbors), dtype=torch.int32),
+            torch.zeros(natom, dtype=torch.int32),
+            torch.empty((natom, max_neighbors, 3), dtype=torch.int32),
+        )
+        return args, {"natom": natom, "max_neighbors": max_neighbors}
+
+    def test_query_requires_complete_secondary_outputs(self):
+        """A dual-cutoff component query requires its complete output triple."""
+        args, sizes = self._empty_query_args()
+        secondary = torch.empty(
+            (sizes["natom"], sizes["max_neighbors"]), dtype=torch.int32
+        )
+
+        with pytest.raises(ValueError, match="cutoff2 requires"):
+            query_cluster_tile(*args, cutoff2=3.0)
+        with pytest.raises(ValueError, match="must be supplied together"):
+            query_cluster_tile(
+                *args,
+                cutoff2=3.0,
+                neighbor_matrix2=secondary,
+            )
+        with pytest.raises(ValueError, match="neighbor_matrix_shifts2"):
+            query_cluster_tile(
+                *args,
+                cutoff2=3.0,
+                neighbor_matrix2=secondary,
+                num_neighbors2=torch.zeros(sizes["natom"], dtype=torch.int32),
+                neighbor_matrix_shifts2=torch.empty(
+                    (sizes["natom"], sizes["max_neighbors"], 2),
+                    dtype=torch.int32,
+                ),
+            )
+
+    @pytest.mark.parametrize(
+        ("flag", "buffer_name", "bad_shape"),
+        [
+            ("return_vectors", "neighbor_vectors", (2, 4, 2)),
+            ("return_distances", "neighbor_distances", (2, 3)),
+        ],
+    )
+    def test_query_requires_shaped_geometry_outputs(self, flag, buffer_name, bad_shape):
+        """Enabled component geometry requires a correctly shaped buffer."""
+        args, _ = self._empty_query_args()
+
+        with pytest.raises(ValueError, match=f"{buffer_name} is required"):
+            query_cluster_tile(*args, **{flag: True})
+        with pytest.raises(ValueError, match=buffer_name):
+            query_cluster_tile(
+                *args,
+                **{
+                    flag: True,
+                    buffer_name: torch.empty(bad_shape, dtype=torch.float32),
+                },
+            )
+
+    def test_wrapper_rejects_partial_secondary_outputs_before_build(self):
+        """The allocating wrapper rejects partially caller-owned cutoff2 state."""
+        positions = torch.zeros((2, 3), dtype=torch.float32)
+        cell = torch.eye(3, dtype=torch.float32)
+
+        with pytest.raises(ValueError, match="must be supplied together"):
+            cluster_tile_neighbor_list(
+                positions,
+                2.0,
+                cell,
+                max_neighbors=4,
+                cutoff2=3.0,
+                neighbor_matrix2=torch.empty((2, 4), dtype=torch.int32),
+            )
+
+    @pytest.mark.parametrize(
+        ("buffer_name", "invalid_kind"),
+        [
+            ("neighbor_list", "dtype"),
+            ("neighbor_list", "device"),
+            ("neighbor_list", "shape"),
+            ("neighbor_list", "capacity"),
+            ("neighbor_list_shifts", "dtype"),
+            ("neighbor_list_shifts", "device"),
+            ("neighbor_list_shifts", "shape"),
+            ("neighbor_list_shifts", "capacity"),
+            ("pair_counter", "dtype"),
+            ("pair_counter", "device"),
+            ("pair_counter", "shape"),
+        ],
+    )
+    def test_compact_coo_rejects_invalid_outputs_before_mutation(
+        self,
+        device,
+        buffer_name,
+        invalid_kind,
+    ):
+        """Malformed compact COO storage fails before any supplied mutation."""
+        capacity = 16
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [4.0, 0.0, 0.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+        cell = _orthorhombic_cell(20.0, device)
+        scratch_names = (
+            "sorted_atom_index",
+            "morton_codes",
+            "sorted_pos_x",
+            "sorted_pos_y",
+            "sorted_pos_z",
+            "group_ctr_x",
+            "group_ctr_y",
+            "group_ctr_z",
+            "group_ext_x",
+            "group_ext_y",
+            "group_ext_z",
+            "num_tiles",
+            "tile_row_group",
+            "tile_col_group",
+        )
+        scratch = dict(
+            zip(
+                scratch_names,
+                allocate_cluster_tile_list(
+                    positions.shape[0],
+                    torch.device(device),
+                    dtype=positions.dtype,
+                    max_tiles_per_group=1,
+                ),
+            )
+        )
+        outputs = {
+            "neighbor_list": torch.full(
+                (2, capacity), -31, dtype=torch.int32, device=device
+            ),
+            "neighbor_list_shifts": torch.full(
+                (capacity, 3), -32, dtype=torch.int32, device=device
+            ),
+            "pair_counter": torch.full((1,), -33, dtype=torch.int32, device=device),
+        }
+        shapes = {
+            "neighbor_list": (2, capacity),
+            "neighbor_list_shifts": (capacity, 3),
+            "pair_counter": (1,),
+        }
+        invalid_shape = {
+            "neighbor_list": (capacity, 2),
+            "neighbor_list_shifts": (capacity, 2),
+            "pair_counter": (2,),
+        }
+        if invalid_kind == "dtype":
+            outputs[buffer_name] = torch.full(
+                shapes[buffer_name], -1.0, dtype=torch.float32, device=device
+            )
+        elif invalid_kind == "device":
+            outputs[buffer_name] = torch.full(
+                shapes[buffer_name], -1, dtype=torch.int32, device="cpu"
+            )
+        elif invalid_kind == "shape":
+            outputs[buffer_name] = torch.full(
+                invalid_shape[buffer_name], -1, dtype=torch.int32, device=device
+            )
+        else:
+            short_shape = (
+                (2, capacity - 1)
+                if buffer_name == "neighbor_list"
+                else (capacity - 1, 3)
+            )
+            outputs[buffer_name] = torch.full(
+                short_shape, -1, dtype=torch.int32, device=device
+            )
+        supplied = {**scratch, **outputs}
+        for index, tensor in enumerate(scratch.values(), start=1):
+            tensor.fill_(index)
+        before = {name: tensor.clone() for name, tensor in supplied.items()}
+
+        with pytest.raises(ValueError, match=buffer_name):
+            cluster_tile_neighbor_list(
+                positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=capacity,
+                max_tiles_per_group=1,
+                **supplied,
+            )
+        assert all(
+            torch.equal(before[name], tensor) for name, tensor in supplied.items()
+        )
+
     def test_wrong_dtype(self, device):
         positions = torch.rand(32, 3, dtype=torch.float64, device=device) * 10.0
         cell = _orthorhombic_cell(10.0, device)
@@ -540,6 +1999,379 @@ class TestClusterTileCompile:
             )
 
     @pytest.mark.slow
+    @pytest.mark.parametrize("prepared_scratch", [False, True])
+    def test_cluster_tile_matrix_fullgraph_static_capacity(
+        self, device, dtype, prepared_scratch
+    ):
+        """Matrix output supports fullgraph with static or prepared capacity."""
+        torch.manual_seed(3)
+        natom = 64
+        positions = torch.rand(natom, 3, dtype=dtype, device=device) * 6.0
+        cell = _orthorhombic_cell(6.0, device, dtype)
+        eager = cluster_tile_neighbor_list(
+            positions, 2.0, cell, max_neighbors=64, max_tiles_per_group=4
+        )
+        scratch = allocate_cluster_tile_list(
+            natom, torch.device(device), dtype=dtype, max_tiles_per_group=4
+        )
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            kwargs = {"max_neighbors": 64}
+            if prepared_scratch:
+                kwargs.update(
+                    sorted_atom_index=scratch[0],
+                    morton_codes=scratch[1],
+                    sorted_pos_x=scratch[2],
+                    sorted_pos_y=scratch[3],
+                    sorted_pos_z=scratch[4],
+                    group_ctr_x=scratch[5],
+                    group_ctr_y=scratch[6],
+                    group_ctr_z=scratch[7],
+                    group_ext_x=scratch[8],
+                    group_ext_y=scratch[9],
+                    group_ext_z=scratch[10],
+                    num_tiles=scratch[11],
+                    tile_row_group=scratch[12],
+                    tile_col_group=scratch[13],
+                )
+            else:
+                kwargs["max_tiles_per_group"] = 4
+            return cluster_tile_neighbor_list(runtime_positions, 2.0, cell, **kwargs)
+
+        compiled = run(positions)
+        assert torch.equal(eager[1], compiled[1])
+        assert _per_atom_neighbor_sets(*eager, natom) == _per_atom_neighbor_sets(
+            *compiled, natom
+        )
+
+    @pytest.mark.slow
+    def test_compact_coo_fullgraph_dynamic_pair_count(self, device, dtype):
+        """One fullgraph callable returns distinct exact COO lengths."""
+        cell = _orthorhombic_cell(20.0, device, dtype)
+        close = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.8, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        sparse = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [4.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+        empty = torch.tensor(
+            [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+        )
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=1,
+                max_pairs=16,
+                max_tiles_per_group=1,
+            )
+
+        for positions, expected_count in ((close, 6), (sparse, 2), (empty, 0)):
+            eager = cluster_tile_neighbor_list(
+                positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=1,
+                max_pairs=16,
+                max_tiles_per_group=1,
+            )
+            compiled = run(positions)
+            assert compiled[0].shape == (2, expected_count)
+            assert _compact_coo_pair_sets(*compiled) == _compact_coo_pair_sets(*eager)
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        ("return_distances", "return_vectors"),
+        [(True, False), (False, True), (True, True)],
+    )
+    def test_compact_coo_geometry_fullgraph_return_contract(
+        self, device, dtype, return_distances, return_vectors
+    ):
+        """Exact COO returns requested geometry without caller-owned buffers."""
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+            requires_grad=True,
+        )
+        empty = torch.tensor(
+            [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]],
+            dtype=dtype,
+            device=device,
+            requires_grad=True,
+        )
+        cell = _orthorhombic_cell(8.0, device, dtype)
+
+        def call(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                format="coo",
+                max_pairs=8,
+                max_tiles_per_group=1,
+                return_distances=return_distances,
+                return_vectors=return_vectors,
+            )
+
+        compiled_call = torch.compile(call, fullgraph=True)
+        for runtime_positions in (positions, empty):
+            for result in (
+                call(runtime_positions),
+                compiled_call(runtime_positions),
+            ):
+                pairs, pointer, shifts, *geometry = result
+                _compact_coo_pair_sets(pairs, pointer, shifts)
+                expected_vectors = (
+                    runtime_positions[pairs[1].long()]
+                    - runtime_positions[pairs[0].long()]
+                    + shifts.to(dtype) @ cell[0]
+                )
+                expected_length = 3 + int(return_distances) + int(return_vectors)
+                assert len(result) == expected_length
+                geometry_index = 0
+                if return_distances:
+                    distances = geometry[geometry_index]
+                    geometry_index += 1
+                    assert distances.shape == (pairs.shape[1],)
+                    assert distances.requires_grad
+                    torch.testing.assert_close(distances, expected_vectors.norm(dim=-1))
+                if return_vectors:
+                    vectors = geometry[geometry_index]
+                    assert vectors.shape == (pairs.shape[1], 3)
+                    assert vectors.requires_grad
+                    torch.testing.assert_close(vectors, expected_vectors)
+
+    @pytest.mark.slow
+    def test_compact_coo_fullgraph_empty_atoms(self, device, dtype):
+        """Fullgraph exact COO handles an empty atom tensor."""
+        positions = torch.empty((0, 3), dtype=dtype, device=device)
+        cell = _orthorhombic_cell(20.0, device, dtype)
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=8,
+                max_tiles_per_group=1,
+            )
+
+        pairs, pointer, shifts = run(positions)
+        assert pairs.shape == (2, 0)
+        assert pointer.tolist() == [0]
+        assert shifts.shape == (0, 3)
+
+    @pytest.mark.slow
+    def test_compact_coo_fullgraph_empty_geometry(self, device, dtype):
+        """Fullgraph exact COO returns correctly shaped empty geometry."""
+        positions = torch.empty((0, 3), dtype=dtype, device=device)
+        cell = _orthorhombic_cell(20.0, device, dtype)
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                format="coo",
+                max_pairs=8,
+                max_tiles_per_group=1,
+                return_distances=True,
+                return_vectors=True,
+            )
+
+        pairs, pointer, shifts, distances, vectors = run(positions)
+        assert pairs.shape == (2, 0)
+        assert pointer.tolist() == [0]
+        assert shifts.shape == (0, 3)
+        assert distances.shape == (0,)
+        assert vectors.shape == (0, 3)
+
+    @pytest.mark.slow
+    def test_compact_coo_fullgraph_overflow_isolated(self, device):
+        """Exact COO overflow fails before a truncated result can return."""
+        result = _run_isolated_exact_coo_overflow()
+        output = result.stdout + result.stderr
+        assert "OVERFLOW_CALL_STARTED:exact_coo" in output
+        assert "OVERFLOW_CALL_RETURNED:exact_coo" not in output
+        assert result.returncode != 0, output
+        lowered = output.lower()
+        assert "cluster-tile coo pair capacity exceeded" in lowered or any(
+            token in lowered
+            for token in ("device-side assert triggered", "device-side assertion")
+        ), output
+
+    @pytest.mark.slow
+    def test_cluster_tile_tile_fullgraph_explicit_capacity(self, device, dtype):
+        """Tile output supports fullgraph with explicit static capacity."""
+        positions = torch.rand(64, 3, dtype=dtype, device=device) * 6.0
+        cell = _orthorhombic_cell(6.0, device, dtype)
+        eager = cluster_tile_neighbor_list(
+            positions, 2.0, cell, format="tile", max_tiles_per_group=4
+        )
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions, 2.0, cell, format="tile", max_tiles_per_group=4
+            )
+
+        compiled = run(positions)
+        assert len(compiled) == 7
+        # Each row-group block appends its tiles at an atomic_add offset, so the
+        # tile order depends on block scheduling. Compare the active tiles as a
+        # set, as the batched test does, and the remaining outputs exactly.
+        assert torch.equal(eager[0], compiled[0])
+        active = int(eager[0].item())
+        assert sorted(zip(*[x[:active].cpu().tolist() for x in eager[1:3]])) == sorted(
+            zip(*[x[:active].cpu().tolist() for x in compiled[1:3]])
+        )
+        for expected, actual in zip(eager[3:], compiled[3:]):
+            assert torch.equal(expected, actual)
+
+    @pytest.mark.slow
+    def test_cluster_tile_fullgraph_requires_static_capacity(self, device, dtype):
+        """Unprepared compiled single calls name the required capacity input."""
+        positions = torch.rand(32, 3, dtype=dtype, device=device)
+        cell = _orthorhombic_cell(6.0, device, dtype)
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(runtime_positions, 2.0, cell)
+
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "compiled cluster_tile_neighbor_list requires max_tiles_per_group "
+                "when scratch buffers are not provided"
+            ),
+        ):
+            run(positions)
+
+    @pytest.mark.slow
+    def test_cluster_tile_dual_matrix_fullgraph(self, device, dtype):
+        """Dual-cutoff matrix topology supports fullgraph execution."""
+        torch.manual_seed(4)
+        natom = 64
+        positions = torch.rand(natom, 3, dtype=dtype, device=device) * 6.0
+        cell = _orthorhombic_cell(6.0, device, dtype)
+        eager = cluster_tile_neighbor_list(
+            positions,
+            1.5,
+            cell,
+            cutoff2=2.0,
+            max_neighbors=64,
+            max_tiles_per_group=4,
+        )
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.5,
+                cell,
+                cutoff2=2.0,
+                max_neighbors=64,
+                max_tiles_per_group=4,
+            )
+
+        compiled = run(positions)
+        for start in (0, 3):
+            assert torch.equal(eager[start + 1], compiled[start + 1])
+            assert _per_atom_neighbor_sets(*eager[start : start + 3], natom) == (
+                _per_atom_neighbor_sets(*compiled[start : start + 3], natom)
+            )
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("dual_cutoff", [False, True])
+    def test_cluster_tile_selective_matrix_fullgraph_reuses_buffers(
+        self, device, dtype, dual_cutoff
+    ):
+        """Selective matrix rebuild and skip preserve supplied state exactly."""
+        initial = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=dtype, device=device
+        )
+        moved = torch.tensor(
+            [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=dtype, device=device
+        )
+        cell = _orthorhombic_cell(8.0, device, dtype)
+        cutoff2 = 2.0 if dual_cutoff else None
+        base_kwargs = {"max_neighbors": 8}
+        if dual_cutoff:
+            base_kwargs["cutoff2"] = cutoff2
+        initial_outputs = cluster_tile_neighbor_list(initial, 1.0, cell, **base_kwargs)
+        tile_state = cluster_tile_neighbor_list(
+            initial,
+            cutoff2 if dual_cutoff else 1.0,
+            cell,
+            format="tile",
+            max_tiles_per_group=1,
+        )
+        outputs = [tensor.clone() for tensor in initial_outputs]
+        tiles = [tensor.clone() for tensor in tile_state[:3]]
+        kwargs = {
+            "return_state": True,
+            "num_tiles": tiles[0],
+            "tile_row_group": tiles[1],
+            "tile_col_group": tiles[2],
+            "neighbor_matrix": outputs[0],
+            "num_neighbors": outputs[1],
+            "neighbor_matrix_shifts": outputs[2],
+        }
+        if dual_cutoff:
+            kwargs.update(
+                neighbor_matrix2=outputs[3],
+                num_neighbors2=outputs[4],
+                neighbor_matrix_shifts2=outputs[5],
+            )
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions, rebuild_flags):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                **base_kwargs,
+                rebuild_flags=rebuild_flags,
+                **kwargs,
+            )
+
+        rebuilt = run(moved, torch.ones(1, dtype=torch.bool, device=device))
+        output_count = 6 if dual_cutoff else 3
+        assert all(rebuilt[index] is outputs[index] for index in range(output_count))
+        assert all(rebuilt[-3 + index] is tiles[index] for index in range(3))
+        reference = cluster_tile_neighbor_list(moved, 1.0, cell, **base_kwargs)
+        for start in range(0, output_count, 3):
+            assert torch.equal(outputs[start + 1], reference[start + 1])
+            assert _per_atom_neighbor_sets(*outputs[start : start + 3], 2) == (
+                _per_atom_neighbor_sets(*reference[start : start + 3], 2)
+            )
+        output_snapshot = [tensor.clone() for tensor in outputs]
+        tile_snapshot = [tensor.clone() for tensor in tiles]
+        skipped = run(initial, torch.zeros(1, dtype=torch.bool, device=device))
+        assert all(skipped[index] is outputs[index] for index in range(output_count))
+        assert all(
+            torch.equal(outputs[i], output_snapshot[i]) for i in range(output_count)
+        )
+        assert all(torch.equal(tiles[i], tile_snapshot[i]) for i in range(3))
+
+    @pytest.mark.slow
     def test_build_then_convert_compile(self, device, dtype):
         """Component build + query_cluster_tile should compile cleanly."""
         torch.manual_seed(1)
@@ -586,6 +2418,47 @@ class TestClusterTileCompile:
             s_ref = {int(x.item()) for x in nm_ref[i, :n_i]}
             s_got = {int(x.item()) for x in nm[i, :n_i]}
             assert s_ref == s_got, f"Row {i} neighbor set mismatch under torch.compile"
+
+    @pytest.mark.slow
+    def test_direct_matrix_geometry_query_fullgraph(self, device, dtype):
+        """Direct fixed-matrix query declares Warp geometry-buffer mutation."""
+        N, cutoff = 64, 2.5
+        positions = torch.rand(N, 3, dtype=dtype, device=device) * 10.0
+        cell = _orthorhombic_cell(10.0, device, dtype)
+        state = allocate_cluster_tile_list(N, torch.device(device), dtype=dtype)
+        matrix = torch.full((N, 64), N, dtype=torch.int32, device=device)
+        counts = torch.zeros(N, dtype=torch.int32, device=device)
+        shifts = torch.zeros((N, 64, 3), dtype=torch.int32, device=device)
+        vectors = torch.full((N, 64, 3), -7.0, dtype=dtype, device=device)
+        distances = torch.full((N, 64), -7.0, dtype=dtype, device=device)
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions):
+            build_cluster_tile_list(runtime_positions, cutoff, cell, *state)
+            query_cluster_tile(
+                state[0],
+                state[2],
+                state[3],
+                state[4],
+                state[11],
+                state[12],
+                state[13],
+                cell,
+                cutoff,
+                N,
+                matrix,
+                counts,
+                shifts,
+                return_vectors=True,
+                return_distances=True,
+                neighbor_vectors=vectors,
+                neighbor_distances=distances,
+            )
+
+        run(positions)
+        active = torch.arange(64, device=device)[None, :] < counts[:, None]
+        assert torch.equal(distances[~active], torch.zeros_like(distances[~active]))
+        assert torch.equal(vectors[~active], torch.zeros_like(vectors[~active]))
 
     @pytest.mark.slow
     def test_segmented_coo_query_compile(self, device, dtype):
@@ -892,58 +2765,19 @@ class TestClusterTileCompile:
         assert torch.all(neighbor_list_shifts == -77)
 
     @pytest.mark.slow
-    def test_selective_coo_wrapper_fullgraph_clamps_overflow_count(self, device, dtype):
-        """Compiled valid segments report at most their written capacity."""
-        natom = 64
-        capacity = 64
-        positions = torch.zeros((natom, 3), dtype=dtype, device=device)
-        cell = _orthorhombic_cell(6.0, device, dtype)
-        num_tiles, tile_row_group, tile_col_group, *_ = cluster_tile_neighbor_list(
-            positions,
-            2.0,
-            cell,
-            format="tile",
-        )
-        neighbor_list = torch.full(
-            (2, capacity),
-            -77,
-            dtype=torch.int32,
-            device=device,
-        )
-        neighbor_list_shifts = torch.full(
-            (capacity, 3),
-            -77,
-            dtype=torch.int32,
-            device=device,
-        )
-        pair_offsets = torch.tensor([0, capacity], dtype=torch.int32, device=device)
-        pair_counts = torch.zeros(1, dtype=torch.int32, device=device)
-
-        @torch.compile(fullgraph=True)
-        def run(runtime_pair_counts):
-            return cluster_tile_neighbor_list(
-                positions,
-                2.0,
-                cell,
-                max_neighbors=64,
-                format="coo",
-                rebuild_flags=torch.ones(1, dtype=torch.bool, device=device),
-                return_state=True,
-                num_tiles=num_tiles,
-                tile_row_group=tile_row_group,
-                tile_col_group=tile_col_group,
-                neighbor_list=neighbor_list,
-                pair_offsets=pair_offsets,
-                pair_counts=runtime_pair_counts,
-                neighbor_list_shifts=neighbor_list_shifts,
-            )
-
-        result = run(pair_counts)
-
-        assert result[2].data_ptr() == pair_counts.data_ptr()
-        assert int(pair_counts.item()) == capacity
-        assert torch.all(neighbor_list != -77)
-        assert torch.all(neighbor_list_shifts != -77)
+    @pytest.mark.parametrize(
+        ("kind", "message"),
+        [
+            ("compact_tile", "cluster-tile buffer capacity exceeded"),
+            ("prepared_matrix", "cluster-tile neighbor matrix capacity exceeded"),
+            ("segmented_coo", "cluster-tile COO pair capacity exceeded"),
+        ],
+    )
+    def test_fullgraph_overflow_isolated(self, device, kind, message):
+        """Each invalid fullgraph call fails in its own CUDA process."""
+        result = _run_isolated_fullgraph_overflow(kind)
+        assert result.returncode != 0
+        assert message in result.stderr
 
 
 # =============================================================================
@@ -1076,6 +2910,115 @@ class TestClusterTileAutograd:
             row_b = sorted(nm_b[i, :n].tolist())
             assert row_a == row_b
 
+    def test_no_grad_uses_nondifferentiable_geometry(self, device):
+        """Disabled grad mode returns geometry without an autograd graph."""
+        pos, cell = self._make_system(device)
+        pos.requires_grad_(True)
+        cell.requires_grad_(True)
+
+        with torch.no_grad():
+            matrix, counts, shifts, distances, vectors = cluster_tile_neighbor_list(
+                pos,
+                1.5,
+                cell,
+                max_neighbors=64,
+                return_distances=True,
+                return_vectors=True,
+            )
+
+        active = torch.arange(matrix.shape[1], device=device)[None, :] < counts[:, None]
+        assert not distances.requires_grad
+        assert not vectors.requires_grad
+        assert torch.equal(distances[~active], torch.zeros_like(distances[~active]))
+        assert torch.equal(vectors[~active], torch.zeros_like(vectors[~active]))
+        safe_neighbors = torch.where(active, matrix, 0).to(torch.long)
+        expected = pos[safe_neighbors] - pos[:, None]
+        expected = expected + shifts.to(pos.dtype) @ cell
+        torch.testing.assert_close(vectors[active], expected[active])
+        torch.testing.assert_close(distances[active], expected.norm(dim=-1)[active])
+
+    def test_matrix_geometry_buffers_are_detached_snapshots(self, device):
+        """Differentiable returns do not attach history to reusable buffers."""
+        pos, cell = self._make_system(device)
+        pos.requires_grad_(True)
+        cell.requires_grad_(True)
+        vectors = torch.full((pos.shape[0], 64, 3), -3.0, device=device)
+        distances = torch.full((pos.shape[0], 64), -3.0, device=device)
+
+        output = cluster_tile_neighbor_list(
+            pos,
+            1.5,
+            cell,
+            max_neighbors=64,
+            return_distances=True,
+            return_vectors=True,
+            neighbor_vectors=vectors,
+            neighbor_distances=distances,
+        )
+        returned_distances, returned_vectors = output[3:]
+        assert returned_distances is not distances
+        assert returned_vectors is not vectors
+        assert returned_distances.data_ptr() != distances.data_ptr()
+        assert returned_vectors.data_ptr() != vectors.data_ptr()
+        torch.testing.assert_close(distances, returned_distances.detach())
+        torch.testing.assert_close(vectors, returned_vectors.detach())
+        assert not distances.requires_grad and distances.grad_fn is None
+        assert not vectors.requires_grad and vectors.grad_fn is None
+        gradients = torch.autograd.grad(
+            returned_distances.sum() + returned_vectors.square().sum(),
+            (pos, cell),
+        )
+        assert all(torch.isfinite(value).all() for value in gradients)
+
+        with torch.no_grad():
+            no_grad_output = cluster_tile_neighbor_list(
+                pos,
+                1.5,
+                cell,
+                max_neighbors=64,
+                return_distances=True,
+                return_vectors=True,
+                neighbor_vectors=vectors,
+                neighbor_distances=distances,
+            )
+        assert no_grad_output[3] is distances
+        assert no_grad_output[4] is vectors
+        assert not distances.requires_grad and distances.grad_fn is None
+        assert not vectors.requires_grad and vectors.grad_fn is None
+
+    @pytest.mark.parametrize(
+        ("buffer_name", "shape"),
+        [
+            ("neighbor_distances", (32, 64)),
+            ("neighbor_vectors", (32, 64, 3)),
+        ],
+    )
+    def test_matrix_geometry_rejects_grad_tracked_buffers(
+        self, device, buffer_name, shape
+    ):
+        """Geometry output buffers reject autograd metadata before mutation."""
+        pos, cell = self._make_system(device)
+        buffer = torch.full(shape, -7.0, device=device, requires_grad=True)
+        before = buffer.detach().clone()
+        kwargs = {
+            "return_distances": buffer_name == "neighbor_distances",
+            "return_vectors": buffer_name == "neighbor_vectors",
+            buffer_name: buffer,
+        }
+
+        with pytest.raises(
+            ValueError,
+            match=rf"{buffer_name} must not require gradients",
+        ):
+            cluster_tile_neighbor_list(
+                pos,
+                1.5,
+                cell,
+                max_neighbors=64,
+                **kwargs,
+            )
+        torch.testing.assert_close(buffer.detach(), before)
+
     def test_grad_matches_fd_spot_check(self, device):
         """fp32 spot-check: analytical gradient agrees with central-FD
         on a tight cluster within fp32 precision.
@@ -1121,6 +3064,332 @@ class TestClusterTileAutograd:
             f"analytical vs FD relative disagreement {max_abs_diff / max_ref:.3e}"
         )
 
+    @pytest.mark.parametrize(
+        ("return_distances", "return_vectors"),
+        [(False, True), (True, False), (True, True)],
+    )
+    @pytest.mark.slow
+    def test_matrix_geometry_fullgraph_matches_eager(
+        self, device, return_distances, return_vectors
+    ):
+        """Compiled matrix geometry matches eager topology and periodic formula."""
+        pos, cell = self._make_system(device)
+
+        @torch.compile(fullgraph=True)
+        def run(runtime_positions, runtime_cell):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.5,
+                runtime_cell,
+                max_neighbors=64,
+                max_tiles_per_group=4,
+                return_distances=return_distances,
+                return_vectors=return_vectors,
+            )
+
+        eager = cluster_tile_neighbor_list(
+            pos,
+            1.5,
+            cell,
+            max_neighbors=64,
+            max_tiles_per_group=4,
+            return_distances=return_distances,
+            return_vectors=return_vectors,
+        )
+        compiled = run(pos, cell)
+        matrix, counts, shifts = compiled[:3]
+        assert all(not value.requires_grad for value in compiled[:3])
+        assert torch.equal(eager[1], counts)
+        active = torch.arange(matrix.shape[1], device=device)[None, :] < counts[:, None]
+        neighbors = torch.where(active, matrix, 0).to(torch.long)
+        expected_vectors = pos[neighbors] - pos[:, None] + shifts.to(pos.dtype) @ cell
+        expected_vectors = torch.where(
+            active[..., None], expected_vectors, torch.zeros_like(expected_vectors)
+        )
+        offset = 3
+        if return_distances:
+            torch.testing.assert_close(compiled[offset], expected_vectors.norm(dim=-1))
+            offset += 1
+        if return_vectors:
+            torch.testing.assert_close(compiled[offset], expected_vectors)
+
+    @pytest.mark.slow
+    def test_matrix_geometry_compiled_position_and_cell_gradients(self, device):
+        """Default fullgraph compilation preserves first-order geometry gradients."""
+        pos, cell = self._make_system(device)
+        distance_buffer = torch.empty((pos.shape[0], 64), device=device)
+
+        def eager_loss(runtime_positions, runtime_cell):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.5,
+                runtime_cell,
+                max_neighbors=64,
+                max_tiles_per_group=4,
+                return_distances=True,
+            )[3].sum()
+
+        @torch.compile(fullgraph=True)
+        def compiled_geometry(runtime_positions, runtime_cell):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.5,
+                runtime_cell,
+                max_neighbors=64,
+                max_tiles_per_group=4,
+                return_distances=True,
+                neighbor_distances=distance_buffer,
+            )[3]
+
+        eager_pos = pos.clone().requires_grad_(True)
+        eager_cell = cell.clone().requires_grad_(True)
+        expected = torch.autograd.grad(
+            eager_loss(eager_pos, eager_cell), (eager_pos, eager_cell)
+        )
+        actual_pos = pos.clone().requires_grad_(True)
+        actual_cell = cell.clone().requires_grad_(True)
+        actual_distances = compiled_geometry(actual_pos, actual_cell)
+        actual = torch.autograd.grad(actual_distances.sum(), (actual_pos, actual_cell))
+        torch.testing.assert_close(actual, expected)
+        assert actual_distances.data_ptr() != distance_buffer.data_ptr()
+        torch.testing.assert_close(distance_buffer, actual_distances.detach())
+        assert not distance_buffer.requires_grad and distance_buffer.grad_fn is None
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize(
+        ("return_distances", "return_vectors"),
+        [(True, False), (False, True), (True, True)],
+        ids=["distances", "vectors", "both"],
+    )
+    def test_compact_coo_geometry_buffer_lifecycle(
+        self, device, compiled, return_distances, return_vectors
+    ):
+        """Exact COO buffers stay detached across changing grad modes."""
+        cell = _orthorhombic_cell(20.0, device)
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [4.0, 0.0, 0.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+        def call(runtime_positions, runtime_cell, vectors, distances):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                runtime_cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=16,
+                max_tiles_per_group=1,
+                return_vectors=return_vectors,
+                return_distances=return_distances,
+                neighbor_vectors=vectors,
+                neighbor_distances=distances,
+            )
+
+        run = torch.compile(call, fullgraph=True) if compiled else call
+        vectors = torch.full((16, 3), float("nan"), device=device)
+        distances = torch.full((16,), float("nan"), device=device)
+        grad_positions = positions.clone().requires_grad_(True)
+        grad_cell = cell.clone().requires_grad_(True)
+        output = run(
+            grad_positions,
+            grad_cell,
+            vectors,
+            distances,
+        )
+        pairs, pointer, shifts = output[:3]
+        _compact_coo_pair_sets(pairs, pointer, shifts)
+        count = pairs.shape[1]
+        expected_vectors = (
+            grad_positions[pairs[1].long()]
+            - grad_positions[pairs[0].long()]
+            + shifts.to(grad_positions.dtype) @ grad_cell[0]
+        )
+        output_index = 3
+        if return_distances:
+            exact_distances = output[output_index]
+            output_index += 1
+            torch.testing.assert_close(distances[:count], expected_vectors.norm(dim=-1))
+            torch.testing.assert_close(exact_distances, expected_vectors.norm(dim=-1))
+            assert exact_distances.data_ptr() != distances.data_ptr()
+        if return_vectors:
+            exact_vectors = output[output_index]
+            torch.testing.assert_close(vectors[:count], expected_vectors)
+            torch.testing.assert_close(exact_vectors, expected_vectors)
+            assert exact_vectors.data_ptr() != vectors.data_ptr()
+        gradients = torch.autograd.grad(
+            sum(tensor.square().sum() for tensor in output[3:]),
+            (grad_positions, grad_cell),
+        )
+        assert all(torch.isfinite(gradient).all() for gradient in gradients)
+        assert all(not tensor.requires_grad for tensor in (pairs, pointer, shifts))
+        assert not vectors.requires_grad and vectors.grad_fn is None
+        assert not distances.requires_grad and distances.grad_fn is None
+
+        with torch.no_grad():
+            no_grad_output = run(positions + 0.05, cell, vectors, distances)
+        assert all(not tensor.requires_grad for tensor in no_grad_output[3:])
+        assert not vectors.requires_grad and vectors.grad_fn is None
+        assert not distances.requires_grad and distances.grad_fn is None
+
+        final_positions = (positions + 0.1).requires_grad_(True)
+        final_cell = cell.clone().requires_grad_(True)
+        final_output = run(final_positions, final_cell, vectors, distances)
+        final_gradients = torch.autograd.grad(
+            sum(tensor.square().sum() for tensor in final_output[3:]),
+            (final_positions, final_cell),
+        )
+        assert all(torch.isfinite(gradient).all() for gradient in final_gradients)
+        assert not vectors.requires_grad and vectors.grad_fn is None
+        assert not distances.requires_grad and distances.grad_fn is None
+
+    @pytest.mark.parametrize(
+        ("buffer_name", "shape"),
+        [
+            ("neighbor_distances", (16,)),
+            ("neighbor_vectors", (16, 3)),
+        ],
+    )
+    def test_compact_coo_rejects_grad_tracked_geometry_buffers(
+        self, device, buffer_name, shape
+    ):
+        """Exact COO rejects grad-tracked capacity buffers before mutation."""
+        cell = _orthorhombic_cell(20.0, device)
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [4.0, 0.0, 0.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+        buffer = torch.full(shape, -7.0, device=device, requires_grad=True)
+        scratch_names = (
+            "sorted_atom_index",
+            "morton_codes",
+            "sorted_pos_x",
+            "sorted_pos_y",
+            "sorted_pos_z",
+            "group_ctr_x",
+            "group_ctr_y",
+            "group_ctr_z",
+            "group_ext_x",
+            "group_ext_y",
+            "group_ext_z",
+            "num_tiles",
+            "tile_row_group",
+            "tile_col_group",
+        )
+        scratch = dict(
+            zip(
+                scratch_names,
+                allocate_cluster_tile_list(
+                    positions.shape[0],
+                    torch.device(device),
+                    dtype=positions.dtype,
+                    max_tiles_per_group=1,
+                ),
+            )
+        )
+        for index, tensor in enumerate(scratch.values(), start=1):
+            tensor.fill_(index)
+        supplied = {
+            **scratch,
+            "neighbor_list": torch.full((2, 16), -31, dtype=torch.int32, device=device),
+            "neighbor_list_shifts": torch.full(
+                (16, 3), -32, dtype=torch.int32, device=device
+            ),
+            "pair_counter": torch.full((1,), -33, dtype=torch.int32, device=device),
+            buffer_name: buffer,
+        }
+        before = {name: tensor.detach().clone() for name, tensor in supplied.items()}
+        kwargs = {
+            "return_distances": buffer_name == "neighbor_distances",
+            "return_vectors": buffer_name == "neighbor_vectors",
+            **supplied,
+        }
+
+        with pytest.raises(
+            ValueError,
+            match=rf"{buffer_name} must not require gradients",
+        ):
+            cluster_tile_neighbor_list(
+                positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=16,
+                max_tiles_per_group=1,
+                **kwargs,
+            )
+        assert all(
+            torch.equal(before[name], tensor.detach())
+            for name, tensor in supplied.items()
+        )
+
+    @pytest.mark.slow
+    def test_compact_coo_geometry_compiled_coincident_hvp(self, device):
+        """Exact zero COO distances retain finite stabilized second derivatives."""
+        cell = _orthorhombic_cell(20.0, device)
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def loss(runtime_positions):
+            _pairs, _, _, distances = cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                format="coo",
+                max_neighbors=8,
+                max_pairs=8,
+                max_tiles_per_group=1,
+                return_distances=True,
+            )
+            return distances.sum()
+
+        positions = torch.zeros(
+            (2, 3), dtype=torch.float32, device=device, requires_grad=True
+        )
+        value = loss(positions)
+        first = torch.autograd.grad(value, positions, create_graph=True)[0]
+        second = torch.autograd.grad((first * torch.ones_like(first)).sum(), positions)[
+            0
+        ]
+        assert value.item() == 0.0
+        assert torch.equal(first, torch.zeros_like(first))
+        assert torch.isfinite(second).all()
+
+    @pytest.mark.slow
+    def test_matrix_geometry_compiled_coincident_hvp(self, device):
+        """Compiled coincident geometry has finite stabilized higher derivatives.
+
+        The eager backend keeps the callable fullgraph-compiled while avoiding
+        PyTorch AOTAutograd's donated-buffer double-backward limitation.
+        """
+        cell = torch.eye(3, dtype=torch.float32, device=device) * 20.0
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def compiled_loss(runtime_positions):
+            return cluster_tile_neighbor_list(
+                runtime_positions,
+                1.0,
+                cell,
+                max_neighbors=8,
+                max_tiles_per_group=1,
+                return_distances=True,
+            )[3].sum()
+
+        coincident = torch.zeros(
+            (2, 3), dtype=torch.float32, device=device, requires_grad=True
+        )
+        value = compiled_loss(coincident)
+        assert value.item() == 0.0
+        first = torch.autograd.grad(value, coincident, create_graph=True)[0]
+        assert torch.equal(first, torch.zeros_like(first))
+        second = torch.autograd.grad(
+            (first * torch.ones_like(first)).sum(), coincident
+        )[0]
+        assert torch.isfinite(second).all()
+
 
 class TestClusterTileCutoff2SelectiveOverflow:
     """Coverage for single-system dual cutoff, selective rebuild, and overflow."""
@@ -1142,6 +3411,43 @@ class TestClusterTileCutoff2SelectiveOverflow:
         assert int(nn2.sum().item()) >= int(nn1.sum().item())
         assert int(nn2.sum().item()) > 0
         assert nm1.shape == nm2.shape == (3, 8)
+
+    @pytest.mark.parametrize("cutoff2", [0.91, 4.0])
+    @pytest.mark.parametrize(
+        "compiled",
+        [False, pytest.param(True, marks=pytest.mark.slow)],
+    )
+    def test_default_capacity_uses_larger_dual_cutoff(
+        self, device, dtype, cutoff2, compiled
+    ):
+        """Reversed and equal dual cutoffs retain independently referenced rows."""
+        positions = torch.arange(40, dtype=dtype, device=device).reshape(-1, 1)
+        positions = torch.cat(
+            (positions * 0.05, torch.zeros((40, 2), dtype=dtype, device=device)), dim=1
+        )
+        cell = _orthorhombic_cell(10.0, device, dtype)
+        pbc = torch.tensor([[True, True, True]], device=device)
+        if compiled:
+
+            @torch.compile(fullgraph=True)
+            def run(runtime_positions):
+                return cluster_tile_neighbor_list(
+                    runtime_positions,
+                    4.0,
+                    cell,
+                    cutoff2=cutoff2,
+                    max_tiles_per_group=2,
+                )
+
+            out = run(positions)
+        else:
+            out = cluster_tile_neighbor_list(positions, 4.0, cell, cutoff2=cutoff2)
+        for offset, reference_cutoff in ((0, 4.0), (3, cutoff2)):
+            got = _matrix_to_coo_full(*out[offset : offset + 3], positions.shape[0])
+            reference = brute_force_neighbors(positions, cell, pbc, reference_cutoff)[
+                :3
+            ]
+            assert_neighbor_lists_equal(got, reference)
 
     @pytest.mark.parametrize("rebuild_flag", [False, True])
     def test_return_state_preserves_caller_owned_buffers(
@@ -1556,7 +3862,7 @@ class TestClusterTileCutoff2SelectiveOverflow:
             positions, 2.0, cell, format="tile"
         )
 
-        with pytest.raises(NeighborOverflowError):
+        with pytest.raises(NeighborOverflowError) as caught:
             cluster_tile_neighbor_list(
                 positions,
                 2.0,
@@ -1575,17 +3881,23 @@ class TestClusterTileCutoff2SelectiveOverflow:
                     (1, 3), dtype=torch.int32, device=device
                 ),
             )
+        assert caught.value.max_neighbors == 1
+        assert caught.value.num_neighbors > 1
+        assert caught.value.system_index is None
 
     def test_matrix_overflow_raises(self, device, dtype):
         positions = torch.rand(64, 3, dtype=dtype, device=device) * 8.0
         cell = _orthorhombic_cell(8.0, device, dtype)
-        with pytest.raises(NeighborOverflowError):
+        with pytest.raises(NeighborOverflowError) as caught:
             cluster_tile_neighbor_list(positions, 3.0, cell, max_neighbors=1)
+        assert caught.value.max_neighbors == 1
+        assert caught.value.num_neighbors > 1
+        assert caught.value.system_index is None
 
     def test_compact_coo_overflow_raises(self, device, dtype):
         positions = torch.rand(64, 3, dtype=dtype, device=device) * 8.0
         cell = _orthorhombic_cell(8.0, device, dtype)
-        with pytest.raises(NeighborOverflowError):
+        with pytest.raises(NeighborOverflowError) as caught:
             cluster_tile_neighbor_list(
                 positions,
                 3.0,
@@ -1594,6 +3906,9 @@ class TestClusterTileCutoff2SelectiveOverflow:
                 max_pairs=1,
                 format="coo",
             )
+        assert caught.value.max_neighbors == 1
+        assert caught.value.num_neighbors > 1
+        assert caught.value.system_index is None
 
 
 def _per_atom_neighbor_sets(nm, nn, nms, natom):
@@ -1690,69 +4005,36 @@ class TestClusterTileCellListParity:
             assert_neighbor_lists_equal((i_got, j_got, u_got), (i_ref, j_ref, u_ref))
 
     def test_tile_buffer_overflow_raises(self, device, dtype):
-        """A too-small tile buffer must raise, not silently truncate tiles.
+        """All public output formats report the same tile-buffer requirement.
 
         Forced cheaply with ``max_tiles_per_group=1`` rather than a large
         dense system; exercises the build->query tile-overflow guard.
         """
         torch.manual_seed(3)
         n, box, cutoff = 128, 12.0, 5.0
-        pos = torch.rand(n, 3, dtype=dtype, device=device) * box
+        pos = torch.zeros((n, 3), dtype=dtype, device=device)
         cell = _orthorhombic_cell(box, device, dtype)
-        (
-            sai,
-            mc,
-            spx,
-            spy,
-            spz,
-            gcx,
-            gcy,
-            gcz,
-            gex,
-            gey,
-            gez,
-            num_tiles,
-            trg,
-            tcg,
-        ) = allocate_cluster_tile_list(
-            n, torch.device(device), dtype=dtype, max_tiles_per_group=1
-        )
-        build_cluster_tile_list(
+        required_counts = {}
+        for format in ("matrix", "coo", "tile"):
+            with pytest.raises(TileBufferOverflow) as caught:
+                cluster_tile_neighbor_list(
+                    pos,
+                    cutoff,
+                    cell,
+                    max_neighbors=256,
+                    max_tiles_per_group=1,
+                    format=format,
+                )
+            required_counts[format] = caught.value.num_tiles
+            assert caught.value.num_tiles > caught.value.max_tiles
+            assert caught.value.system_index is None
+        assert len(set(required_counts.values())) == 1
+        result = cluster_tile_neighbor_list(
             pos,
             cutoff,
             cell,
-            sai,
-            mc,
-            spx,
-            spy,
-            spz,
-            gcx,
-            gcy,
-            gcz,
-            gex,
-            gey,
-            gez,
-            num_tiles,
-            trg,
-            tcg,
+            format="tile",
+            max_tiles_per_group=4,
         )
-        assert int(num_tiles.item()) > int(trg.shape[0])  # overflow really occurred
-        nm = torch.empty((n, 256), dtype=torch.int32, device=device)
-        nn = torch.zeros(n, dtype=torch.int32, device=device)
-        nms = torch.empty((n, 256, 3), dtype=torch.int32, device=device)
-        with pytest.raises(NeighborOverflowError):
-            query_cluster_tile(
-                sai,
-                spx,
-                spy,
-                spz,
-                num_tiles,
-                trg,
-                tcg,
-                cell,
-                cutoff,
-                n,
-                nm,
-                nn,
-                nms,
-            )
+        assert int(result[0].item()) == next(iter(required_counts.values()))
+        assert int(result[0].item()) <= result[1].shape[0]

@@ -1,5 +1,68 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-108 至 LP-109 S7
+
+锁定版本不变。独立构建和流隔离验证见[验收约定](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
+
+- LP-108 新增 `scripts/build_dcu_wheels.py` 与离线锁，在临时目录构建 `+dcu` wheel，去掉 Warp/PhysicsNeMo 强制依赖并要求 `torch>=2.10`；不修改 `packages/` 默认上游构建配置。升级上游版本号或依赖声明时脚本会主动报错，需人工复核。
+- LP-109 在 `nvalchemi.dynamics` 新增显式 `hip_caller_stream()` 上下文并在 `_CommunicationMixin.__enter__` 复用 HIP 当前流，规避 HIP 可扩展段跨流分配 `hipErrorOutOfMemory`；未进入作用域、预绑定流及 CPU/NVIDIA 路径不变。
+
+## 2026-12-28 · LP-106 至 LP-107 S6
+
+锁定版本不变。[集成评审](../reports/upstream-s6-2026-12.md)复核两棵导入树与 16 项历史补丁。
+
+- LP-106 保留旧 torch_backend 的三个入口，复用当前 dispatcher 与 resolve_backend。升级时验证函数身份和显式参考烟测。
+- LP-107 参考网格与 HIP 批量元数据只将线性代数异常映射为奇异晶胞。升级时同时核对真实奇异输入和运行时错误传播。
+
+## 2026-12-28 · LP-103 至 LP-105 S5
+
+延续 S4 的锁定版本。[回归与性能证据](../reports/upstream-s5-2026-12.md)限定于候选分支。
+
+- LP-103 复核 FusedStage.step 的模型梯度作用域与 ASE BFGS 推理几何验证，跟踪 reprime_pending 后的首个有效更新。
+- LP-104 恢复 LJ 矩阵邻居和力导数，核对 0.4 模型封装、0.6 的位移约定与独立注册表。后续升级保留全表、半表、周期和曲率测试。
+- LP-105 对齐两处包内文档、九个公开入口与 CPU 验收脚本。升级时复跑真实 MPA-0 补位及双版本短任务。
+
+## 2026-12-28 · LP-098 至 LP-102 S4
+
+沿用 Framework 0.4.0 和 Ops 0.6.0 的锁。以下各项按 9ee1a1a 的测试和实现对齐新版接口，后续升级按[契约](S4_RESTORE_CONTRACT.md)和[报告](../reports/upstream-s4-2026-12.md)复测。
+
+- LP-098 保留 FusedStage 的入场和首步刷新时序，统一活动掩码，HIP 使用 Torch 流。
+- LP-099 复核 NVE、NVT 的单位、参数重绑、随机计数与链状态。
+- LP-100 复核 MACEWrapper.from_checkpoint 本地文件优先、train 及力损失。
+- LP-101 复核应力转晶胞力、行晶格和变胞 FIRE 联合更新。
+- LP-102 复核独立 ASE BFGS、显式 HIP 运行时组合、分组流及求解残差。上游 L-BFGS 单独保留。
+
+## 2026-12-28 · LP-097 S3.5 邻居几何和导数
+
+复用 9ee1a1a 的 batch_query_geometry 扩展并修正向量方向。对照 Ops 0.6.0 torch/neighbors/_autograd.py 的 _NeighborDistanceVectorFn.backward 和 _reconstruct_coo_geometry，统一近零距离导数。后续升级时复核方向、epsilon、坐标与晶胞导数和力损失混合导数。锁定版本不变，见[契约](S35_GEOMETRY_CONTRACT.md)与[报告](../reports/upstream-s35-2026-12.md)。
+
+## 2026-12-28 · LP-096 S3.4 显式 HIP 批量构图
+
+从 9ee1a1a 恢复五组原生扩展与批量运行时。对照 Ops 0.6.0 的 torch/neighbors/neighbor_utils.py、_autograd.py 对齐 COO 指针和位移。Framework 0.4.0 保留 ON_ADMISSION，并恢复按体系选择性重建。锁定 SHA 不变。升级时按[契约](S34_HIP_CONTRACT.md)复验 wheel 源文件、JIT、变胞和缓存，见[报告](../reports/upstream-s34-2026-12.md)。
+
+## 2026-12-28 · LP-095 S3.3 Torch 邻居参考
+
+以 9ee1a1a 的 Dense、Cell List、分层构建与查询、Hook 容量管理为迁移输入。对照 Ops 0.6.0 的 torch/neighbors/_autograd.py 和 test/neighbors/bindings/torch/test_neighborlist.py 调整位移方向、COO 指针与几何返回。保留 Framework 0.4.0 的 Batch.set_level、ON_ADMISSION 与默认 Warp 分支。后续升级时按[契约](S33_NEIGHBOR_CONTRACT.md)和[报告](../reports/upstream-s33-2026-12.md)复验。
+
+## 2026-12-28 · LP-094 S3.2 注册表和 Torch 存储
+
+在 LP-093 上从 9ee1a1a 恢复 Ops 实现元数据、注册、选择与执行器加载。候选目录仅登记上游默认路径和 torch_reference.storage-v1。按 0.4.0 的指针、分组、字段和边偏移规则重接存储。后续上游提供等效功能时按[存储契约](S32_STORAGE_CONTRACT.md)及[回归报告](../reports/upstream-s32-2026-12.md)逐项复核。
+
+## 2026-12-27 · LP-093 可选依赖隔离
+
+S3.1 在 S2 的双包锁上重做 LP-003 等补丁中的导入部分。Ops 顶层及 torch 入口检查 Warp 是否存在，
+Framework 延后加载存储内核、动力学算子和分析器，隔离 PhysicsNeMo 管理器。上游版本、依赖声明
+和默认计算后端不变。待上游提供等价隔离后，按[导入契约](S31_IMPORT_CONTRACT.md)和
+[wheel 回归](../reports/upstream-s31-2026-12.md)复核后再移除。
+
+## 2026-12-27 · S2 双包原样导入
+
+独立 sync/upstream-2026-12 的 [源码锁](UPSTREAM_LOCK.yaml) 指向 Framework v0.4.0
+和 Ops v0.6.0，均为非 squash subtree。状态为 Candidate。旧版 [9ee1a1a 锁](history/UPSTREAM_LOCK-9ee1a1a.yaml)
+与下文 LP-001～092 保留作为迁移输入，尚未应用到新树。后续 skin、收敛掩码及缓存隔离
+改动按 68cfb97、66b5ccf、b77bd4b 跟踪。详见[迁移计划及验收条件](../reports/upstream-s2-2026-12.md)。
+复现此前静态差异时请使用当时的完整工作树，以免把候选与自身比较。
+
 ## 2026-10-09：D 阶段隔离升级评估
 
 C 已签名收口 `ad189987b94b8b97b3332ee8982c960a3ce6a5e6`。D 在

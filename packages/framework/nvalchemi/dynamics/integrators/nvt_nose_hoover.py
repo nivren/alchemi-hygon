@@ -47,16 +47,18 @@ from nvalchemiops.backend import BackendSelection
 
 from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
-from nvalchemi.dynamics._ops._bridge import _make_state_batch, _to_per_system
+from nvalchemi.dynamics._ops._bridge import (
+    _make_state_batch,
+    _to_per_system,
+)
 from nvalchemi.dynamics._ops.nose_hoover import (
     nhc_chain_update,
     nhc_compute_masses,
     nhc_position_update,
     nhc_velocity_half_step,
 )
-from nvalchemi.dynamics._units import fs_to_internal_time
+from nvalchemi.dynamics._units import KB_EV, fs_to_internal_time
 from nvalchemi.dynamics.base import BaseDynamics
-from nvalchemi.dynamics.hooks._utils import KB_EV
 
 if TYPE_CHECKING:
     from nvalchemi.dynamics.base import ConvergenceHook
@@ -141,6 +143,11 @@ class NVTNoseHoover(BaseDynamics):
             convergence_hook=convergence_hook,
             **kwargs,
         )
+        if self.by_group:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support by_group=True; "
+                "integrator state is indexed by graph."
+            )
         self._dt_init = fs_to_internal_time(dt)
         self._temperature_init = temperature
         self._thermostat_time_init = fs_to_internal_time(thermostat_time)
@@ -180,6 +187,57 @@ class NVTNoseHoover(BaseDynamics):
                 del self._state
                 raise
             del self._pending_restart_state
+
+    def apply_per_system_params(
+        self, params: Mapping[str, torch.Tensor], batch: Batch
+    ) -> None:
+        """Rebind target temperature, chain masses, and velocities together.
+
+        Unlike Langevin, a Nosé-Hoover chain carries memory: the chain masses
+        ``Q`` are proportional to ``kT tau^2`` and the chain velocities
+        ``eta_dot`` are conjugate to them.  Rebinding the target without
+        transforming both leaves the thermostat driving toward the old
+        temperature and breaks detailed balance, so all four move together:
+
+        * ``temperature`` takes the new ``kT``.
+        * ``Q`` scales by ``kT_new / kT_old``, preserving ``Q ∝ kT tau^2``.
+        * ``eta_dot`` scales by ``sqrt(kT_old / kT_new)``, which keeps the
+          chain kinetic energy ``Q eta_dot^2 / 2`` invariant under the mass
+          change rather than injecting or removing thermostat energy.
+        * atomic velocities scale by ``sqrt(kT_new / kT_old)``.
+
+        ``eta`` itself is a position-like variable and is left untouched.
+
+        Parameters
+        ----------
+        params : Mapping[str, torch.Tensor]
+            Must contain ``"temperature"`` in Kelvin per graph, shape ``[B]``.
+        batch : Batch
+            The live batch; ``velocities`` is modified in place.
+
+        Raises
+        ------
+        RuntimeError
+            If called before the integrator state exists.
+        KeyError
+            If *params* names something this integrator cannot rebind.
+        """
+        state = getattr(self, "_state", None)
+        if state is None:
+            raise RuntimeError(
+                "NVTNoseHoover.apply_per_system_params: integrator state is "
+                "not initialised; run or prime the dynamics first."
+            )
+        temperature = self._validated_temperature(params, state.temperature)
+
+        old_kT = state.temperature.reshape(-1).clone()
+        new_kT = temperature * KB_EV
+        ratio = new_kT / old_kT
+        with torch.no_grad():
+            state.temperature.copy_(new_kT.reshape(state.temperature.shape))
+            state.nhc_Q.mul_(ratio.reshape(-1, 1))
+            state.nhc_eta_dot.mul_(torch.rsqrt(ratio).reshape(-1, 1))
+        self._rescale_velocities(torch.sqrt(ratio), batch)
 
     def _build_state(self, batch: Batch, n: int, first_graph: int) -> Batch:
         dev, dtype = batch.device, batch.positions.dtype
@@ -271,6 +329,8 @@ class NVTNoseHoover(BaseDynamics):
 
     def state_dict(self) -> dict[str, Any]:
         """Integrator continuation only; Batch/model/hooks remain caller-owned."""
+        if self.backend in (None, "warp"):
+            return super().state_dict()
         result = {
             "version": 1,
             "step_count": self.step_count,
@@ -289,6 +349,8 @@ class NVTNoseHoover(BaseDynamics):
         return result
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if self.backend in (None, "warp"):
+            return super().load_state_dict(state)
         if not isinstance(state, Mapping) or state.get("version") != 1:
             raise ValueError("unsupported NHC restart version")
         if (
@@ -362,56 +424,7 @@ class NVTNoseHoover(BaseDynamics):
                 value.to(device=batch.device, dtype=batch.positions.dtype)
             )
 
-    def _preserve_inactive_chain(self, batch, mask, update):
-        self._ensure_state_initialized(batch)
-        keys = (
-            "nhc_eta",
-            "nhc_eta_dot",
-            "nhc_ke2",
-            "nhc_total_scale",
-            "nhc_step_scale",
-            "nhc_dt_chain",
-        )
-        saved = {key: getattr(self._state, key)[~mask].clone() for key in keys}
-        try:
-            return update(batch, mask)
-        finally:
-            # Upstream fix NHC-MASK: BaseDynamics restores Batch atom fields,
-            # but not the private thermostat state. Inactive FusedStage graphs
-            # must not advance their chain while another stage owns them.
-            for key, value in saved.items():
-                getattr(self._state, key)[~mask] = value
-
-    def step(self, batch):
-        # Restore private state inside pre/post update, before AFTER_* hooks.
-        # FusedStage supplies its own mask, independently of exit_status.
-        if hasattr(batch, "status") and batch.status is not None:
-            self._nhc_step_mask = (
-                batch.status.reshape(-1)[: batch.num_graphs] < self.exit_status
-            )
-        try:
-            return super().step(batch)
-        finally:
-            self.__dict__.pop("_nhc_step_mask", None)
-
-    def _masked_pre_update(self, batch, mask):
-        self._preserve_inactive_chain(batch, mask, super()._masked_pre_update)
-
-    def _masked_post_update(self, batch, mask):
-        self._preserve_inactive_chain(batch, mask, super()._masked_post_update)
-
-    def masked_update(self, batch, mask):
-        self._preserve_inactive_chain(batch, mask, super().masked_update)
-
     def pre_update(self, batch: Batch) -> None:
-        mask = getattr(self, "_nhc_step_mask", None)
-        if mask is None:
-            return self._pre_update_impl(batch)
-        return self._preserve_inactive_chain(
-            batch, mask, lambda b, _: self._pre_update_impl(b)
-        )
-
-    def _pre_update_impl(self, batch: Batch) -> None:
         """NHC half-step → velocity half-kick → position full-step.
 
         Parameters
@@ -454,14 +467,6 @@ class NVTNoseHoover(BaseDynamics):
         )
 
     def post_update(self, batch: Batch) -> None:
-        mask = getattr(self, "_nhc_step_mask", None)
-        if mask is None:
-            return self._post_update_impl(batch)
-        return self._preserve_inactive_chain(
-            batch, mask, lambda b, _: self._post_update_impl(b)
-        )
-
-    def _post_update_impl(self, batch: Batch) -> None:
         """Velocity half-kick → NHC half-step (symmetric closure).
 
         Parameters

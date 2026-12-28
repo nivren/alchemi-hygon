@@ -37,13 +37,12 @@ spline
     Warp kernels and launcher functions.
 """
 
-from nvalchemiops import initialize_warp
-
-initialize_warp()
-
 from nvalchemiops.math.math import (
     wp_erfc,
+    wp_erfc_f32_fast,
+    wp_erfc_input_precision,
     wp_exp_kernel,
+    wp_logistic,
     wp_safe_divide,
     wpdivmod,
 )
@@ -83,6 +82,9 @@ __all__ = [
     "wp_exp_kernel",
     "wpdivmod",
     "wp_erfc",
+    "wp_erfc_f32_fast",
+    "wp_erfc_input_precision",
+    "wp_logistic",
     # Individual harmonics
     "spherical_harmonic_00",
     "spherical_harmonic_1m1",

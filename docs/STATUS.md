@@ -1,10 +1,77 @@
 # 当前开发状态
 
+## 2026-12-28 · S7.1–S7.2 收口与本地 `develop` 基线切换
+
+Framework `0.4.0` 与 Ops `0.6.0` 适配分支 `sync/upstream-2026-12` 已完成独立 `+dcu` wheel 构建（Ops `0.6.0+dcu`、Framework `0.4.0+dcu`）及 Torch 2.13 / DTK 26.10 离线 80 包解析，CPU 与 BW1000 单卡各 6 项参考探针通过。定位 `expandable_segments:True` 下跨流分配触发 `hipErrorOutOfMemory` 的根因，新增显式 `nvalchemi.dynamics.hip_caller_stream()` 上下文策略。在独立安装的 `+dcu` 环境完成 64 个含 Li 晶体（573 原子、FP64 e3nn、HIP 邻居、变胞 FIRE2 10 步）配对验证：应用默认 `expandable_segments=true` 配合 `hip_caller_stream()` 退出 0，相对关闭可扩展段对照的能耗/力/应力/MIC 最大差均在 `3e-14` / `2.31e-15 Å` 以内，`peak_reserved` 由 `3432.00 MiB` 降至 `2504.00 MiB`。按约定跳过 S7.3 并合入本地 `develop`，项目默认 `.venv` 与 `scripts/activate_hygon_env.sh project` 同步切换至 DTK 26.10 / Torch 2.13（旧环境备份为 `.venv.bak-dtk2604`），未自动推送远端。未覆盖完整长步收敛、多卡或放行 `auto`，详见[验收文档](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
+
+## 2026-12-28 · S6 候选集成评审
+
+BW1000 单卡、FP64、32 个晶体。相对 9ee1a1a 的三步任务中位耗时增加 1.77%–2.16%，逐帧数值通过，FIRE 重复出现长尾。恢复旧调度导入，修正求逆显存错误误报。下游应用默认分配器测试失败，关闭 expandable_segments 后两版均返回 32 条记录，全部达到五步上限。候选尚未集成，详见[评审与回退](../reports/upstream-s6-2026-12.md)。
+
+## 2026-12-28 · S5 单卡候选验收
+
+Framework 0.4.0 与 Ops 0.6.0 的公开示例 01–09 在 CPU、BW1000 两组安装包环境通过。修复融合 BFGS 与保守力模型的输入梯度作用域，恢复 LJ 参考路径和注册表回归。CPU 入口 768 项通过、129 项跳过。FP64 三结构短任务相对 9ee1a1a 的中位耗时变化为 FIRE −4.26%、FIRE2 −4.43%、NHC +0.64%。首次模型加载约增加 0.24–0.28 秒。未授权自动集成或放行 auto。详见[报告](../reports/upstream-s5-2026-12.md)与[样本](../reports/upstream-s5-samples-2026-12.json)。
+
+## 2026-12-28 · S4 候选分支
+
+S4.1–4.5 已完成限定验收。显式 Torch 路径覆盖阶段补位与快照、NVE、Langevin、NHC、变胞 FIRE/FIRE2 和 ASE 全 Hessian BFGS。BW1000 单卡验证离线 MACE-MPA-0 水分子力损失反传及显式 HIP BFGS。Torch 参考特征分解可能同步到主机，调用前已提示。默认 Warp、L-BFGS、多卡与性能尚未验收。以[报告](../reports/upstream-s4-2026-12.md)为准，下列 S4.1 记录为过程中间结果。
+
+## 2026-12-28 · S4.1 已退出体系的坐标和速度
+
+新增 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStage::test_graduated_kinematics_stay_frozen`，env213 CPU、显式 Torch reference 存储下通过。两个单原子体系以非零速度和力开始，DemoDynamics 执行一步后，已退出体系的坐标和速度逐元素完全不变，活跃体系两者均更新。未覆盖其他积分器、补位或 DCU。日志见主工作树 artifacts/upstream-sync-2026-12/s41-kinematics.log。
+
+## 2026-12-28 · S4.1 已退出体系的模型输出
+
+原测试 `packages/framework/test/dynamics/test_single_loop.py::TestFusedStageSubstageHooks::test_shared_compute_preserves_graduated_model_outputs`
+在 env213 CPU、显式 storage_backend("torch_reference") 下通过。三个单原子体系分别处于阶段 0、阶段 1 和退出状态。执行一次 FusedStage.step 后，已退出体系的力各分量保持 −13，能量保持 −11。沿用上游实现。仅验证共享模型计算的输出保护，未覆盖坐标、速度、补位或 DCU。日志见主工作树 artifacts/upstream-sync-2026-12/s41-frozen.log。
+
+## 2026-12-28 · S4.1 首项检查
+
+候选 Framework 0.4.0 已保留 FusedStage.step 无新退出时返回 None 的语义。原测试
+`packages/framework/test/dynamics/test_single_loop.py::TestFusedStage::test_counter_and_hook_graduation_reported_in_exit_converged`
+在 env213 CPU、显式 storage_backend("torch_reference") 下通过。第一步无人退出，第二步计数器与收敛 Hook 分别触发两个体系退出。沿用上游实现，未移入旧补丁。日志位于主工作树 artifacts/upstream-sync-2026-12/s41-exit.log。未验证 DCU、冻结体系或补位。
+
+## 2026-12-28 · S3.5 隔离分支
+
+Ops 显式 hip + cell_list_torch_geometry 支持 HIP 构图、设备内 Torch 距离与向量。单卡 FP32/64 周期全表 MATRIX 和 COO 测试覆盖一、二阶导数和小模型力损失反传。独立 HIP 几何内核仅前向，未注册。默认选择不变。见[报告](../reports/upstream-s35-2026-12.md)。
+
+## 2026-12-28 · S3.4 隔离分支
+
+显式 hip 的 Cell List 批量全表已接入 compute_neighbors 和 NeighborListHook，支持带晶胞及 PBC 掩码的 MATRIX、COO 和按体系缓存。仅验证单卡 eager 拓扑，auto、几何梯度和性能均未放行。见[验收报告](../reports/upstream-s34-2026-12.md)。
+
+## 2026-12-28 · S3.3 隔离分支
+
+显式 torch_reference 已接通 compute_neighbors 和 NeighborListHook 的 dense、cell_list 策略。周期半表使用 cell_list。Ops 0.6.0 的位移方向与旧版相反。下游消费向量的力和能量代码接入时需重新核对符号。单卡验证范围见[报告](../reports/upstream-s33-2026-12.md)。
+
+## 2026-12-28 · S3.2 隔离分支
+
+Ops 已恢复后端注册和执行器加载，Framework 通过显式 storage_backend("torch_reference") 使用 Torch 存储。S3.1 的三个分组失败用例在该上下文下均通过 CPU 与 HCU4 回归。默认请求仍走上游 Warp。邻居构图和动力学执行器待迁移。见[验收报告](../reports/upstream-s32-2026-12.md)。
+
+## 2026-12-27 · S3.1 隔离分支
+
+无 Warp 和 PhysicsNeMo 时已可导入 Batch、Dynamics 公开类型、MACEWrapper 和训练策略。
+候选 wheel 在 CPU 通过 4 项专项测试，在 HCU4 通过 Batch 构造和分组。分组写入相关的
+3 项上游 CPU 测试仍在 buffer_kernels 加载时失败。尚未恢复完整存储、动力学与模型执行。
+见[范围及原始日志索引](../reports/upstream-s31-2026-12.md)。
+
+## 2026-12-27 · S2 隔离分支
+
+当前 packages 已原样导入 Framework v0.4.0、Ops v0.6.0，状态为 Candidate。
+原有 DCU 后端与本地测试仍由 9ee1a1a 保存，待分批恢复。无 Warp 环境下公开 Batch、Dynamics
+和 MACEWrapper 导入受阻。Framework 上游文件头检查有一处原生失败。
+见[核验报告](../reports/upstream-s2-2026-12.md)和[逐文件迁移表](../reports/upstream-s2-files.tsv)。
+
+## 以下为原 develop 和 S1 记录
+
 更新：2026-12-27。此页汇总当前基线、已验证范围与限制；完整应用场景见
 [实现状态与应用能力矩阵](IMPLEMENTATION_STATUS_MATRIX.md)，逐特性条件见
 [特性契约](FEATURE_COMPATIBILITY.yaml)，原始日期的结果见[验证报告索引](../reports/README.md)。
 
 ## 当前基线
+
+2026-12-27 本地 develop 已快进到 9ee1a1a。独立 sync/upstream-2026-12 分支完成
+[候选环境 S1](../reports/upstream-s1-2026-12.md)。两包构建和指定隔离模块通过，
+原样 Batch、Dynamics 和 MACEWrapper 导入受 Warp 阻塞。生产环境和上游锁保持原样。
 
 - 本地 `develop` 已纳入 ASE-compatible BFGS 的四个原始提交，集成记录为 `42f3f19`；
   此集成当时未推送。具体 refs 状态应通过 Git 实时检查。
@@ -30,8 +97,8 @@
 
 2026-12-27 个人分支产品代码 b77bd4b 完成收敛掩码与 HIP skin 缓存复验。
 CPU 基线 669 通过、5 跳过，HCU4 可见的定向套件 128 通过（包括 CPU 和 mock）。
-[微测和限制](../reports/optimization-2026-12-27.md)。尚未合入 develop。
-Framework v0.4.0 / Ops v0.6.0 仅完成[静态审查](../reports/upstream-review-2026-12.md)，产品锁不变。
+[微测和限制](../reports/optimization-2026-12-27.md)。已快进合入本地 develop。
+Framework v0.4.0 / Ops v0.6.0 已完成[静态审查](../reports/upstream-review-2026-12.md)，产品锁不变。
 
 2026-11-06 本地 `develop` 集成 BFGS 四个提交；使用 `e3605c1` 源码的独立候选复验：
 CPU reference 669 passed / 5 skipped；HCU4 六项基础 smoke、BFGS Ops 18、Framework 24、

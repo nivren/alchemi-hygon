@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Verlet cache integration with the HIP snapshot executor and a dense oracle."""
 
 from collections import Counter
@@ -195,3 +207,23 @@ def test_skin_invalidates_on_selection_change(tracked_dispatch, monkeypatch):
         hook(ctx, None)
         hook(ctx, None)
         assert calls == [(1, 2.5)] * 2
+
+
+def test_admission_invalidates_same_shape_snapshot(tracked_dispatch):
+    from nvalchemi.dynamics import DynamicsStage
+
+    device, calls = tracked_dispatch
+    batch = _batch(device, torch.float64, [[0.125, 2.25]])
+    hook = NeighborListHook(
+        NeighborConfig(cutoff=2.0, format=NeighborListFormat.MATRIX),
+        backend="hip",
+        skin=0.5,
+    )
+    ctx = HookContext(batch=batch)
+    hook(ctx, None)
+    hook(ctx, None)
+    assert calls == [(1, 2.5)]
+    hook(ctx, DynamicsStage.ON_ADMISSION)
+    assert len(calls) == 1
+    hook(ctx, None)
+    assert calls == [(1, 2.5)] * 2

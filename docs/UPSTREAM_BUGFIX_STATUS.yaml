@@ -827,5 +827,80 @@
     "candidate_runtime": "not_run",
     "native_warp_runtime": "not_run",
     "hardware_this_stage": "not_run"
+  },
+  "candidate_review_2026_12": {
+    "date": "2026-12-28",
+    "evidence": "reports/upstream-s6-2026-12.md",
+    "repositories": {
+      "framework": "613b499f97694a0db988fddcaa790568f5415187",
+      "ops": "a0900f6fafebefb32731a461fae12dec71905288"
+    },
+    "records": [
+      {
+        "id": "UBF-001",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-002",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-003",
+        "fix_is_ancestor": true
+      },
+      {
+        "id": "UBF-004",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-005",
+        "fix_is_ancestor": true
+      },
+      {
+        "id": "UBF-006",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-007",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-008",
+        "fix_is_ancestor": true
+      },
+      {
+        "id": "UBF-009",
+        "fix_is_ancestor": false
+      },
+      {
+        "id": "UBF-010",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-011",
+        "fix_is_ancestor": false
+      },
+      {
+        "id": "UBF-012",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-013",
+        "fix_is_ancestor": null
+      },
+      {
+        "id": "UBF-014",
+        "fix_is_ancestor": true
+      },
+      {
+        "id": "UBF-015",
+        "fix_is_ancestor": true
+      },
+      {
+        "id": "UBF-016",
+        "fix_is_ancestor": true
+      }
+    ],
+    "decision": "Retain local regression gates. Null means no upstream fix SHA recorded. Ancestry alone does not establish equivalence. See reports/upstream-review-2026-12.md for the separate Ops PR 194 comparison."
   }
 }

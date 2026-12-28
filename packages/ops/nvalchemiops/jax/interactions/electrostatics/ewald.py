@@ -35,11 +35,14 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 import warp as wp
-from jax.interpreters import ad as jax_ad
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import erfc
-from warp.jax_experimental import GraphMode, jax_callable
+from warp import JaxCallableGraphMode, jax_callable
 
-from nvalchemiops.interactions.electrostatics._factory_common import _DerivState
+from nvalchemiops.interactions.electrostatics._factory_common import (
+    _core_scalar_for_platform,
+    _DerivState,
+)
 from nvalchemiops.interactions.electrostatics.ewald_kernels import (
     BATCH_BLOCK_SIZE,
     batch_ewald_reciprocal_space_fill_structure_factors,
@@ -55,12 +58,10 @@ from nvalchemiops.interactions.electrostatics.ewald_recip_factory import (
     get_ewald_recip_component_kernel,
     get_ewald_recip_kernel,
 )
+from nvalchemiops.jax._lazy_jax_kernels import make_jax_kernel_factory
 from nvalchemiops.jax.interactions.electrostatics._autograd import (
     _cell_grad_from_strain_virial,
     _inject_charge_grad,
-)
-from nvalchemiops.jax.interactions.electrostatics._lazy_jax_kernels import (
-    _make_jax_kernel_factory,
 )
 from nvalchemiops.jax.interactions.electrostatics._utils import (
     _apply_energy_reduction,
@@ -68,13 +69,13 @@ from nvalchemiops.jax.interactions.electrostatics._utils import (
     _component_direct_output_deprecation_msg,
     _direct_output_deprecation_msg,
     _distribute_system_values,
-    _normalize_dtype,
     _prepare_cell,
     _system_sum_from_atoms,
     _validate_energy_reduction,
 )
 from nvalchemiops.jax.interactions.electrostatics.k_vectors import (
     generate_k_vectors_ewald_summation,
+    k_vectors_from_miller_indices,
 )
 from nvalchemiops.jax.interactions.electrostatics.parameters import (
     estimate_ewald_parameters,
@@ -86,16 +87,18 @@ from nvalchemiops.jax.interactions.electrostatics.slab import (
 from nvalchemiops.jax.interactions.electrostatics.slab import (
     compute_slab_correction as _compute_slab_correction,
 )
+from nvalchemiops.jax.types import normalize_float_dtype
 
 __all__ = [
     "ewald_real_space",
     "ewald_reciprocal_space",
+    "ewald_reciprocal_space_from_miller_indices",
     "ewald_summation",
 ]
 
 PI = math.pi
 
-# ``_make_jax_kernel_factory`` returns lazy dtype mappings whose entries
+# ``make_jax_kernel_factory`` returns lazy dtype mappings whose entries
 # materialize their ``jax_kernel`` wrappers on first ``__getitem__``. Module import
 # is therefore free of FFI work; warp NVRTC compile defers to first launch.
 
@@ -114,15 +117,36 @@ def _jax_can_tile_ewald_recip() -> bool:
 # ==============================================================================
 
 
+def _on_cuda_dispatch(call, reference: jax.Array, dtype):
+    """Run ``call(on_cuda)`` with the platform that ``reference`` lives on.
+
+    The real-space cores evaluate float32 inputs in float32 only on CUDA, as the
+    Torch and Warp launchers do. Eagerly ``reference`` has a concrete device.
+    While tracing it has none, so :func:`jax.lax.platform_dependent` defers the
+    choice to lowering. float64 inputs use the same kernel on every platform.
+    """
+    if jnp.dtype(dtype) == jnp.float64:
+        return call(True)
+    try:
+        platforms = {device.platform for device in reference.devices()}
+    except (AttributeError, jax.errors.ConcretizationTypeError):
+        return jax.lax.platform_dependent(
+            cpu=lambda: call(False),
+            default=lambda: call(True),
+        )
+    return call(bool(platforms & {"gpu", "cuda", "rocm"}))
+
+
 @functools.cache
 def _jax_ewald_real_forward(
     batched: bool,
     neighbor_input: str,
     deriv_state: _DerivState,
     cell_grad: bool,
+    on_cuda: bool,
 ):
     """Return the lazy JAX wrapper for a factory-backed Ewald real forward kernel."""
-    return _make_jax_kernel_factory(
+    return make_jax_kernel_factory(
         lambda wp_dtype: get_ewald_real_kernel(
             wp_dtype,
             batched=batched,
@@ -130,6 +154,7 @@ def _jax_ewald_real_forward(
             deriv_state=deriv_state,
             cell_grad=cell_grad,
             order="forward",
+            core_scalar=_core_scalar_for_platform(wp_dtype, on_cuda=on_cuda),
         ),
         4,
         ["pair_energies", "atomic_forces", "charge_gradients", "virial"],
@@ -142,12 +167,13 @@ def _jax_ewald_real_double_backward(
     neighbor_input: str,
     deriv_state: _DerivState,
     cell_grad: bool,
+    on_cuda: bool,
 ):
     """Return the lazy JAX wrapper for a factory-backed Ewald real HVP kernel."""
     output_names = ["grad_grad_energy", "grad_positions", "grad_charges"]
     if cell_grad:
         output_names.append("grad_cell")
-    return _make_jax_kernel_factory(
+    return make_jax_kernel_factory(
         lambda wp_dtype: get_ewald_real_kernel(
             wp_dtype,
             batched=batched,
@@ -155,6 +181,7 @@ def _jax_ewald_real_double_backward(
             deriv_state=deriv_state,
             cell_grad=cell_grad,
             order="double_backward",
+            core_scalar=_core_scalar_for_platform(wp_dtype, on_cuda=on_cuda),
         ),
         len(output_names),
         output_names,
@@ -168,7 +195,7 @@ def _jax_ewald_recip_component(
     batched: bool = False,
 ):
     """Return a lazy JAX wrapper for a factory-backed Ewald reciprocal component."""
-    return _make_jax_kernel_factory(
+    return make_jax_kernel_factory(
         lambda wp_dtype: get_ewald_recip_component_kernel(
             wp_dtype,
             component=component,
@@ -348,7 +375,7 @@ _JAX_EWALD_RECIP_FILL_TILED = {
             "real_structure_factors",
             "imag_structure_factors",
         ],
-        graph_mode=GraphMode.NONE,
+        graph_mode=JaxCallableGraphMode.NONE,
     ),
     jnp.dtype(jnp.float64): jax_callable(
         _ewald_recip_fill_tiled_f64,
@@ -360,7 +387,7 @@ _JAX_EWALD_RECIP_FILL_TILED = {
             "real_structure_factors",
             "imag_structure_factors",
         ],
-        graph_mode=GraphMode.NONE,
+        graph_mode=JaxCallableGraphMode.NONE,
     ),
 }
 
@@ -376,7 +403,7 @@ _JAX_BATCH_EWALD_RECIP_FILL_TILED = {
             "real_structure_factors",
             "imag_structure_factors",
         ],
-        graph_mode=GraphMode.NONE,
+        graph_mode=JaxCallableGraphMode.NONE,
     ),
     jnp.dtype(jnp.float64): jax_callable(
         _batch_ewald_recip_fill_tiled_f64,
@@ -388,7 +415,7 @@ _JAX_BATCH_EWALD_RECIP_FILL_TILED = {
             "real_structure_factors",
             "imag_structure_factors",
         ],
-        graph_mode=GraphMode.NONE,
+        graph_mode=JaxCallableGraphMode.NONE,
     ),
 }
 
@@ -457,7 +484,7 @@ _jax_batch_ewald_reciprocal_virial = _jax_ewald_recip_component(
     batched=True,
 )
 
-_jax_ewald_reciprocal_double_backward_reduce = _make_jax_kernel_factory(
+_jax_ewald_reciprocal_double_backward_reduce = make_jax_kernel_factory(
     lambda wp_dtype: (
         get_ewald_recip_kernel(
             wp_dtype,
@@ -479,7 +506,7 @@ _jax_ewald_reciprocal_double_backward_reduce = _make_jax_kernel_factory(
     ],
 )
 
-_jax_ewald_reciprocal_double_backward_compute = _make_jax_kernel_factory(
+_jax_ewald_reciprocal_double_backward_compute = make_jax_kernel_factory(
     lambda wp_dtype: (
         get_ewald_recip_kernel(
             wp_dtype,
@@ -493,7 +520,7 @@ _jax_ewald_reciprocal_double_backward_compute = _make_jax_kernel_factory(
     ["grad_positions", "grad_charges"],
 )
 
-_jax_batch_ewald_reciprocal_double_backward_reduce = _make_jax_kernel_factory(
+_jax_batch_ewald_reciprocal_double_backward_reduce = make_jax_kernel_factory(
     lambda wp_dtype: (
         get_ewald_recip_kernel(
             wp_dtype,
@@ -515,7 +542,7 @@ _jax_batch_ewald_reciprocal_double_backward_reduce = _make_jax_kernel_factory(
     ],
 )
 
-_jax_batch_ewald_reciprocal_double_backward_compute = _make_jax_kernel_factory(
+_jax_batch_ewald_reciprocal_double_backward_compute = make_jax_kernel_factory(
     lambda wp_dtype: (
         get_ewald_recip_kernel(
             wp_dtype,
@@ -639,30 +666,34 @@ def _launch_ewald_real_forward_factory(
         else _empty_mat(dtype)
     )
 
-    kernel = _jax_ewald_real_forward(
-        is_batched,
-        neighbor_input,
-        deriv_state,
-        compute_virial,
-    )[dtype]
-    energies, forces, charge_grads, virial = kernel(
-        positions,
-        charges,
-        cell,
-        batch_arg,
-        idx_arg,
-        ptr_arg,
-        shifts_arg,
-        matrix_arg,
-        matrix_shifts_arg,
-        int(mask_value),
-        alpha,
-        energies,
-        forces_arg,
-        charge_arg,
-        virial_arg,
-        launch_dims=(num_atoms,),
-    )
+    def launch(on_cuda: bool):
+        kernel = _jax_ewald_real_forward(
+            is_batched,
+            neighbor_input,
+            deriv_state,
+            compute_virial,
+            on_cuda,
+        )[dtype]
+        return kernel(
+            positions,
+            charges,
+            cell,
+            batch_arg,
+            idx_arg,
+            ptr_arg,
+            shifts_arg,
+            matrix_arg,
+            matrix_shifts_arg,
+            int(mask_value),
+            alpha,
+            energies,
+            forces_arg,
+            charge_arg,
+            virial_arg,
+            launch_dims=(num_atoms,),
+        )
+
+    energies, forces, charge_grads, virial = _on_cuda_dispatch(launch, positions, dtype)
 
     return (
         energies,
@@ -788,7 +819,7 @@ def _ewald_real_space_impl(
         )
 
     # Store input dtype for kernel dispatch and outputs
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
 
     # Cast inputs to consistent dtype
     positions_cast = positions.astype(dtype)
@@ -1062,7 +1093,7 @@ def _ewald_reciprocal_space_impl(
         Virial tensor (if compute_virial=True). Always last in the return tuple.
     """
     # Store input dtype for kernel dispatch and outputs
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
 
     # Cast inputs to consistent dtype
     positions_cast = positions.astype(dtype)
@@ -1105,6 +1136,49 @@ def _ewald_reciprocal_space_impl(
         # k_vectors: (K, 3)
         num_k = k_vectors_cast.shape[0]
         num_systems = 1
+
+    if num_k == 0:
+        atom_system = (
+            jnp.zeros((num_atoms,), dtype=jnp.int32)
+            if batch_idx is None
+            else batch_idx.astype(jnp.int32)
+        )
+        energies = _reciprocal_space_energy_reference(
+            positions_cast,
+            charges_cast,
+            cell_cast,
+            k_vectors_cast,
+            alpha_arr,
+            batch_idx,
+        )
+        forces = jnp.zeros((num_atoms, 3), dtype=dtype) if compute_forces else None
+        charge_grads = None
+        if compute_charge_gradients:
+            atom_alpha = alpha_arr[atom_system]
+            charge_grads = -(
+                2.0 * atom_alpha * charges_cast / jnp.sqrt(PI)
+                + PI * total_charge_over_volume[atom_system] / (atom_alpha * atom_alpha)
+            )
+
+        virial = None
+        if compute_virial:
+            alpha_v = alpha_arr.astype(dtype)
+            e_bg = (
+                PI
+                * total_charge.astype(dtype) ** 2
+                / (2.0 * alpha_v**2 * volumes_for_background.astype(dtype))
+            )
+            virial = -e_bg[:, jnp.newaxis, jnp.newaxis] * jnp.eye(3, dtype=dtype)
+
+        return _build_electrostatic_result(
+            energies,
+            forces,
+            charge_grads,
+            virial,
+            compute_forces,
+            compute_charge_gradients,
+            compute_virial,
+        )
 
     # Allocate intermediate arrays for structure factors (always float64)
     if is_batched:
@@ -1442,10 +1516,13 @@ def ewald_reciprocal_space(
     cell : jax.Array, shape (3, 3) or (B, 3, 3)
         Unit cell matrices. A 2-D input is promoted to (1, 3, 3) internally.
     k_vectors : jax.Array, shape (K, 3) or (B, K, 3)
-        Reciprocal-space lattice vectors. Gradients are stopped internally
-        so this argument must not depend on ``cell`` outside this function.
-        Use :func:`nvalchemiops.jax.interactions.electrostatics.ewald.ewald_summation`
-        for cell-differentiable k-vectors.
+        Reciprocal-space lattice vectors. Energy autodiff uses the tangent
+        carried by this argument. Vectors constructed from the differentiated
+        ``cell`` in the traced computation contribute their reciprocal-cell
+        derivative. A precomputed array, or one passed through
+        ``jax.lax.stop_gradient``, has zero tangent and is fixed with respect
+        to that differentiation. Matching values alone do not create a
+        dependency.
     alpha : float or jax.Array
         Ewald splitting parameter. A scalar float or array of shape (1,) or (B,).
     batch_idx : jax.Array or None, shape (N,), optional
@@ -1509,8 +1586,6 @@ def ewald_reciprocal_space(
             stacklevel=2,
         )
 
-    k_vectors = jax.lax.stop_gradient(k_vectors)
-
     if compute_forces or compute_charge_gradients or compute_virial:
         result = _ewald_reciprocal_space_impl(
             positions=positions,
@@ -1538,6 +1613,54 @@ def ewald_reciprocal_space(
     return _apply_energy_reduction(result, energy_reduction, batch_idx, cell)
 
 
+def ewald_reciprocal_space_from_miller_indices(
+    positions: jax.Array,
+    charges: jax.Array,
+    cell: jax.Array,
+    miller_indices: jax.Array,
+    alpha: float | jax.Array,
+    batch_idx: jax.Array | None = None,
+    max_atoms_per_system: int | None = None,
+    compute_forces: bool = False,
+    compute_charge_gradients: bool = False,
+    compute_virial: bool = False,
+    *,
+    energy_reduction: Literal["atom", "system"] = "atom",
+) -> jax.Array | tuple[jax.Array, ...]:
+    """Compute the reciprocal component from retained Miller indices.
+
+    Materializes Cartesian vectors from the supplied ``cell``, then delegates
+    to :func:`ewald_reciprocal_space`. Direct outputs, return order, warnings,
+    and energy reduction match that component.
+
+    Parameters
+    ----------
+    positions, charges, cell, alpha, batch_idx, max_atoms_per_system, compute_forces, compute_charge_gradients, compute_virial, energy_reduction
+        Match :func:`ewald_reciprocal_space`.
+    miller_indices : jax.Array, shape (K, 3)
+        Caller-retained signed integer topology. See
+        :func:`k_vectors_from_miller_indices` for its preconditions.
+
+    Returns
+    -------
+    jax.Array or tuple[jax.Array, ...]
+        Same result contract as :func:`ewald_reciprocal_space`.
+    """
+    return ewald_reciprocal_space(
+        positions=positions,
+        charges=charges,
+        cell=cell,
+        k_vectors=k_vectors_from_miller_indices(cell, miller_indices),
+        alpha=alpha,
+        batch_idx=batch_idx,
+        max_atoms_per_system=max_atoms_per_system,
+        compute_forces=compute_forces,
+        compute_charge_gradients=compute_charge_gradients,
+        compute_virial=compute_virial,
+        energy_reduction=energy_reduction,
+    )
+
+
 def _tangent_or_zeros(tangent, primal: jax.Array, dtype=None) -> jax.Array:
     """Materialize a custom-JVP tangent, replacing symbolic zeros with arrays."""
     out_dtype = primal.dtype if dtype is None else dtype
@@ -1555,11 +1678,7 @@ def _stop_optional(value: jax.Array | None) -> jax.Array | None:
 
 def _is_symbolic_zero(tangent) -> bool:
     """Return whether a custom-JVP tangent is JAX's symbolic zero sentinel."""
-    return (
-        tangent is None
-        or isinstance(tangent, jax_ad.Zero)
-        or tangent.__class__.__name__ == "SymbolicZero"
-    )
+    return tangent is None or isinstance(tangent, SymbolicZero)
 
 
 def _cell_tangent_system_values(
@@ -1610,7 +1729,7 @@ def _real_space_energy_reference(
     use_matrix: bool,
 ) -> jax.Array:
     """Pure JAX real-space per-atom energies for transposed weighted losses."""
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
     positions = positions.astype(dtype)
     charges = charges.astype(jnp.float64)
     cell_3d = cell.astype(dtype)
@@ -1674,7 +1793,7 @@ def _reciprocal_space_energy_reference(
     batch_idx: jax.Array | None,
 ) -> jax.Array:
     """Pure JAX reciprocal per-atom energies for transposed weighted losses."""
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
     positions = positions.astype(dtype)
     charges = charges.astype(jnp.float64)
     cell_3d = cell.astype(dtype)
@@ -1874,7 +1993,7 @@ def _ewald_real_energy_derivatives_jvp_impl(
         use_matrix,
     )
 
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
     positions_cast = positions.astype(dtype)
     charges_cast = charges.astype(dtype)
     cell_cast = cell.astype(dtype)
@@ -1896,12 +2015,7 @@ def _ewald_real_energy_derivatives_jvp_impl(
         shifts_i32 = _empty_vec(jnp.int32)
         matrix_i32 = neighbor_matrix.astype(jnp.int32)
         matrix_shifts_i32 = neighbor_matrix_shifts.astype(jnp.int32)
-        kernel = _jax_ewald_real_double_backward(
-            batch_idx is not None,
-            "matrix",
-            deriv_state,
-            False,
-        )[dtype]
+        neighbor_input = "matrix"
     else:
         if neighbor_list is None or neighbor_ptr is None or neighbor_shifts is None:
             raise ValueError(
@@ -1912,41 +2026,45 @@ def _ewald_real_energy_derivatives_jvp_impl(
         shifts_i32 = neighbor_shifts.astype(jnp.int32)
         matrix_i32 = _empty_matrix_i32()
         matrix_shifts_i32 = _empty_shift_matrix()
-        kernel = _jax_ewald_real_double_backward(
-            batch_idx is not None,
-            "list",
-            deriv_state,
-            False,
-        )[dtype]
+        neighbor_input = "list"
 
     grad_energy = jnp.ones((num_systems,), dtype=jnp.float64)
-    grad_grad_energy = jnp.zeros((num_systems,), dtype=jnp.float64)
-    grad_positions = jnp.zeros((num_atoms, 3), dtype=dtype)
-    grad_charges = jnp.zeros((num_atoms,), dtype=jnp.float64)
+    grad_grad_energy_in = jnp.zeros((num_systems,), dtype=jnp.float64)
+    grad_positions_in = jnp.zeros((num_atoms, 3), dtype=dtype)
+    grad_charges_in = jnp.zeros((num_atoms,), dtype=jnp.float64)
 
-    grad_grad_energy, grad_positions, grad_charges = kernel(
-        v_pos_arr,
-        v_charge_arr,
-        _empty_mat(dtype),
-        grad_energy,
-        positions_cast,
-        charges_cast,
-        cell_cast,
-        batch_i32,
-        idx_j,
-        neighbor_ptr_i32,
-        shifts_i32,
-        matrix_i32,
-        matrix_shifts_i32,
-        int(mask_value),
-        alpha_arr,
-        grad_grad_energy,
-        grad_positions,
-        grad_charges,
-        _empty_mat(dtype),
-        launch_dims=(num_atoms,),
-    )
-    del grad_grad_energy
+    def launch(on_cuda: bool):
+        kernel = _jax_ewald_real_double_backward(
+            batch_idx is not None,
+            neighbor_input,
+            deriv_state,
+            False,
+            on_cuda,
+        )[dtype]
+        return kernel(
+            v_pos_arr,
+            v_charge_arr,
+            _empty_mat(dtype),
+            grad_energy,
+            positions_cast,
+            charges_cast,
+            cell_cast,
+            batch_i32,
+            idx_j,
+            neighbor_ptr_i32,
+            shifts_i32,
+            matrix_i32,
+            matrix_shifts_i32,
+            int(mask_value),
+            alpha_arr,
+            grad_grad_energy_in,
+            grad_positions_in,
+            grad_charges_in,
+            _empty_mat(dtype),
+            launch_dims=(num_atoms,),
+        )
+
+    _, grad_positions, grad_charges = _on_cuda_dispatch(launch, positions_cast, dtype)
     return primal_out, (grad_positions, grad_charges)
 
 
@@ -2004,7 +2122,7 @@ def _ewald_reciprocal_energy_derivatives_jvp(
         max_atoms_per_system,
     )
 
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
     positions_cast = positions.astype(dtype)
     charges_cast = charges.astype(dtype)
     cell_cast = cell.astype(dtype)
@@ -2556,7 +2674,7 @@ def _ewald_reciprocal_space_energy_jvp_rule(
         t_positions,
         t_charges,
         t_cell,
-        _t_k_vectors,
+        t_k_vectors,
         _t_alpha,
         _t_batch_idx,
     ) = tangents
@@ -2573,7 +2691,7 @@ def _ewald_reciprocal_space_energy_jvp_rule(
     tpos = _tangent_or_zeros(t_positions, positions, dtype=positions.dtype)
     tq = _tangent_or_zeros(t_charges, charges, dtype=charges.dtype)
     tcell = _tangent_or_zeros(t_cell, cell, dtype=cell.dtype)
-    tk = jnp.zeros_like(k_vectors)
+    tk = _tangent_or_zeros(t_k_vectors, k_vectors, dtype=k_vectors.dtype)
     charges_ref = charges.astype(jnp.float64)
     tq_ref = tq.astype(jnp.float64)
     _reference_out, tangent_out = jax.jvp(
@@ -2736,6 +2854,27 @@ _ewald_summation_energy_jvp.defjvp(
 )
 
 
+def _validate_ewald_topology_inputs(
+    k_vectors: jax.Array | None,
+    k_cutoff: float | jax.Array | None,
+    miller_bounds: tuple[int, int, int] | None,
+    miller_indices: jax.Array | None,
+) -> None:
+    """Validate that full Ewald receives one reciprocal-topology source."""
+    if k_vectors is not None and miller_indices is not None:
+        raise ValueError("k_vectors cannot be combined with miller_indices")
+    if miller_indices is not None:
+        if k_cutoff is not None or miller_bounds is not None or k_vectors is not None:
+            raise ValueError(
+                "miller_indices cannot be combined with k_vectors, k_cutoff, or "
+                "miller_bounds"
+            )
+        if miller_indices.ndim != 2 or miller_indices.shape[-1] != 3:
+            raise ValueError("miller_indices must have shape (K, 3)")
+        if not jnp.issubdtype(miller_indices.dtype, jnp.signedinteger):
+            raise ValueError("miller_indices must have a signed integer dtype")
+
+
 def _resolve_ewald_summation_parameters(
     positions: jax.Array,
     charges: jax.Array,
@@ -2744,11 +2883,13 @@ def _resolve_ewald_summation_parameters(
     k_vectors: jax.Array | None,
     k_cutoff: float | jax.Array | None,
     miller_bounds: tuple[int, int, int] | None,
+    miller_indices: jax.Array | None,
     batch_idx: jax.Array | None,
     accuracy: float,
 ) -> tuple[float | jax.Array, jax.Array]:
     """Resolve Ewald ``alpha`` and ``k_vectors`` once for forward/backward reuse."""
-    if alpha is None or k_cutoff is None:
+    needs_generated_vectors = k_vectors is None and miller_indices is None
+    if alpha is None or (needs_generated_vectors and k_cutoff is None):
         cell_3d = cell if cell.ndim == 3 else cell[jnp.newaxis, :, :]
         params = estimate_ewald_parameters(
             positions=positions,
@@ -2758,10 +2899,12 @@ def _resolve_ewald_summation_parameters(
         )
         if alpha is None:
             alpha = params.alpha
-        if k_cutoff is None:
+        if k_cutoff is None and needs_generated_vectors:
             k_cutoff = params.reciprocal_space_cutoff
 
-    if k_vectors is None:
+    if miller_indices is not None:
+        k_vectors = k_vectors_from_miller_indices(cell, miller_indices)
+    elif k_vectors is None:
         cell_3d = cell if cell.ndim == 3 else cell[jnp.newaxis, :, :]
         if k_cutoff is None:
             raise ValueError("k_cutoff must be provided if k_vectors is None")
@@ -2782,6 +2925,7 @@ def _ewald_summation_impl(
     k_vectors: jax.Array | None = None,
     k_cutoff: float | jax.Array | None = None,
     miller_bounds: tuple[int, int, int] | None = None,
+    miller_indices: jax.Array | None = None,
     batch_idx: jax.Array | None = None,
     max_atoms_per_system: int | None = None,
     neighbor_list: jax.Array | None = None,
@@ -2903,6 +3047,7 @@ def _ewald_summation_impl(
         k_vectors=k_vectors,
         k_cutoff=k_cutoff,
         miller_bounds=miller_bounds,
+        miller_indices=miller_indices,
         batch_idx=batch_idx,
         accuracy=accuracy,
     )
@@ -3061,9 +3206,14 @@ def ewald_summation(
     slab_correction: bool = False,
     *,
     miller_bounds: tuple[int, int, int] | None = None,
+    miller_indices: jax.Array | None = None,
     energy_reduction: Literal["atom", "system"] = "atom",
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Compute complete Ewald summation.
+
+    Supply explicit ``k_vectors`` as fixed metadata, retained
+    ``miller_indices`` to materialize vectors from the current cell, or neither
+    to generate vectors from ``k_cutoff`` and optional ``miller_bounds``.
 
     Parameters
     ----------
@@ -3076,11 +3226,18 @@ def ewald_summation(
     alpha : float, jax.Array, or None, default=None
         Ewald splitting parameter. If ``None``, estimated automatically.
     k_vectors : jax.Array or None, default=None
-        Reciprocal lattice vectors. Generated from ``cell`` when omitted.
+        Explicit reciprocal vectors, treated as fixed metadata. When omitted,
+        vectors are generated from ``k_cutoff`` or materialized from
+        ``miller_indices``.
     k_cutoff : float, jax.Array, or None, default=None
-        K-space cutoff used when generating ``k_vectors``.
+        Reciprocal cutoff used only when generating vectors internally.
     miller_bounds : tuple[int, int, int] or None, default=None, keyword-only
-        Static Miller-index bounds for JIT-compatible k-vector generation.
+        Static Miller-index bounds used with internally generated vectors.
+        Ignored when explicit ``k_vectors`` are supplied for compatibility.
+    miller_indices : jax.Array or None, default=None, keyword-only
+        Caller-retained signed integer topology of shape ``(K, 3)``. Full
+        Ewald materializes vectors from the current cell. Do not combine it
+        with ``k_vectors``, ``k_cutoff``, or ``miller_bounds``.
     batch_idx : jax.Array or None, default=None
         System index for each atom. When provided, atoms must be grouped by
         system: ``batch_idx`` must be contiguous, nondecreasing, and use system
@@ -3143,6 +3300,12 @@ def ewald_summation(
     :func:`nvalchemiops.jax.interactions.electrostatics.k_vectors.generate_k_vectors_ewald_summation` : Generates k-vectors from cell and cutoff.
     """
     _validate_energy_reduction(energy_reduction)
+    _validate_ewald_topology_inputs(
+        k_vectors,
+        k_cutoff,
+        miller_bounds,
+        miller_indices,
+    )
     if compute_forces or compute_virial or compute_charge_gradients or hybrid_forces:
         warnings.warn(
             _direct_output_deprecation_msg("ewald_summation"),
@@ -3164,10 +3327,11 @@ def ewald_summation(
             k_vectors=k_vectors,
             k_cutoff=k_cutoff,
             miller_bounds=miller_bounds,
+            miller_indices=miller_indices,
             batch_idx=batch_idx,
             accuracy=accuracy,
         )
-        dtype = _normalize_dtype(positions.dtype)
+        dtype = normalize_float_dtype(positions.dtype)
         alpha_arr = _prepare_alpha_array(alpha_resolved, cell_3d.shape[0], dtype=dtype)
         if mask_value is None:
             mask_value = positions.shape[0]
@@ -3206,6 +3370,7 @@ def ewald_summation(
             k_vectors=k_vectors,
             k_cutoff=k_cutoff,
             miller_bounds=miller_bounds,
+            miller_indices=miller_indices,
             batch_idx=batch_idx,
             max_atoms_per_system=max_atoms_per_system,
             neighbor_list=neighbor_list,
@@ -3233,10 +3398,11 @@ def ewald_summation(
         k_vectors=k_vectors,
         k_cutoff=k_cutoff,
         miller_bounds=miller_bounds,
+        miller_indices=miller_indices,
         batch_idx=batch_idx,
         accuracy=accuracy,
     )
-    dtype = _normalize_dtype(positions.dtype)
+    dtype = normalize_float_dtype(positions.dtype)
     cell_3d = cell if cell.ndim == 3 else cell[jnp.newaxis, :, :]
     alpha_arr = _prepare_alpha_array(alpha_resolved, cell_3d.shape[0], dtype=dtype)
     if mask_value is None:

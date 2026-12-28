@@ -2117,14 +2117,15 @@ def _neigh(positions: np.ndarray, L: float, cutoff: float):
     )
 
 
-def _build(n: int, device: str, seed: int, l_max: int):
-    """BCC system with alternating charges (and optional random dipoles)."""
+def _build(n: int, device: str, seed: int, l_max: int, total_charge: float = 0.0):
+    """BCC system with the requested total charge and optional multipoles."""
     rng = np.random.default_rng(seed)
     pos_np, cell_np = _bcc(n)
     N = pos_np.shape[0]
     chg_np = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(N)])
     if abs(chg_np.sum()) > 1e-12:
         chg_np[-1] -= chg_np.sum()
+    chg_np += total_charge / N
     dip_np = 0.3 * rng.standard_normal((N, 3)) if l_max >= 1 else None
     quad_np = None
     if l_max >= 2:
@@ -2145,9 +2146,17 @@ def _build(n: int, device: str, seed: int, l_max: int):
 
 
 def _path_a_vs_b(
-    device: str, n: int, sigma: float, alpha: float, l_max: int, seed: int
+    device: str,
+    n: int,
+    sigma: float,
+    alpha: float,
+    l_max: int,
+    seed: int,
+    total_charge: float = 0.0,
 ) -> float:
-    pos, source_feats, cell, cell_np, pos_np = _build(n, device, seed, l_max)
+    pos, source_feats, cell, cell_np, pos_np = _build(
+        n, device, seed, l_max, total_charge
+    )
     L = cell_np[0, 0]
     td = _torch_device(device)
 
@@ -2184,30 +2193,34 @@ def _path_a_vs_b(
 
 
 class TestPathAEquivPathB:
-    """Path A (real + reciprocal − self) must equal Path B (direct k-space)."""
+    """Split Ewald (including background) must equal direct k-space."""
 
     @pytest.mark.parametrize("alpha", [0.3, 0.4, 0.6, 0.9])
     @pytest.mark.parametrize("sigma", [0.8, 1.0, 1.2])
     def test_monopole_bcc(self, device, sigma: float, alpha: float):
         """l_max=0 BCC supercell: |Δ| bounded by accumulated wp_erfc error."""
-        delta = _path_a_vs_b(device, n=2, sigma=sigma, alpha=alpha, l_max=0, seed=41)
+        delta = _path_a_vs_b(
+            device, n=2, sigma=sigma, alpha=alpha, l_max=0, seed=41, total_charge=1.0
+        )
         assert abs(delta) < 5e-4, f"σ={sigma}  α={alpha}  Δ={delta:.3e}"
 
     @pytest.mark.parametrize("alpha", [0.3, 0.4, 0.6, 0.9])
     @pytest.mark.parametrize("sigma", [0.8, 1.0, 1.2])
     def test_dipole_bcc(self, device, sigma: float, alpha: float):
         """l_max=1 BCC supercell: dipole + charge cross terms."""
-        delta = _path_a_vs_b(device, n=2, sigma=sigma, alpha=alpha, l_max=1, seed=47)
+        delta = _path_a_vs_b(
+            device, n=2, sigma=sigma, alpha=alpha, l_max=1, seed=47, total_charge=-1.0
+        )
         assert abs(delta) < 5e-4, f"σ={sigma}  α={alpha}  Δ={delta:.3e}"
 
     @pytest.mark.parametrize("alpha", [0.5, 1.0])
     def test_two_atom_sigma1(self, device, alpha: float):
-        """2-atom (+1, −1) at separation 3 in large box — tighter tolerance."""
+        """Charged two-atom system at separation 3 in a large box."""
         td = _torch_device(device)
         L = 30.0
         pos_np = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
         cell_np = np.eye(3) * L
-        chg = torch.tensor([1.0, -1.0], dtype=torch.float64, device=td)
+        chg = torch.tensor([1.25, -0.75], dtype=torch.float64, device=td)
         sf = pack_charges_dipoles(chg, None)
         pos = torch.from_numpy(pos_np).to(td, torch.float64)
         cell = torch.from_numpy(cell_np).to(td, torch.float64)
@@ -2243,8 +2256,116 @@ class TestPathAEquivPathB:
 
     def test_alpha_limit_recovers_pathb(self, device):
         """Large α: all energy in real-space, should still match Path B."""
-        delta = _path_a_vs_b(device, n=2, sigma=1.0, alpha=2.0, l_max=1, seed=53)
+        delta = _path_a_vs_b(
+            device, n=2, sigma=1.0, alpha=2.0, l_max=1, seed=53, total_charge=0.75
+        )
         assert abs(delta) < 1e-4, f"α=2.0 Δ={delta:.3e}"
+
+
+class TestEwaldSummationFloat32Backward:
+    """Float32 coordinates must differentiate and track the float64 forces.
+
+    The reciprocal-space gather adjoint receives a float64 cotangent; it has to
+    be brought back to the coordinate dtype before reaching the moment kernels,
+    otherwise a float32 backward fails converting positions to ``vec3d``.
+    """
+
+    @pytest.mark.parametrize("l_max", [1, 2])
+    def test_forces_match_float64(self, device, l_max: int):
+        """Autograd forces in float32 agree with float64 to float32 accuracy."""
+        sigma, alpha = 1.0, 0.4
+        pos64, feats64, cell64, cell_np, pos_np = _build(
+            2, device, seed=61, l_max=l_max, total_charge=-1.0
+        )
+        sigma_c = math.sqrt(sigma**2 + 1.0 / (4.0 * alpha**2))
+        cutoff = 10.0 * sigma_c
+        idx_j_np, nptr_np, sh_np = _neigh(pos_np, cell_np[0, 0], cutoff)
+        td = _torch_device(device)
+        idx_j = torch.from_numpy(idx_j_np).to(td)
+        nptr = torch.from_numpy(nptr_np).to(td)
+        sh = torch.from_numpy(sh_np).to(td)
+
+        def forces(dtype: torch.dtype) -> torch.Tensor:
+            pos = pos64.detach().to(dtype).requires_grad_(True)
+            energy = multipole_ewald_summation(
+                pos,
+                feats64.to(dtype),
+                cell64.to(dtype),
+                idx_j,
+                nptr,
+                sh,
+                sigma=sigma,
+                alpha=alpha,
+                k_cutoff=6.0 / sigma_c,
+            ).sum()
+            (grad,) = torch.autograd.grad(energy, pos)
+            return grad.double()
+
+        grad32 = forces(torch.float32)
+        grad64 = forces(torch.float64)
+        rel = float((grad32 - grad64).norm() / grad64.norm())
+        assert rel < 1e-4, f"l_max={l_max} float32 vs float64 force error {rel:.3e}"
+
+    @pytest.mark.parametrize("l_max", [1, 2])
+    def test_batched_forces_match_float64(self, device, l_max: int):
+        """The batched adjoint takes the same float32 path as the single one."""
+        sigma, alpha = 1.0, 0.4
+        sigma_c = math.sqrt(sigma**2 + 1.0 / (4.0 * alpha**2))
+        cutoff = 10.0 * sigma_c
+        td = _torch_device(device)
+
+        pos_l, feats_l, cell_l, idx_l, nptr_l, sh_l, batch_l = (
+            [],
+            [],
+            [],
+            [],
+            [0],
+            [],
+            [],
+        )
+        atom_off = 0
+        for b, seed in enumerate((61, 67)):
+            pos, feats, cell, cell_np, pos_np = _build(
+                2, device, seed=seed, l_max=l_max, total_charge=-1.0
+            )
+            idx_j_np, nptr_np, sh_np = _neigh(pos_np, cell_np[0, 0], cutoff)
+            pos_l.append(pos)
+            feats_l.append(feats)
+            cell_l.append(cell.reshape(3, 3))
+            idx_l.append(idx_j_np + atom_off)
+            sh_l.append(sh_np)
+            nptr_l.extend((nptr_np[1:] + nptr_l[-1]).tolist())
+            batch_l.append(torch.full((pos.shape[0],), b, dtype=torch.int32))
+            atom_off += pos.shape[0]
+        pos64 = torch.cat(pos_l)
+        feats64 = torch.cat(feats_l)
+        cells64 = torch.stack(cell_l)
+        idx_j = torch.from_numpy(np.concatenate(idx_l).astype(np.int32)).to(td)
+        nptr = torch.tensor(nptr_l, dtype=torch.int32, device=td)
+        sh = torch.from_numpy(np.concatenate(sh_l).astype(np.int32)).to(td)
+        batch_idx = torch.cat(batch_l).to(td)
+
+        def forces(dtype: torch.dtype) -> torch.Tensor:
+            pos = pos64.detach().to(dtype).requires_grad_(True)
+            energy = multipole_ewald_summation(
+                pos,
+                feats64.to(dtype),
+                cells64.to(dtype),
+                idx_j,
+                nptr,
+                sh,
+                sigma=sigma,
+                alpha=alpha,
+                k_cutoff=6.0 / sigma_c,
+                batch_idx=batch_idx,
+            ).sum()
+            (grad,) = torch.autograd.grad(energy, pos)
+            return grad.double()
+
+        grad32 = forces(torch.float32)
+        grad64 = forces(torch.float64)
+        rel = float((grad32 - grad64).norm() / grad64.norm())
+        assert rel < 1e-4, f"l_max={l_max} float32 vs float64 force error {rel:.3e}"
 
 
 class TestBatchedEwaldSummation:
@@ -2254,7 +2375,7 @@ class TestBatchedEwaldSummation:
     still owns a unique ``atom_i`` in the batched kernels.
     """
 
-    @pytest.mark.parametrize("l_max", [0, 1])
+    @pytest.mark.parametrize("l_max", [0, 1, 2])
     def test_batch_matches_per_system_loop(self, device, l_max: int):
         """Stack B identical systems and verify E_A_batch[b] ≈ E_A_single per b."""
         td = _torch_device(device)
@@ -2267,7 +2388,7 @@ class TestBatchedEwaldSummation:
         systems = []
         for seed in (41, 47, 53):
             pos, sf, cell, cell_np, pos_np = _build(
-                n=2, device=device, seed=seed, l_max=l_max
+                n=2, device=device, seed=seed, l_max=l_max, total_charge=0.5
             )
             L = cell_np[0, 0]
             idx_j_np, nptr_np, sh_np = _neigh(pos_np, L, cutoff)
@@ -2363,7 +2484,7 @@ class TestBatchedEwaldSummation:
                 f"single={e_ref:.6e}"
             )
 
-    @pytest.mark.parametrize("l_max", [0, 1])
+    @pytest.mark.parametrize("l_max", [0, 1, 2])
     def test_batch_matches_path_b(self, device, l_max: int):
         """Batched Path A ≡ Path B (direct k-space, per-system loop)."""
         td = _torch_device(device)
@@ -2377,7 +2498,7 @@ class TestBatchedEwaldSummation:
         per_b = []
         for seed in (71, 73):
             pos, sf, cell, cell_np, pos_np = _build(
-                n=2, device=device, seed=seed, l_max=l_max
+                n=2, device=device, seed=seed, l_max=l_max, total_charge=-0.5
             )
             per_b.append(
                 float(
@@ -2457,7 +2578,7 @@ class TestEwaldSCFStepEnergy:
         kcut = 6.0 / sigma_c
 
         pos, sf, cell, cell_np, pos_np = _build(
-            n=2, device=device, seed=11, l_max=l_max
+            n=2, device=device, seed=11, l_max=l_max, total_charge=0.5
         )
         L = cell_np[0, 0]
         idx_j_np, nptr_np, sh_np = _neigh(pos_np, L, cutoff)
@@ -2507,7 +2628,7 @@ class TestEwaldSCFStepEnergy:
         systems = []
         for seed in (31, 37, 41):
             pos, sf, cell, cell_np, pos_np = _build(
-                n=2, device=device, seed=seed, l_max=l_max
+                n=2, device=device, seed=seed, l_max=l_max, total_charge=0.5
             )
             L = cell_np[0, 0]
             idx_j_np, nptr_np, sh_np = _neigh(pos_np, L, cutoff)
@@ -2800,6 +2921,7 @@ def test_quadrupole_total_is_alpha_independent():
     pos_np = rng.uniform(0.0, L, size=(n, 3))
     q = rng.normal(size=(n,))
     q -= q.mean()
+    q += 0.25 / n
     mu = rng.normal(size=(n, 3))
     Qr = rng.normal(size=(n, 3, 3))
     Q = 0.5 * (Qr + Qr.transpose(0, 2, 1))
@@ -3235,3 +3357,155 @@ def test_batch_fused_scalar_cell_grad_matches_fd(lmax):
     assert rel < 5e-4, (
         f"batched LMAX={lmax}: rel_err={rel:.3e}\nan={grad_an}\nfd={grad_fd}"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestReciprocalMillerIndices:
+    """Caller-retained Miller topology for the batched Ewald reciprocal sum.
+
+    ``miller_indices`` replaces the per-system, data-dependent ``k_cutoff`` grid
+    with a static-shape grid that is still differentiable in the cell, which is
+    what makes the reciprocal sum ``torch.compile``-traceable.
+    """
+
+    SIGMA, ALPHA, K_CUT = 0.8, 0.6, 5.0
+
+    @staticmethod
+    def _system(lmax: int):
+        device, dtype = torch.device("cuda:0"), torch.float64
+        gen = torch.Generator(device=device).manual_seed(11)
+        n_sys, n_per, L = 2, 16, 9.0
+        n = n_sys * n_per
+        cell = (torch.eye(3, dtype=dtype, device=device) * L).repeat(n_sys, 1, 1)
+        positions = L * torch.rand(n, 3, generator=gen, dtype=dtype, device=device)
+        moments = 0.5 * torch.randn(
+            n, (lmax + 1) ** 2, generator=gen, dtype=dtype, device=device
+        )
+        batch_idx = torch.arange(n_sys, dtype=torch.int32, device=device)
+        return positions, moments, cell, batch_idx.repeat_interleave(n_per)
+
+    def _energy(self, positions, moments, cell, batch_idx, **grid):
+        from nvalchemiops.torch.interactions.electrostatics.multipole_electrostatics import (
+            multipole_reciprocal_space_energy,
+        )
+
+        return multipole_reciprocal_space_energy(
+            positions,
+            moments,
+            cell,
+            batch_idx=batch_idx,
+            sigma=self.SIGMA,
+            alpha=self.ALPHA,
+            **grid,
+        )
+
+    def _topology(self, cell):
+        from nvalchemiops.torch.interactions.electrostatics.k_vectors import (
+            generate_ewald_miller_indices,
+        )
+
+        return generate_ewald_miller_indices(cell.detach(), self.K_CUT)
+
+    @pytest.mark.parametrize("lmax", [0, 1, 2])
+    def test_matches_k_cutoff_grid(self, lmax):
+        positions, moments, cell, batch_idx = self._system(lmax)
+        ref = self._energy(positions, moments, cell, batch_idx, k_cutoff=self.K_CUT)
+        got = self._energy(
+            positions, moments, cell, batch_idx, miller_indices=self._topology(cell)
+        )
+        torch.testing.assert_close(got, ref, rtol=1e-10, atol=1e-10)
+
+    @pytest.mark.parametrize("lmax", [0, 2])
+    def test_position_and_cell_grads_match_k_cutoff_grid(self, lmax):
+        positions, moments, cell, batch_idx = self._system(lmax)
+        topology = self._topology(cell)
+
+        def grads(**grid):
+            pos = positions.detach().clone().requires_grad_(True)
+            cel = cell.detach().clone().requires_grad_(True)
+            e = self._energy(pos, moments, cel, batch_idx, **grid)
+            return torch.autograd.grad(e.sum(), [pos, cel])
+
+        for got, want in zip(
+            grads(miller_indices=topology), grads(k_cutoff=self.K_CUT), strict=True
+        ):
+            torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-9)
+
+    @pytest.mark.parametrize("lmax", [0, 1, 2])
+    def test_compiled_grads_match_eager(self, lmax, monkeypatch):
+        monkeypatch.setattr(torch._inductor.config, "fx_graph_cache", False)
+        monkeypatch.setattr(torch._functorch.config, "enable_autograd_cache", False)
+        positions, moments, cell, batch_idx = self._system(lmax)
+        topology = self._topology(cell)
+
+        def grads(fn):
+            pos = positions.detach().clone().requires_grad_(True)
+            cel = cell.detach().clone().requires_grad_(True)
+            e = fn(pos, moments, cel, batch_idx, miller_indices=topology)
+            return torch.autograd.grad(e.sum(), [pos, cel])
+
+        ref = grads(self._energy)
+        for _ in range(2):
+            torch._dynamo.reset()
+            out = grads(torch.compile(self._energy, fullgraph=True))
+            for got, want in zip(out, ref, strict=True):
+                torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-9)
+
+    @pytest.mark.parametrize("conflict", ["k_vectors", "k_cutoff"])
+    def test_rejects_conflicting_topology_source(self, conflict):
+        from nvalchemiops.torch.interactions.electrostatics.multipole_scf_cache import (
+            prepare_multipole_scf_cache,
+        )
+
+        conflict = (
+            {"k_vectors": torch.zeros(1, 3, dtype=torch.float64, device="cuda:0")}
+            if conflict == "k_vectors"
+            else {"k_cutoff": 2.0}
+        )
+
+        cell = torch.eye(3, dtype=torch.float64, device="cuda:0") * 9.0
+        with pytest.raises(ValueError, match="cannot be combined"):
+            prepare_multipole_scf_cache(
+                cell,
+                sigma=self.SIGMA,
+                receiver_sigmas=[self.SIGMA],
+                miller_indices=self._topology(cell),
+                **conflict,
+            )
+
+    @pytest.mark.parametrize("conflict", ["k_vectors", "k_cutoff"])
+    def test_batched_rejects_conflicting_topology_source(self, conflict):
+        """A batched cell with ``miller_indices`` and another source is rejected."""
+        from nvalchemiops.torch.interactions.electrostatics.multipole_scf_cache import (
+            prepare_multipole_scf_cache,
+        )
+
+        conflict = (
+            {"k_vectors": torch.zeros(2, 1, 3, dtype=torch.float64, device="cuda:0")}
+            if conflict == "k_vectors"
+            else {"k_cutoff": 2.0}
+        )
+
+        _, _, cell, _ = self._system(1)
+        with pytest.raises(ValueError, match="cannot be combined"):
+            prepare_multipole_scf_cache(
+                cell,
+                sigma=self.SIGMA,
+                receiver_sigmas=[self.SIGMA],
+                miller_indices=self._topology(cell),
+                **conflict,
+            )
+
+    def test_rejects_miller_indices_on_other_device(self):
+        from nvalchemiops.torch.interactions.electrostatics.multipole_scf_cache import (
+            prepare_multipole_scf_cache,
+        )
+
+        cell = torch.eye(3, dtype=torch.float64, device="cuda:0") * 9.0
+        with pytest.raises(ValueError, match="same device"):
+            prepare_multipole_scf_cache(
+                cell,
+                sigma=self.SIGMA,
+                receiver_sigmas=[self.SIGMA],
+                miller_indices=self._topology(cell).cpu(),
+            )

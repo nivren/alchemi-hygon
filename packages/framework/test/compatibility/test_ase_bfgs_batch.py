@@ -1,4 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Heterogeneous BFGS, native FusedStage, identity/refill and restart gates."""
 
 import copy
@@ -304,10 +317,9 @@ def test_fire2_to_bfgs_shared_compute_preserves_stage_history():
     bfgs = ASECompatibleBFGS(model, fmax=1e-10, n_steps=3)
     stage = FusedStage([(0, fire), (1, bfgs)], device_type="cpu")
     stage.run(b, n_steps=5)
-    # Native counters count the migration iteration towards the next stage's
-    # budget. Numerical history counts only actual BFGS updates.
-    assert model.calls == stage.step_count + 1 == 5
-    assert all(s.step_count == 2 for s in bfgs.bfgs_states.values())
+    # Framework 0.4 counts only updates owned at the start of the step.
+    assert model.calls == stage.step_count + 1 == 6
+    assert all(s.step_count == 3 for s in bfgs.bfgs_states.values())
     assert b.status.flatten().tolist() == [2, 2, 2]
 
 
@@ -435,3 +447,22 @@ def check_single_restart_promotion(variable, device="cpu", backend="torch_refere
 @pytest.mark.parametrize("variable", [False, True])
 def test_single_restart_promotes_with_geometry_guard_and_fresh_arrival(variable):
     check_single_restart_promotion(variable)
+
+
+def test_fused_bfgs_scopes_model_input_gradients_to_compute():
+    class Conservative(BatchPolynomial):
+        def forward(self, batch):
+            assert batch.positions.requires_grad
+            outputs = super().forward(batch)
+            outputs["forces"] = -torch.autograd.grad(
+                outputs["energy"].sum(), batch.positions
+            )[0]
+            return outputs
+
+    model = Conservative()
+    model.model_config.gradient_keys = {"positions"}
+    batch = mixed()
+    stage = FusedStage([(0, ASECompatibleBFGS(model))], device_type="cpu")
+    stage.step(batch)
+    assert model.calls == 2
+    assert not batch.positions.requires_grad

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -162,6 +162,3 @@ def dispatch_lj_energy_forces(
         neighbor_matrix_shifts=neighbor_matrix_shifts,
     )
     return (result, selection) if return_backend else result
-
-
-__all__ = ["dispatch_lj_energy_forces", "dispatch_neighbor_list"]

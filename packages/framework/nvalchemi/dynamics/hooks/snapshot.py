@@ -29,6 +29,7 @@ import torch
 
 from nvalchemi.data import Batch
 from nvalchemi.dynamics.base import DynamicsStage
+from nvalchemi.dynamics.sinks import _NEIGHBOR_KEYS as _SINK_NEIGHBOR_KEYS
 from nvalchemi.hooks._context import DynamicsContext
 
 if TYPE_CHECKING:
@@ -169,25 +170,13 @@ class ConvergedSnapshotHook:
         self.frequency = frequency
         self.stage = stage
 
-    # Neighbor data keys to strip before writing to the sink.
-    # Neighbor tensors are ephemeral (rebuilt by NeighborListHook each step)
-    # and their K-dimension can change between rebuilds due to adaptive
-    # sizing, causing shape mismatches when the sink concatenates snapshots.
-    _NEIGHBOR_KEYS = frozenset(
-        {
-            "neighbor_matrix",
-            "num_neighbors",
-            "neighbor_matrix_shifts",
-            "neighbor_list",
-            "neighbor_list_shifts",
-        }
-    )
+    _NEIGHBOR_KEYS = _SINK_NEIGHBOR_KEYS
 
     @torch.compiler.disable
     def _write_converged(self, batch: Batch, mask: torch.Tensor | None) -> None:
         """Write converged samples to the configured sink.
 
-        Neighbor data is stripped before writing because its K-dimension
+        Neighbor data is left out of the written copy because its K-dimension
         can vary between adaptive rebuilds, causing shape mismatches when
         the sink later concatenates snapshots into a single Batch.
 
@@ -208,15 +197,7 @@ class ConvergedSnapshotHook:
         # mutate the live batch object.
         indices = torch.nonzero(mask, as_tuple=True)[0]
         _ = batch.batch_ptr  # trigger lazy init for SegmentedLevelStorage
-        sub_batch = batch.index_select(indices)
-        # Strip ephemeral neighbor data before writing to avoid
-        # variable-width concatenation failures in the sink.
-        for key in self._NEIGHBOR_KEYS:
-            try:
-                del sub_batch[key]
-            except (KeyError, IndexError):
-                pass
-        self.sink.write(sub_batch)
+        self.sink.write(batch.index_select(indices, drop=self._NEIGHBOR_KEYS))
 
     def __call__(self, ctx: DynamicsContext, stage: Enum) -> None:
         """Write converged samples to the configured sink."""

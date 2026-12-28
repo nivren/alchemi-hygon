@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Boilerplate-reducing helpers for warp-backed ``torch.library.custom_op``s.
+"""Helpers for warp-backed ``torch.library.custom_op``s and CUDA capture.
 
-Three helper groups:
+Helper groups:
 
   * ``register_warp_op_chain(...)`` — the do-everything factory. One call
     per op chain. Builds the forward custom_op + register_fake, the
@@ -38,7 +38,13 @@ Three helper groups:
     grads to match input tensor shapes (collapse 0-d via ``.sum()``,
     reshape otherwise).
 
-Both helpers assume the codebase-wide convention "backward op takes
+  * ``_capture_safe_inverse(...)`` — avoid synchronization while checking
+    cell-matrix inverses during compilation and CUDA graph capture.
+
+  * ``scoped_warp_capture(...)`` — register an externally captured CUDA stream
+    with Warp so captured scratch allocations retain their required lifetime.
+
+The autograd registration helpers assume the codebase-wide convention "backward op takes
 ``(*cotangents, *forward_inputs)``" — unless ``backward_arg_order`` is
 overridden for ops that break that convention.
 """
@@ -47,8 +53,8 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from contextlib import nullcontext
-from functools import update_wrapper
+from contextlib import AbstractContextManager, nullcontext
+from functools import update_wrapper, wraps
 from typing import Any
 
 import torch
@@ -58,9 +64,101 @@ __all__ = [
     "attach_simple_backward",
     "register_noop_fake",
     "register_warp_op_chain",
+    "scoped_torch_warp_stream",
+    "scoped_warp_capture",
     "scoped_warp_stream",
     "torch_custom_op",
 ]
+
+
+def _capture_safe_inverse(matrix: torch.Tensor) -> torch.Tensor:
+    """Invert matrices without synchronizing during compilation or CUDA capture."""
+    if torch.compiler.is_compiling() or (
+        matrix.is_cuda and torch.cuda.is_current_stream_capturing()
+    ):
+        inverse, info = torch.linalg.inv_ex(matrix, check_errors=False)
+        torch._assert_async(torch.all(info == 0), "cell matrix must be non-singular")
+        return inverse.contiguous()
+    return torch.linalg.inv(matrix)
+
+
+# Keep stream selection out of Dynamo traces. When a compiled call falls back
+# to eager inside a trace, Dynamo builds wp.Stream example objects with
+# object.__new__, so __init__ never sets cuda_stream and Warp's Stream.__del__
+# raises AttributeError at garbage collection.
+@torch.compiler.disable
+def scoped_warp_stream(
+    device: torch.device | str,
+    *,
+    torch_stream: torch.cuda.Stream | None = None,
+):
+    """Bind Warp launches to a PyTorch CUDA stream.
+
+    The matching Warp stream is reused so CUDA graph capture remains valid.
+    When ``torch_stream`` is omitted, the current PyTorch stream for ``device``
+    is used. Callers must scope allocations, conversions, and launches together.
+    """
+    torch_device = torch.device(device)
+    if torch_device.type != "cuda":
+        return nullcontext()
+    if torch_stream is None:
+        torch_stream = torch.cuda.current_stream(torch_device)
+    warp_stream = wp.get_stream(str(torch_device))
+    if warp_stream.cuda_stream == torch_stream.cuda_stream:
+        return nullcontext()
+    return wp.ScopedStream(
+        wp.stream_from_torch(torch_stream),
+        sync_enter=False,
+    )
+
+
+def scoped_warp_capture(device: torch.device | str) -> AbstractContextManager:
+    """Retain Warp scratch used inside an externally owned CUDA capture.
+
+    Parameters
+    ----------
+    device : torch.device or str
+        Launch device. Enter ``scoped_warp_stream(device)`` first when Torch
+        owns the stream, so capture registration uses the aligned Warp stream.
+
+    Returns
+    -------
+    context manager
+        External Warp capture registration when needed, otherwise a no-op.
+        CPU devices and streams already registered with Warp require no action.
+
+    Notes
+    -----
+    Raw Torch capture does not notify Warp's allocator. External registration
+    attaches scratch lifetime to the owning CUDA graph without pausing or
+    resuming capture or changing the owner's capture error mode.
+    """
+    torch_device = torch.device(device)
+    if torch_device.type != "cuda":
+        return nullcontext()
+    stream = wp.get_stream(str(torch_device))
+    if stream.is_capturing and stream not in stream.device.captures:
+        return wp.ScopedCapture(stream=stream, external=True)
+    return nullcontext()
+
+
+def scoped_torch_warp_stream(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a Torch-storage Warp launch leaf on the current Torch stream."""
+
+    @wraps(function)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if torch.compiler.is_compiling():
+            return function(*args, **kwargs)
+        device = next(
+            value.device
+            for value in (*args, *kwargs.values())
+            if isinstance(value, torch.Tensor)
+        )
+        with scoped_warp_stream(device):
+            return function(*args, **kwargs)
+
+    wrapped.__signature__ = inspect.signature(function, eval_str=True)
+    return wrapped
 
 
 def torch_custom_op(
@@ -75,24 +173,6 @@ def torch_custom_op(
         return update_wrapper(op, implementation)
 
     return decorator
-
-
-def scoped_warp_stream(device: torch.device | str):
-    """Bind Warp launches to PyTorch's current CUDA stream when needed.
-
-    If a caller already installed a matching ``wp.ScopedStream`` (for example
-    around ``wp.capture_begin/end``), reuse that stream. Re-wrapping the same
-    CUDA stream creates a distinct Warp stream wrapper and invalidates capture.
-    """
-    torch_device = torch.device(device)
-    if torch_device.type != "cuda":
-        return nullcontext()
-
-    torch_stream = torch.cuda.current_stream(torch_device)
-    wp_stream = wp.get_stream(str(torch_device))
-    if wp_stream.cuda_stream == torch_stream.cuda_stream:
-        return nullcontext()
-    return wp.ScopedStream(wp.stream_from_torch(torch_stream))
 
 
 def register_noop_fake(op) -> None:

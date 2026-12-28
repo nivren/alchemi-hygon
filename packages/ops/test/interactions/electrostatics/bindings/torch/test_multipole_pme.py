@@ -18,11 +18,13 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 import pytest
 import torch
 import warp as wp
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from nvalchemiops.math.spline import (
     bspline_grid_offset,
@@ -49,6 +51,8 @@ from nvalchemiops.torch.interactions.electrostatics.pme import (
     pme_green_structure_factor,
 )
 from nvalchemiops.torch.interactions.electrostatics.pme_multipole import (  # noqa: E402
+    _build_batch_pme_k_grids,
+    _build_pme_k_grids,
     multipole_particle_mesh_ewald,
     multipole_pme_energy_corrections,
     multipole_pme_energy_corrections_per_atom,
@@ -821,26 +825,32 @@ class TestEnergyCorrections:
         torch.testing.assert_close(ours, path_a, rtol=1e-15, atol=1e-15)
 
     def test_background_for_non_neutral(self):
-        """Background term ``F π Q² / (2 α² V)`` for non-neutral systems."""
+        """Background term ``F Q² / (8 α² V)`` and its derivatives."""
         td = (
             torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         )
         N = 4
         L = 8.0
         # All-positive charges → Q_total = N · q.
-        charges = torch.full((N,), 1.0, dtype=torch.float64, device=td)
+        charges = torch.full(
+            (N,), 1.0, dtype=torch.float64, device=td, requires_grad=True
+        )
         dipoles = torch.zeros((N, 3), dtype=torch.float64, device=td)
-        volume = torch.tensor(L**3, device=td, dtype=torch.float64)
+        volume = torch.tensor(L**3, device=td, dtype=torch.float64, requires_grad=True)
         sigma = 1.0
         alpha = 0.5
 
         sigma_c = math.sqrt(sigma**2 + 1.0 / (4.0 * alpha**2))
         pi32 = math.pi**1.5
 
-        # Expected: E_self + E_bg.
+        # Expected correction: E_self + positive E_bg. The reciprocal
+        # composite subtracts this complete correction.
         F = 1.0 / 5.526349406e-3  # FIELD_CONSTANT.
-        e_self_expected = (F / (8.0 * pi32 * sigma_c)) * sum(c**2 for c in [1.0] * N)
-        e_bg_expected = (F * math.pi / (2.0 * alpha**2 * L**3)) * (N * 1.0) ** 2
+        c_self = F / (8.0 * pi32 * sigma_c)
+        c_bg = F / (8.0 * alpha**2)
+        total_charge = N * 1.0
+        e_self_expected = c_self * total_charge
+        e_bg_expected = c_bg * total_charge**2 / L**3
         expected = e_self_expected + e_bg_expected
 
         got = multipole_pme_energy_corrections(
@@ -852,6 +862,34 @@ class TestEnergyCorrections:
             rtol=1e-12,
             atol=1e-10,
         )
+
+        grad_q, grad_v = torch.autograd.grad(got, (charges, volume), create_graph=True)
+        expected_grad_q = torch.full_like(
+            charges, 2.0 * c_self + 2.0 * c_bg * total_charge / L**3
+        )
+        expected_grad_v = torch.tensor(
+            -c_bg * total_charge**2 / L**6, dtype=torch.float64, device=td
+        )
+        torch.testing.assert_close(grad_q, expected_grad_q, rtol=1e-12, atol=1e-10)
+        torch.testing.assert_close(grad_v, expected_grad_v, rtol=1e-12, atol=1e-10)
+
+        direction_q = torch.linspace(0.1, 0.4, N, dtype=torch.float64, device=td)
+        direction_v = torch.tensor(0.25, dtype=torch.float64, device=td)
+        hvp_q, hvp_v = torch.autograd.grad(
+            (grad_q * direction_q).sum() + grad_v * direction_v,
+            (charges, volume),
+        )
+        expected_hvp_q = (
+            2.0 * c_self * direction_q
+            + 2.0 * c_bg * direction_q.sum() / L**3
+            - 2.0 * c_bg * total_charge * direction_v / L**6
+        )
+        expected_hvp_v = (
+            -2.0 * c_bg * total_charge * direction_q.sum() / L**6
+            + 2.0 * c_bg * total_charge**2 * direction_v / L**9
+        )
+        torch.testing.assert_close(hvp_q, expected_hvp_q, rtol=1e-12, atol=1e-10)
+        torch.testing.assert_close(hvp_v, expected_hvp_v, rtol=1e-12, atol=1e-10)
 
     def test_batched_per_system_corrections(self):
         """Batched call returns per-system corrections of shape ``(B,)``."""
@@ -867,9 +905,10 @@ class TestEnergyCorrections:
 
         charges_list = []
         dipoles_list = []
-        for _ in range(B):
+        for system_idx in range(B):
             q = rng.uniform(-1.0, 1.0, N_per)
             q = q - q.mean()
+            q += 0.25 * (system_idx + 1) / N_per
             charges_list.append(q)
             dipoles_list.append(rng.standard_normal((N_per, 3)) * 0.4)
         charges = torch.from_numpy(np.concatenate(charges_list)).to(td, torch.float64)
@@ -891,12 +930,62 @@ class TestEnergyCorrections:
         )
         assert per_sys.shape == (B,)
 
-        # Each system independently: per-system Path A oracle.
+        # Each system independently: self plus the positive background
+        # magnitude that the composite subtracts.
+        c_bg = (1.0 / 5.526349406e-3) / (8.0 * alpha**2)
         for b in range(B):
             mask = batch_idx == b
             sf_b = _path_a_pack_source_feats(charges[mask], dipoles[mask])
-            expected_b = _multipole_ewald_self_energy_per_atom(sf_b, sigma, alpha).sum()
+            q_b = charges[mask].sum()
+            expected_b = (
+                _multipole_ewald_self_energy_per_atom(sf_b, sigma, alpha).sum()
+                + c_bg * q_b.square() / volume[b]
+            )
             torch.testing.assert_close(per_sys[b], expected_b, rtol=1e-15, atol=1e-15)
+
+    def test_compiled_batched_system_inference_warns(self):
+        """Compiled correction fallbacks warn and explicit counts remain silent."""
+        td = (
+            torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        )
+        charges = torch.tensor([0.4, -0.1, 0.2, -0.3], dtype=torch.float64, device=td)
+        batch_idx = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=td)
+        volume = torch.tensor([500.0, 600.0], dtype=torch.float64, device=td)
+        common = {
+            "dipoles": None,
+            "sigma": 1.0,
+            "alpha": 0.4,
+            "volume": volume,
+            "batch_idx": batch_idx,
+        }
+
+        eager = multipole_pme_energy_corrections(charges, **common)
+        eager_per_atom = multipole_pme_energy_corrections_per_atom(
+            charges, None, 1.0, 0.4, volume, batch_idx=batch_idx
+        )
+        compiled = torch.compile(multipole_pme_energy_corrections)
+        with pytest.warns(FutureWarning, match="n_systems"):
+            inferred = compiled(charges, **common)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            explicit = compiled(charges, n_systems=2, **common)
+
+        torch.testing.assert_close(inferred, eager)
+        torch.testing.assert_close(explicit, eager)
+
+        compiled_per_atom = torch.compile(multipole_pme_energy_corrections_per_atom)
+        with pytest.warns(FutureWarning, match="n_systems"):
+            inferred_per_atom = compiled_per_atom(
+                charges, None, 1.0, 0.4, volume, batch_idx=batch_idx
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            explicit_per_atom = compiled_per_atom(
+                charges, None, 1.0, 0.4, volume, batch_idx=batch_idx, n_systems=2
+            )
+
+        torch.testing.assert_close(inferred_per_atom, eager_per_atom)
+        torch.testing.assert_close(explicit_per_atom, eager_per_atom)
 
 
 class TestEnergyCorrectionsPerAtom:
@@ -966,36 +1055,109 @@ class TestEnergyCorrectionsPerAtom:
         )
         torch.testing.assert_close(_reduce(per_atom), reduced, rtol=1e-13, atol=1e-13)
 
-        # Gradient: grad(Σ per-atom, charges) == grad(reduced, charges).
+        # Gradient and charge-volume HVP: the pure-Torch per-atom path must
+        # match the reduced Warp correction op.
         q1 = charges.clone().requires_grad_(True)
-        g_pa = torch.autograd.grad(
+        v1 = volume.clone().requires_grad_(True)
+        g_pa, gv_pa = torch.autograd.grad(
             _reduce(
                 multipole_pme_energy_corrections_per_atom(
                     q1,
                     dipoles,
                     sigma,
                     alpha,
-                    volume,
+                    v1,
                     batch_idx=batch_idx,
                     quadrupoles=quadrupoles,
                 )
             ).sum(),
-            q1,
-        )[0]
+            (q1, v1),
+            create_graph=True,
+        )
         q2 = charges.clone().requires_grad_(True)
-        g_red = torch.autograd.grad(
+        v2 = volume.clone().requires_grad_(True)
+        g_red, gv_red = torch.autograd.grad(
             multipole_pme_energy_corrections(
                 q2,
                 dipoles,
                 sigma=sigma,
                 alpha=alpha,
-                volume=volume,
+                volume=v2,
                 batch_idx=batch_idx,
                 quadrupoles=quadrupoles,
             ).sum(),
-            q2,
-        )[0]
+            (q2, v2),
+            create_graph=True,
+        )
         torch.testing.assert_close(g_pa, g_red, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(gv_pa, gv_red, rtol=1e-12, atol=1e-12)
+
+        direction_q = torch.linspace(0.1, 0.8, N, dtype=torch.float64, device=td)
+        direction_v = torch.ones_like(v1) * 0.2
+        h_pa = torch.autograd.grad(
+            (g_pa * direction_q).sum() + (gv_pa * direction_v).sum(),
+            (q1, v1),
+        )
+        h_red = torch.autograd.grad(
+            (g_red * direction_q).sum() + (gv_red * direction_v).sum(),
+            (q2, v2),
+        )
+        torch.testing.assert_close(h_pa[0], h_red[0], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(h_pa[1], h_red[1], rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize("batched", [False, True])
+    def test_total_charge_override_serves_a_shard(self, batched):
+        """A shard's background uses the supplied global ``Q``, not its own sum."""
+        td = (
+            torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        )
+        rng = np.random.default_rng(0xB6 + int(batched))
+        sigma, alpha = 0.9, 0.37
+        if batched:
+            batch_idx = torch.tensor(
+                [0, 0, 0, 0, 1, 1, 1, 2, 2, 2], dtype=torch.int32, device=td
+            )
+            volume = torch.tensor([700.0, 800.0, 900.0], dtype=torch.float64, device=td)
+        else:
+            batch_idx = None
+            volume = torch.tensor(729.0, dtype=torch.float64, device=td)
+        N = 10 if batched else 8
+        charges = torch.from_numpy(rng.uniform(-1.0, 1.0, N)).to(td, torch.float64)
+
+        def _total(q):
+            if batch_idx is None:
+                return q.sum().reshape(1)
+            return torch.zeros(3, dtype=torch.float64, device=td).scatter_add(
+                0, batch_idx.long(), q
+            )
+
+        full = multipole_pme_energy_corrections_per_atom(
+            charges, None, sigma, alpha, volume, batch_idx=batch_idx, n_systems=3
+        )
+        explicit = multipole_pme_energy_corrections_per_atom(
+            charges,
+            None,
+            sigma,
+            alpha,
+            volume,
+            batch_idx=batch_idx,
+            n_systems=3,
+            total_charge=_total(charges),
+        )
+        torch.testing.assert_close(explicit, full, rtol=1e-14, atol=1e-14)
+
+        keep = torch.arange(N, device=td) % 2 == 0
+        shard = multipole_pme_energy_corrections_per_atom(
+            charges[keep],
+            None,
+            sigma,
+            alpha,
+            volume,
+            batch_idx=None if batch_idx is None else batch_idx[keep],
+            n_systems=3,
+            total_charge=_total(charges),
+        )
+        torch.testing.assert_close(shard, full[keep], rtol=1e-14, atol=1e-14)
 
 
 class TestReciprocalSpace:
@@ -1104,6 +1266,41 @@ class TestReciprocalSpace:
         )
         target = self._path_a_oracle(
             positions, charges, dipoles, cell, sigma, alpha, k_cutoff=12.0
+        )
+        torch.testing.assert_close(ours.sum(), target, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("shear", [0.2, 0.4])
+    @pytest.mark.parametrize("with_dipoles", [False, True])
+    def test_triclinic_cell_matches_path_a(self, shear, with_dipoles):
+        """A sheared (non-symmetric) cell matches Path A.
+
+        The k-grid must use ``inv(cell)`` for row-stored lattice vectors; its
+        transpose coincides with it only for symmetric cells, so orthorhombic
+        cells cannot catch the difference.
+        """
+        if not torch.cuda.is_available():
+            pytest.skip("Path A reference uses Warp launchers (GPU-only)")
+        _, positions, charges, dipoles, cell = self._setup_neutral_system(
+            N=8, L=10.0, seed=0xBEEF
+        )
+        if not with_dipoles:
+            dipoles = torch.zeros_like(dipoles)
+        cell = cell.reshape(3, 3)
+        sheared = cell.clone()
+        sheared[1, 0] += shear * 10.0
+        positions = positions @ torch.linalg.inv(cell) @ sheared
+
+        ours = multipole_pme_reciprocal_space(
+            positions,
+            pack_multipole_moments(charges, dipoles),
+            sheared,
+            sigma=1.0,
+            alpha=0.5,
+            mesh_dimensions=(60, 60, 60),
+            spline_order=6,
+        )
+        target = self._path_a_oracle(
+            positions, charges, dipoles, sheared, 1.0, 0.5, k_cutoff=12.0
         )
         torch.testing.assert_close(ours.sum(), target, rtol=1e-4, atol=1e-4)
 
@@ -1228,14 +1425,21 @@ def _o_n2_csr_neighbors(
 class TestParticleMeshEwald:
     """Top-level composite parity vs ``multipole_ewald_summation``.
 
-    The composite returns ``E_real + E_recip - E_self - E_bg``; Path A
-    omits the background (its reciprocal sum zeroes ``k=0``). For neutral
-    systems the background vanishes and the two agree to the
-    spline-truncation floor.
+    Both routes return ``E_real + E_recip - E_self - E_bg`` and use the
+    zero-mode/direct-space convention. They agree to the spline-truncation
+    floor, including for non-neutral systems.
     """
 
-    def _setup(self, N: int, L: float, seed: int, sigma: float, alpha: float):
-        """Build a neutral random system + matching CSR neighbor list."""
+    def _setup(
+        self,
+        N: int,
+        L: float,
+        seed: int,
+        sigma: float,
+        alpha: float,
+        total_charge: float = 0.0,
+    ):
+        """Build a random system with the requested total charge and CSR list."""
         td = (
             torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         )
@@ -1243,6 +1447,7 @@ class TestParticleMeshEwald:
         positions_np = rng.uniform(0.5, L - 0.5, size=(N, 3))
         charges_np = rng.uniform(-1.0, 1.0, N)
         charges_np -= charges_np.mean()
+        charges_np += total_charge / N
         dipoles_np = rng.standard_normal((N, 3)) * 0.4
         cell_np = np.eye(3) * L
 
@@ -1271,17 +1476,272 @@ class TestParticleMeshEwald:
             k_cutoff,
         )
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_current_stream_consumes_event_gated_input(self, torch_stream_runner):
+        """The public PME result feeds Torch work on the caller's CUDA stream."""
+        setup = self._setup(N=4, L=8.0, seed=0xCAFE, sigma=1.0, alpha=0.5)
+        _, ref_positions, charges, dipoles, cell, idx_j, nptr, shifts, _ = setup
+        positions = torch.empty_like(ref_positions)
+        source_features = pack_charges_dipoles(charges, dipoles)
+        _, snapshot, expected = torch_stream_runner(
+            ref_positions,
+            positions,
+            lambda value: multipole_particle_mesh_ewald(
+                value,
+                source_features,
+                cell,
+                idx_j,
+                nptr,
+                shifts,
+                sigma=1.0,
+                alpha=0.5,
+                mesh_dimensions=(16, 16, 16),
+                spline_order=4,
+            ),
+        )
+        torch.testing.assert_close(snapshot, expected)
+
+    @pytest.mark.parametrize("method", ["pme", "ewald"])
+    def test_explicit_total_charge_matches_default(self, method):
+        """A supplied global ``Q`` reproduces the default on a non-neutral system."""
+        sigma, alpha = 1.0, 0.5
+        td, positions, charges, dipoles, cell, idx_j, nptr, sh, kcut = self._setup(
+            N=6, L=9.0, seed=0x70C, sigma=sigma, alpha=alpha, total_charge=1.5
+        )
+        sf = pack_charges_dipoles(charges, dipoles)
+        total = charges.sum().reshape(1)
+        if method == "pme":
+            op, extra = (
+                multipole_particle_mesh_ewald,
+                {
+                    "mesh_dimensions": (24, 24, 24),
+                    "spline_order": 5,
+                },
+            )
+        else:
+            op, extra = multipole_ewald_summation, {"k_cutoff": kcut}
+        args = (positions, sf, cell, idx_j, nptr, sh)
+        base = op(*args, sigma=sigma, alpha=alpha, **extra)
+        with_q = op(*args, sigma=sigma, alpha=alpha, total_charge=total, **extra)
+        torch.testing.assert_close(with_q, base, rtol=1e-13, atol=1e-13)
+
+        # The background term must actually follow the supplied value.
+        shifted = op(*args, sigma=sigma, alpha=alpha, total_charge=total + 1.0, **extra)
+        assert not torch.allclose(shifted, base)
+
+    @staticmethod
+    def _assert_partial_grads_match_full(
+        energy, positions, moments, cell, *, pass_total_charge, tol=1e-12
+    ):
+        """Two owned-row holders match the whole system in energy and gradients.
+
+        ``energy(positions, moments, cell, **kwargs)`` returns per-atom
+        energies. The peer partial stays on the autograd graph, as a
+        ``torch.distributed.nn.functional.all_reduce`` would leave it, and
+        each holder sums only the rows it owns.
+        """
+        n = positions.shape[0]
+        own0 = (torch.arange(n, device=positions.device) < 3).to(positions.dtype)
+        owners = [own0, 1.0 - own0]
+
+        def leaves():
+            return tuple(
+                t.detach().clone().requires_grad_() for t in (positions, moments, cell)
+            )
+
+        p, m, c = leaves()
+        full = energy(p, m, c).sum()
+        full_grads = torch.autograd.grad(full, (p, m, c))
+
+        p, m, c = leaves()
+        meshes = []
+        for w in owners:
+            energy(
+                p,
+                m,
+                c,
+                source_weights=w,
+                reduce_partial=lambda mesh: meshes.append(mesh) or mesh,
+            )
+        total = sum((m[:, 0] * w).sum() for w in owners).reshape(1)
+        extra = {"total_charge": total} if pass_total_charge else {}
+        partial = 0.0
+        for rank, w in enumerate(owners):
+            peer = meshes[1 - rank]
+            e = energy(
+                p,
+                m,
+                c,
+                source_weights=w,
+                reduce_partial=lambda mesh, peer=peer: mesh + peer,
+                **extra,
+            )
+            partial = partial + (e * w).sum()
+        partial_grads = torch.autograd.grad(partial, (p, m, c))
+
+        torch.testing.assert_close(partial, full, rtol=1e-12, atol=1e-12)
+        for name, got, ref in zip(
+            ("positions", "moments", "cell"), partial_grads, full_grads
+        ):
+            assert ref.abs().max() > 0, name
+            torch.testing.assert_close(got, ref, rtol=tol, atol=tol, msg=name)
+
+    @pytest.mark.parametrize("with_dipoles", [False, True])
+    def test_partial_mesh_reduction_matches_full(self, with_dipoles):
+        """Two weighted partial spreads, summed, reproduce the full reciprocal energy."""
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, dipoles, cell, _, _, _, _ = self._setup(
+            N=6, L=9.0, seed=0x5EED, sigma=sigma, alpha=alpha, total_charge=1.5
+        )
+        moments = pack_charges_dipoles(charges, dipoles if with_dipoles else None)
+        batch_idx = torch.zeros(6, dtype=torch.int32, device=positions.device)
+        common = {
+            "sigma": sigma,
+            "alpha": alpha,
+            "mesh_dimensions": (24, 24, 24),
+            "spline_order": 5,
+            "batch_idx": batch_idx,
+        }
+        self._assert_partial_grads_match_full(
+            lambda p, m, c, **kw: multipole_pme_reciprocal_space(
+                p, m, c, **common, **kw
+            ),
+            positions,
+            moments,
+            cell.unsqueeze(0),
+            pass_total_charge=True,
+        )
+
+    @pytest.mark.parametrize("l_max", [0, 1, 2])
+    def test_partial_structure_factor_matches_full(self, l_max):
+        """Two weighted partial structure factors, summed, match the full Ewald sum."""
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, dipoles, cell, _, _, _, kcut = self._setup(
+            N=6, L=9.0, seed=0xE11, sigma=sigma, alpha=alpha, total_charge=1.5
+        )
+        n = positions.shape[0]
+        g = torch.Generator(device="cpu").manual_seed(5)
+        quad = 0.1 * torch.randn(n, 3, 3, generator=g, dtype=torch.float64)
+        quad = (0.5 * (quad + quad.mT)).to(positions.device)
+        moments = pack_charges_dipoles(charges, dipoles if l_max >= 1 else None)
+        if l_max == 2:
+            moments = torch.cat([moments, cartesian_quadrupole_to_e3nn(quad)], dim=-1)
+        batch_idx = torch.zeros(n, dtype=torch.int32, device=positions.device)
+        common = {
+            "sigma": sigma,
+            "alpha": alpha,
+            "k_cutoff": kcut,
+            "batch_idx": batch_idx,
+        }
+        self._assert_partial_grads_match_full(
+            lambda p, m, c, **kw: multipole_reciprocal_space_energy(
+                p, m, c, **common, **kw
+            ),
+            positions,
+            moments,
+            cell.unsqueeze(0),
+            pass_total_charge=False,
+        )
+
+    @pytest.mark.parametrize("l_max", [0, 1, 2])
+    def test_ewald_summation_partial_matches_full(self, l_max):
+        """The partial-source arguments reach every batched branch of the summation."""
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, dipoles, cell, idx_j, nptr, sh, kcut = self._setup(
+            N=6, L=9.0, seed=0xE12, sigma=sigma, alpha=alpha, total_charge=1.5
+        )
+        n = positions.shape[0]
+        g = torch.Generator(device="cpu").manual_seed(6)
+        quad = 0.1 * torch.randn(n, 3, 3, generator=g, dtype=torch.float64)
+        quad = (0.5 * (quad + quad.mT)).to(positions.device)
+        moments = pack_charges_dipoles(charges, dipoles if l_max >= 1 else None)
+        if l_max == 2:
+            moments = torch.cat([moments, cartesian_quadrupole_to_e3nn(quad)], dim=-1)
+        batch_idx = torch.zeros(n, dtype=torch.int32, device=positions.device)
+        common = {
+            "sigma": sigma,
+            "alpha": alpha,
+            "k_cutoff": kcut,
+            "batch_idx": batch_idx,
+        }
+        self._assert_partial_grads_match_full(
+            lambda p, m, c, **kw: multipole_ewald_summation(
+                p, m, c, idx_j, nptr, sh, **common, **kw
+            ),
+            positions,
+            moments,
+            cell.unsqueeze(0),
+            pass_total_charge=True,
+        )
+
+    def test_ewald_partial_arguments_need_the_batched_path(self):
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, _, cell, idx_j, nptr, sh, kcut = self._setup(
+            N=6, L=9.0, seed=0xE11, sigma=sigma, alpha=alpha
+        )
+        with pytest.raises(ValueError, match="batched path"):
+            multipole_ewald_summation(
+                positions,
+                pack_charges_dipoles(charges, None),
+                cell,
+                idx_j,
+                nptr,
+                sh,
+                sigma=sigma,
+                alpha=alpha,
+                k_cutoff=kcut,
+                reduce_partial=lambda rho: rho,
+            )
+
+    def test_partial_arguments_need_the_batched_path(self):
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, _, cell, _, _, _, _ = self._setup(
+            N=6, L=9.0, seed=0x5EED, sigma=sigma, alpha=alpha
+        )
+        with pytest.raises(ValueError, match="batched path"):
+            multipole_pme_reciprocal_space(
+                positions,
+                pack_charges_dipoles(charges, None),
+                cell,
+                sigma=sigma,
+                alpha=alpha,
+                mesh_dimensions=(16, 16, 16),
+                source_weights=torch.ones_like(charges),
+            )
+
+    @pytest.mark.parametrize("name", ["source_weights", "reduce_partial"])
+    def test_total_energy_partial_arguments_need_the_batched_path(self, name):
+        """The single-system total energy rejects the partial-system arguments."""
+        sigma, alpha = 1.0, 0.5
+        _, positions, charges, _, cell, idx_j, nptr, sh, _ = self._setup(
+            N=6, L=9.0, seed=0x5EED, sigma=sigma, alpha=alpha
+        )
+        value = torch.ones_like(charges) if name == "source_weights" else (lambda m: m)
+        with pytest.raises(ValueError, match="batched path"):
+            multipole_particle_mesh_ewald(
+                positions,
+                pack_charges_dipoles(charges, None),
+                cell,
+                idx_j,
+                nptr,
+                sh,
+                sigma=sigma,
+                alpha=alpha,
+                mesh_dimensions=(16, 16, 16),
+                **{name: value},
+            )
+
     @pytest.mark.parametrize("alpha", [0.4, 0.6])
     @pytest.mark.parametrize("sigma", [0.8, 1.0, 1.2])
     @pytest.mark.parametrize("spline_order", [4, 5, 6])
     def test_charges_only_matches_path_a(self, sigma, alpha, spline_order):
-        """l_max=0 parity: Path A vs PME on a neutral random system."""
+        """l_max=0 parity: Ewald vs PME on a charged random system."""
         if not torch.cuda.is_available():
             pytest.skip("Path A reference uses Warp launchers (GPU-only)")
         N = 8
         L = 10.0
         _, positions, charges, _, cell, idx_j, nptr, sh, kcut = self._setup(
-            N=N, L=L, seed=0xABCD, sigma=sigma, alpha=alpha
+            N=N, L=L, seed=0xABCD, sigma=sigma, alpha=alpha, total_charge=1.5
         )
         sf = pack_charges_dipoles(charges, None)
 
@@ -1320,7 +1780,7 @@ class TestParticleMeshEwald:
         N = 8
         L = 10.0
         _, positions, charges, dipoles, cell, idx_j, nptr, sh, kcut = self._setup(
-            N=N, L=L, seed=0xBEEF, sigma=sigma, alpha=alpha
+            N=N, L=L, seed=0xBEEF, sigma=sigma, alpha=alpha, total_charge=-1.5
         )
         sf = pack_charges_dipoles(charges, dipoles)
 
@@ -1877,6 +2337,7 @@ class TestBatchedParticleMeshEwald:
             p = rng.uniform(0.5, L - 0.5, (size, 3))
             q = rng.uniform(-1, 1, size)
             q -= q.mean()
+            q += 0.25 / size
             d = rng.standard_normal((size, 3)) * 0.4
             systems.append((p, q, d))
 
@@ -2645,7 +3106,7 @@ def _small_quadrupole_fixture(device: str = "cuda:0"):
         dtype=dtype,
         device=device,
     )
-    charges = torch.tensor([1.0, -1.0, 0.5, -0.5], dtype=dtype, device=device)
+    charges = torch.tensor([1.0, -1.0, 0.5, -0.3], dtype=dtype, device=device)
     dipoles = torch.tensor(
         [[0.1, 0.2, 0.3], [-0.2, 0.1, -0.1], [0.05, 0.05, 0.05], [0.3, -0.2, 0.1]],
         dtype=dtype,
@@ -3184,3 +3645,185 @@ class TestPMEStressLoss:
         ana = (gp * v).sum().item()
         rel = abs(ana - fd) / (abs(fd) + 1e-12)
         assert rel < 1e-5, f"lmax={lmax}: batched stress-loss FD rel={rel:.2e}"
+
+
+class TestMultipolePMESymbolicBatch:
+    """Symbolic tracing coverage for batched multipole reciprocal PME."""
+
+    @staticmethod
+    def _inputs(batch_size: int, lmax: int = 0, precomputed: bool = False):
+        device = torch.device("cuda:0")
+        dtype = torch.float64
+        mesh = (4, 5, 6)
+        n_atoms = batch_size * 2
+        positions = torch.arange(n_atoms * 3, dtype=dtype, device=device).reshape(
+            n_atoms, 3
+        )
+        positions = positions.mul(0.01).add(0.1)
+        n_moments = 1 if lmax == 0 else 9
+        moments = torch.arange(n_atoms * n_moments, dtype=dtype, device=device)
+        moments = moments.reshape(n_atoms, n_moments).mul(0.01)
+        cell = torch.eye(3, dtype=dtype, device=device).expand(batch_size, -1, -1)
+        cell = cell.clone().mul_(5.0)
+        batch_idx = torch.arange(batch_size, dtype=torch.int32, device=device)
+        batch_idx = batch_idx.repeat_interleave(2)
+        k_squared = None
+        if precomputed:
+            k_squared = torch.ones(
+                (batch_size, mesh[0], mesh[1], mesh[2] // 2 + 1),
+                dtype=dtype,
+                device=device,
+            )
+        return positions, moments, cell, batch_idx, k_squared, mesh
+
+    @staticmethod
+    def _trace(positions, moments, cell, batch_idx, mesh, k_squared=None):
+        def reciprocal(pos, mm, cells, bidx, *k_squared_arg):
+            precomputed_k_squared = k_squared_arg[0] if k_squared_arg else None
+            return multipole_pme_reciprocal_space(
+                pos,
+                mm,
+                cells,
+                sigma=0.7,
+                alpha=0.4,
+                mesh_dimensions=mesh,
+                batch_idx=bidx,
+                k_squared=precomputed_k_squared,
+            )
+
+        args = (positions, moments, cell, batch_idx)
+        if k_squared is not None:
+            args += (k_squared,)
+        return make_fx(reciprocal, tracing_mode="symbolic")(*args)
+
+    def test_generated_k_squared_graph_is_batch_size_independent(self):
+        """The generated-grid graph contains no concrete batch-size literal."""
+        if not torch.cuda.is_available():
+            pytest.skip("multipole PME symbolic tracing uses CUDA tensors")
+        inputs2 = self._inputs(2)
+        inputs5 = self._inputs(5)
+        graph2 = self._trace(*inputs2[:4], inputs2[5])
+        graph5 = self._trace(*inputs5[:4], inputs5[5])
+        assert graph2.code == graph5.code
+
+        replay5 = graph2(*inputs5[:4])
+        eager5 = multipole_pme_reciprocal_space(
+            *inputs5[:3],
+            sigma=0.7,
+            alpha=0.4,
+            mesh_dimensions=inputs5[5],
+            batch_idx=inputs5[3],
+        )
+        torch.testing.assert_close(replay5, eager5)
+
+    def test_precomputed_k_squared_lmax2_graph_traces(self):
+        """The cached grid and quadrupole route remain traceable together."""
+        if not torch.cuda.is_available():
+            pytest.skip("multipole PME symbolic tracing uses CUDA tensors")
+        positions, moments, cell, batch_idx, k_squared, mesh = self._inputs(
+            2, lmax=2, precomputed=True
+        )
+        graph = self._trace(positions, moments, cell, batch_idx, mesh, k_squared)
+        assert "multipole_pme_k_squared_batch" not in graph.code
+
+    def test_batched_k_squared_cell_gradient_and_hvp_match_single_system(self):
+        """Batched grid values, cell gradients, and HVPs match single-system ops."""
+        if not torch.cuda.is_available():
+            pytest.skip("multipole PME k-grid kernels require CUDA")
+        device = torch.device("cuda:0")
+        dtype = torch.float64
+        mesh = (4, 5, 6)
+        cells0 = torch.tensor(
+            [
+                [[3.1, 0.2, 0.0], [0.1, 2.8, 0.3], [0.0, 0.1, 3.4]],
+                [[2.7, 0.1, 0.2], [0.2, 3.3, 0.1], [0.1, 0.0, 2.9]],
+            ],
+            dtype=dtype,
+            device=device,
+        )
+        weights = torch.linspace(
+            -0.7,
+            0.9,
+            2 * mesh[0] * mesh[1] * (mesh[2] // 2 + 1),
+            dtype=dtype,
+            device=device,
+        ).reshape(2, mesh[0], mesh[1], mesh[2] // 2 + 1)
+        direction = torch.linspace(
+            -0.4, 0.6, cells0.numel(), dtype=dtype, device=device
+        ).reshape_as(cells0)
+
+        cells = cells0.clone().requires_grad_(True)
+        grid = _build_batch_pme_k_grids(cells, mesh, dtype)
+        value = (grid * weights).sum()
+        gradient = torch.autograd.grad(value, cells, create_graph=True)[0]
+        hvp = torch.autograd.grad((gradient * direction).sum(), cells)[0]
+
+        reference_cells = cells0.clone().requires_grad_(True)
+        reference_grid = torch.stack(
+            [_build_pme_k_grids(cell, mesh, dtype) for cell in reference_cells]
+        )
+        reference_value = (reference_grid * weights).sum()
+        reference_gradient = torch.autograd.grad(
+            reference_value, reference_cells, create_graph=True
+        )[0]
+        reference_hvp = torch.autograd.grad(
+            (reference_gradient * direction).sum(), reference_cells
+        )[0]
+
+        torch.testing.assert_close(value, reference_value, rtol=1e-13, atol=1e-13)
+        torch.testing.assert_close(gradient, reference_gradient, rtol=1e-11, atol=1e-11)
+        torch.testing.assert_close(hvp, reference_hvp, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestCompiledReciprocalGradients:
+    """``torch.compile`` (Inductor) gradients of the batched reciprocal half
+    match eager.
+
+    Regression: Inductor dropped the Hermitian RFFT interior-frequency
+    weighting (``slice * 2`` scatter) ahead of the opaque convolve backward, so
+    position and cell gradients were wrong for ``l_max >= 1``. Each case
+    compiles twice because the miscompile depended on how many graphs had
+    already been lowered in the process.
+    """
+
+    @staticmethod
+    def _grads(fn, positions, moments, cell, batch_idx, **kw):
+        pos = positions.detach().clone().requires_grad_(True)
+        cel = cell.detach().clone().requires_grad_(True)
+        energy = fn(pos, moments, cel, batch_idx=batch_idx, **kw)
+        return torch.autograd.grad(energy.sum(), [pos, cel])
+
+    @pytest.mark.parametrize("lmax", [0, 1, 2])
+    def test_compiled_grads_match_eager(self, lmax, monkeypatch):
+        # A cached artifact from an earlier build must not mask the result.
+        monkeypatch.setattr(torch._inductor.config, "fx_graph_cache", False)
+        monkeypatch.setattr(torch._functorch.config, "enable_autograd_cache", False)
+        device, dtype = torch.device("cuda:0"), torch.float64
+        gen = torch.Generator(device=device).manual_seed(7)
+        n_sys, n_per = 2, 24
+        n = n_sys * n_per
+        L = 9.0
+        cell = (torch.eye(3, dtype=dtype, device=device) * L).repeat(n_sys, 1, 1)
+        positions = L * torch.rand(n, 3, generator=gen, dtype=dtype, device=device)
+        moments = 0.5 * torch.randn(
+            n, (lmax + 1) ** 2, generator=gen, dtype=dtype, device=device
+        )
+        batch_idx = torch.arange(n_sys, dtype=torch.int32, device=device)
+        batch_idx = batch_idx.repeat_interleave(n_per)
+        kw = {
+            "sigma": 0.8,
+            "alpha": 0.6,
+            "mesh_dimensions": (24, 24, 24),
+            "spline_order": 6,
+        }
+
+        ref = self._grads(
+            multipole_pme_reciprocal_space, positions, moments, cell, batch_idx, **kw
+        )
+        for _ in range(2):
+            torch._dynamo.reset()
+            compiled = torch.compile(multipole_pme_reciprocal_space, fullgraph=True)
+            out = self._grads(compiled, positions, moments, cell, batch_idx, **kw)
+            for got, want in zip(out, ref, strict=True):
+                torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-9)

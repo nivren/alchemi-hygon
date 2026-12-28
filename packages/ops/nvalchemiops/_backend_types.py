@@ -1,6 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Dependency-free value objects shared by registry metadata modules."""
 
 from __future__ import annotations
@@ -33,7 +44,7 @@ class Implementation:
     evidence: str = ""
     default_strategy: bool = False
     # Explicit family defaults and evidence-based auto admission are separate.
-    auto_enabled: bool = True
+    auto_enabled: bool = False
 
     def supports(
         self,
@@ -49,7 +60,9 @@ class Implementation:
             and (dtype is None or dtype in self.dtypes)
             and gradient_order <= self.max_gradient_order
             and features.issubset(self.features)
-            and not any(excluded.issubset(features) for excluded in self.excluded_feature_sets)
+            and not any(
+                excluded.issubset(features) for excluded in self.excluded_feature_sets
+            )
         )
 
     @property

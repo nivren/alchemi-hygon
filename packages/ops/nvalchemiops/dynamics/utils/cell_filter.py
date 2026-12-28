@@ -28,7 +28,7 @@ The approach follows the "filter" pattern:
 
 Key features:
 - Cell alignment to lower-triangular form for stability
-- 6-DOF cell representation (lower-triangular: a, b*cos(gamma), b*sin(gamma), c1, c2, c3)
+- 6-DOF cell representation (lower-triangular: a, b*cos(gamma), c1, b*sin(gamma), c2, c3)
 - Stress-to-cell-force conversion with proper volume scaling
 - batch_idx/atom_ptr extension for batched systems
 
@@ -91,15 +91,16 @@ def _align_cell_kernel(
             c_1 & c_2 & c_3
         \end{pmatrix}
 
-    where a, b, c are lattice vector lengths and :math:`\gamma` is the angle between a and b.
+    where the lattice vectors are rows of H and Cartesian row positions satisfy r = s @ H. Here a, b, c are lattice vector lengths and gamma is the angle between a and b.
 
-    This representation:
+    This representation stores lattice vectors as rows and keeps the six cell parameters.
+    It:
     - Reduces rotational ambiguity (improves optimization stability)
     - Has 6 independent parameters instead of 9
     - Is the standard form expected by many MD codes
 
     The transformation matrix is computed such that:
-        new_positions = old_positions @ transform
+        r_new = transform @ r_old for position columns
 
     Parameters
     ----------
@@ -117,7 +118,7 @@ def _align_cell_kernel(
     -----
     - Adapted from alchemistudio2 implementation.
     - Handles negative volume cells by flipping sign.
-    - After this kernel, positions should be updated: pos = pos @ transform
+    - After this kernel, update position columns with pos = transform @ pos
     """
     tid = wp.tid()
 
@@ -155,7 +156,7 @@ def _align_cell_kernel(
     c2 = (c * (cos_alpha - cos_beta * cos_gamma)) / sin_gamma
     c3 = wp.sqrt(wp.max(_zero, c * c - c1 * c1 - c2 * c2))
 
-    # Construct aligned cell (lower triangular)
+    # Construct aligned cell (lower-triangular)
     cell_r = type(_cell)(
         a,
         _zero,
@@ -168,10 +169,9 @@ def _align_cell_kernel(
         c3,
     )
 
-    # UBF-010: preserve original H in the transform even for left-handed
-    # inputs. Using the sign-flipped _cell negates fractional coordinates.
+    # Compute transformation matrix: r = cell_r_inv @ original_cell
     cell_r_inv = wp.inverse(cell_r)
-    r = cell_r_inv * cell[tid]
+    r = cell_r_inv * _cell
 
     # Store results
     cell[tid] = cell_r
@@ -333,7 +333,7 @@ def _unpack_positions_kernel(
         v1 = extended[num_atoms]  # [a, b*cos(γ), c1]
         v2 = extended[num_atoms + 1]  # [b*sin(γ), c2, c3]
 
-        # Upper triangular cell:
+        # Lower-triangular cell:
         # [a,       0,    0   ]
         # [b*cos(γ), b*sin(γ), 0   ]
         # [c1,      c2,   c3  ]
@@ -696,32 +696,35 @@ def _stress_to_cell_force_kernel(
 ):
     r"""Convert stress tensor to cell force for optimization.
 
-    The cell "force" is computed as:
+    With cell lattice vectors stored as rows, the cell "force" is computed as:
 
     .. math::
 
         \mathbf{F}_{\text{cell}} = -V \cdot (\mathbf{H}^{-1})^T \cdot \boldsymbol{\sigma}
 
-    where V is cell volume, :math:`\sigma` is the stress tensor, and H is the cell matrix.
-
-    For lower-triangular cells, this simplifies since H^{-1} is also lower-triangular.
+    where V is cell volume, :math:`\sigma` is tensile-positive stress, and H
+    stores lattice vectors as rows. In the aligned mode, H is lower-triangular
+    and positions follow :math:`r=sH`.
 
     Parameters
     ----------
     stress : wp.array, shape (B,), dtype=wp.mat33*
         Stress tensor in tension-positive (negative for compression)
         convention, in energy/volume units.  For zero-pressure relaxation
-        this is typically ``-virial / V`` for the potential virial returned by the LJ kernel.  For finite external pressure use
-        ``sigma + P_ext * I``.
+        this is typically ``virial / V`` where virial = :math:`-\sum_i \mathbf{r}_i \otimes \mathbf{F}_i` from the
+        LJ kernel.  For finite external pressure use
+        ``P_ext − P_internal`` (see ``virial_to_stress``).
     cell : wp.array, shape (B,), dtype=wp.mat33*
-        Cell matrices (should be lower-triangular from align_cell).
+        Cell matrices with lattice vectors stored as rows. In aligned mode,
+        the matrices are lower-triangular from align_cell().
     volume : wp.array, shape (B,), dtype=wp.float*
         Cell volumes.
     cell_force : wp.array, shape (B,), dtype=wp.mat33*
         Output cell force matrices.
     keep_aligned : wp.bool
-        If True, zero out upper-triangular off-diagonal elements [0,1], [0,2], [1,2]
-        to prevent the cell from rotating away from lower-triangular form.
+        If True, zero out upper off-diagonal elements [0,1], [0,2], [1,2].
+        They are intentionally held fixed because they are outside the
+        lower-triangular six-parameter cell representation.
 
     Launch Grid
     -----------
@@ -748,8 +751,7 @@ def _stress_to_cell_force_kernel(
     # Compute H^{-1}
     H_inv = wp.inverse(H)
 
-    # CELL-STRESS-ROW / UBF-009: row lattices require -V H^-T @ S.
-    # Matches fork ops c4c3bb56b6c6; fixed-fractional energy-gradient oracle.
+    # For row positions r=s@H, F_cell = -dE/dH = -V * H_inv^T @ S.
     H_inv_T = wp.transpose(H_inv)
     Fc = type(S[0, 0])(-1.0) * V * wp.mul(H_inv_T, S)
 
@@ -789,7 +791,7 @@ def _fire2_coord_cell_max_displacement_kernel(
     The raw trial update is:
 
     ``cell_raw = H + factor * dt * Hdot``
-    ``r_raw = (cell_raw.T @ H^-T) @ r + factor * dt * v``
+    ``r_raw = transpose(H^-1 @ cell_raw) @ r + factor * dt * v``
 
     where ``factor`` is ``1`` downhill and ``-0.5`` uphill.  The per-system
     maximum is computed from the actual Cartesian atomic displacement
@@ -822,8 +824,7 @@ def _fire2_coord_cell_max_displacement_kernel(
     cell_old_inv = wp.inverse(cell_old)
     cell_step_raw = factor * local_dt * cell_velocities[sys]
     cell_raw = cell_old + cell_step_raw
-    # UBF-011 / fork c4c3bb5: H has row vectors, Warp positions are columns.
-    transform = wp.transpose(cell_raw) * wp.transpose(cell_old_inv)
+    transform = wp.transpose(cell_old_inv * cell_raw)
 
     position_old = positions[atom_idx]
     raw_displacement = (
@@ -878,8 +879,7 @@ def _fire2_coord_cell_apply_positions_kernel(
     cell_old_inv = wp.inverse(cell_old)
     cell_step_raw = factor * local_dt * cell_velocities[sys]
     cell_raw = cell_old + cell_step_raw
-    # UBF-011 / fork c4c3bb5: use the same row-cell map for cap and apply.
-    transform = wp.transpose(cell_raw) * wp.transpose(cell_old_inv)
+    transform = wp.transpose(cell_old_inv * cell_raw)
 
     inv = one
     mn = max_norm[sys]
@@ -1731,7 +1731,7 @@ def stress_to_cell_force(
     r"""
     Convert stress tensor to cell force for optimization.
 
-    Computes: F_cell = -V * (H^{-1})^T * sigma (row lattice vectors)
+    Computes: F_cell = -V * H^{-T} * sigma
 
     This is the "force" on the cell that, when minimized, leads to
     zero stress (pressure equilibration).
@@ -1740,19 +1740,18 @@ def stress_to_cell_force(
     ----------
     stress : wp.array(dtype=wp.mat33f or wp.mat33d)
         Stress tensor. Shape (B,).
-        Cartesian Cauchy stress: tensile-positive, in energy/volume units.
+        Convention: positive values indicate tension; negative values indicate compression.
     cell : wp.array(dtype=wp.mat33f or wp.mat33d)
-        Cell matrices. Shape (B,).
+        Cell matrices with lattice vectors stored as rows. Shape (B,).
     volume : wp.array
         Cell volumes. Shape (B,). Caller must pre-compute via
         ``compute_cell_volume``.
     cell_force : wp.array
         Output cell force matrices. Shape (B,). Caller must pre-allocate.
     keep_aligned : bool, default=True
-        If True, zero out upper-triangular off-diagonal elements [0,1], [0,2], [1,2]
-        of the cell force. This is **essential** to prevent the cell from rotating
-        away from the lower-triangular form established by `align_cell()`.
-        Only set to False if you know what you're doing.
+        If True, zero out upper off-diagonal elements [0,1], [0,2], [1,2]
+        of the cell force. These entries are intentionally held fixed because
+        they are outside the lower-triangular six-parameter cell representation.
     device : str, optional
         Warp device.
 
@@ -1763,8 +1762,8 @@ def stress_to_cell_force(
 
     Notes
     -----
-    The `keep_aligned=True` behavior zeros out forces on the upper off-diagonal
-    elements of the cell matrix:
+    The `keep_aligned=True` behavior intentionally zeros forces on the upper off-diagonal
+    elements of the lower-triangular row-cell matrix:
 
     .. code-block:: text
 

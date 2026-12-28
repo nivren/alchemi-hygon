@@ -13,31 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__version__ = "0.4.1"
+from importlib.util import find_spec
 
-from typing import Any
+__version__ = "0.6.0"
 
-
-def initialize_warp() -> Any:
-    """Load and initialize Warp for an explicitly selected Warp backend.
-
-    Importing :mod:`nvalchemiops` itself is backend-neutral.  NVIDIA-facing
-    subpackages call this function at their boundary, while Torch reference
-    code can be imported without installing or initializing Warp.
-    """
+# Missing Warp is valid for namespace imports. A broken installation must
+# still surface its original import/initialization error.
+if find_spec("warp") is not None:
     import warp as wp
 
-    if not getattr(wp, "_nvalchemiops_initialized", False):
-        wp.config.quiet = True
-        try:
-            wp.init()
-        except RuntimeError as exc:
-            raise RuntimeError(
-                "Failed to initialize warp, likely due to missing drivers and/or devices."
-                " Make sure you have the correct CUDA version, and that GPUs are available."
-            ) from exc
-        wp._nvalchemiops_initialized = True
-    return wp
-
-
-__all__ = ["__version__", "initialize_warp"]
+    wp.config.log_level = wp.LOG_WARNING
+    try:
+        wp.init()
+    except RuntimeError as e:
+        raise RuntimeError(
+            "Failed to initialize warp, likely due to missing drivers and/or devices."
+            " Make sure you have the correct CUDA version, and that GPUs are available."
+        ) from e

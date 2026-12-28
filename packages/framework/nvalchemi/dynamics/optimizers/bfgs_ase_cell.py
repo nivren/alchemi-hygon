@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """ASE UnitCellFilter variable-cell adapter for the shared dense BFGS Ops."""
 
 from __future__ import annotations
@@ -252,9 +264,9 @@ class ASECompatibleBFGSVariableCell(ASECompatibleBFGS):
             raise ValueError("UnitCell BFGS geometry, state and Filter must not alias")
         self._bound_batch = batch
 
-    def compute(self, batch: Batch) -> Any:
+    def compute(self, batch: Batch, active_graph_mask: torch.Tensor | None = None) -> Any:
         """Use existing model/Hooks dispatch and remember paired cell geometry."""
-        result = super().compute(batch)
+        result = super().compute(batch, active_graph_mask)
         self._checkpoint_cell = batch.cell.clone()
         return result
 

@@ -12,97 +12,99 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dynamics simulation framework for molecular systems.
-
-The package exports the locked upstream names through lazy attribute loading.
-Importing the namespace itself must remain Warp-free so Torch reference
-backends can be selected explicitly on systems where Warp is unavailable.
-Requesting a legacy dynamics class still imports its original module and thus
-retains the original optional dependency boundary.
-"""
+"""Dynamics simulation framework for molecular systems."""
 
 from __future__ import annotations
 
-from importlib import import_module
+from nvalchemi._optional import resolve_export
 
 _EXPORTS = {
-    "ASECompatibleBFGSVariableCell": (
-        "nvalchemi.dynamics.optimizers.bfgs_ase_cell",
-        "ASECompatibleBFGSVariableCell",
-    ),
-    "ASECompatibleBFGS": ("nvalchemi.dynamics.optimizers", "ASECompatibleBFGS"),
-    "BaseDynamics": ("nvalchemi.dynamics.base", "BaseDynamics"),
-    "ConvergenceHook": ("nvalchemi.dynamics.base", "ConvergenceHook"),
-    "DistributedPipeline": ("nvalchemi.dynamics.base", "DistributedPipeline"),
-    "DynamicsStage": ("nvalchemi.dynamics.base", "DynamicsStage"),
-    "FusedStage": ("nvalchemi.dynamics.base", "FusedStage"),
-    "Hook": ("nvalchemi.dynamics.base", "Hook"),
-    "DemoDynamics": ("nvalchemi.dynamics.demo", "DemoDynamics"),
-    "NPH": ("nvalchemi.dynamics.integrators", "NPH"),
-    "NPT": ("nvalchemi.dynamics.integrators", "NPT"),
-    "NVE": ("nvalchemi.dynamics.integrators", "NVE"),
-    "NVTLangevin": ("nvalchemi.dynamics.integrators", "NVTLangevin"),
-    "NVTNoseHoover": ("nvalchemi.dynamics.integrators", "NVTNoseHoover"),
-    "FIRE": ("nvalchemi.dynamics.optimizers", "FIRE"),
-    "FIRE2": ("nvalchemi.dynamics.optimizers", "FIRE2"),
-    "FIRE2VariableCell": ("nvalchemi.dynamics.optimizers", "FIRE2VariableCell"),
-    "FIREVariableCell": ("nvalchemi.dynamics.optimizers", "FIREVariableCell"),
-    "SizeAwareSampler": ("nvalchemi.dynamics.sampler", "SizeAwareSampler"),
-    "DataSink": ("nvalchemi.dynamics.sinks", "DataSink"),
-    "GPUBuffer": ("nvalchemi.dynamics.sinks", "GPUBuffer"),
-    "HostMemory": ("nvalchemi.dynamics.sinks", "HostMemory"),
-    "ZarrData": ("nvalchemi.dynamics.sinks", "ZarrData"),
-    "initialize_velocities": (
-        "nvalchemi.dynamics._ops.thermostat_utils",
-        "initialize_velocities",
-    ),
-}
-_MODULE_EXPORTS = {
+    "BaseDynamics": "nvalchemi.dynamics.base",
+    "ConvergenceHook": "nvalchemi.dynamics.base",
+    "DataSink": "nvalchemi.dynamics.sinks",
+    "DemoDynamics": "nvalchemi.dynamics.demo",
+    "DistributedPipeline": "nvalchemi.dynamics.base",
+    "DynamicsStage": "nvalchemi.dynamics.base",
+    "DynamicsStrategy": "nvalchemi.dynamics.strategy",
+    "ASECompatibleBFGS": "nvalchemi.dynamics.optimizers",
+    "ASECompatibleBFGSVariableCell": "nvalchemi.dynamics.optimizers",
+    "FIRE": "nvalchemi.dynamics.optimizers",
+    "FIRE2": "nvalchemi.dynamics.optimizers",
+    "FIRE2VariableCell": "nvalchemi.dynamics.optimizers",
+    "FIREVariableCell": "nvalchemi.dynamics.optimizers",
+    "FitPolicy": "nvalchemi.dynamics.structure_sampler",
+    "FusedStage": "nvalchemi.dynamics.base",
+    "GPUBuffer": "nvalchemi.dynamics.sinks",
+    "Hook": "nvalchemi.dynamics.base",
+    "HostMemory": "nvalchemi.dynamics.sinks",
+    "KB_EV": "nvalchemi.dynamics._units",
+    "LBFGS": "nvalchemi.dynamics.optimizers",
+    "LBFGSVariableCell": "nvalchemi.dynamics.optimizers",
+    "NPH": "nvalchemi.dynamics.integrators",
+    "NPT": "nvalchemi.dynamics.integrators",
+    "NVE": "nvalchemi.dynamics.integrators",
+    "NVTLangevin": "nvalchemi.dynamics.integrators",
+    "NVTNoseHoover": "nvalchemi.dynamics.integrators",
+    "OrderedStructureSampler": "nvalchemi.dynamics.structure_sampler",
+    "ResizableSink": "nvalchemi.dynamics.sinks",
+    "SizeAwareSampler": "nvalchemi.dynamics.sampler",
+    "StructureSource": "nvalchemi.dynamics.structure_sampler",
+    "WithinBudget": "nvalchemi.dynamics.structure_sampler",
+    "ZarrData": "nvalchemi.dynamics.sinks",
     "hooks": "nvalchemi.dynamics.hooks",
+    "initialize_velocities": "nvalchemi.dynamics._ops.thermostat_utils",
     "integrators": "nvalchemi.dynamics.integrators",
     "optimizers": "nvalchemi.dynamics.optimizers",
+    "hip_caller_stream": "nvalchemi.dynamics.base",
+    "requires_grad_ctx": "nvalchemi.dynamics.base",
 }
 
 __all__ = [
     "ASECompatibleBFGS",
     "ASECompatibleBFGSVariableCell",
+
     "BaseDynamics",
     "ConvergenceHook",
     "DataSink",
     "DemoDynamics",
     "DistributedPipeline",
     "DynamicsStage",
+    "DynamicsStrategy",
     "FIRE",
     "FIRE2",
     "FIRE2VariableCell",
     "FIREVariableCell",
+    "FitPolicy",
     "FusedStage",
     "GPUBuffer",
     "Hook",
     "HostMemory",
+    "KB_EV",
+    "LBFGS",
+    "LBFGSVariableCell",
+    "ResizableSink",
     "NPH",
     "NPT",
     "NVE",
     "NVTLangevin",
     "NVTNoseHoover",
+    "OrderedStructureSampler",
     "SizeAwareSampler",
+    "StructureSource",
+    "WithinBudget",
     "ZarrData",
     "hooks",
     "initialize_velocities",
     "integrators",
     "optimizers",
+    "hip_caller_stream",
+    "requires_grad_ctx",
 ]
 
 
 def __getattr__(name: str) -> object:
-    """Resolve public classes and subpackages only when requested."""
-    if name in _MODULE_EXPORTS:
-        module = import_module(_MODULE_EXPORTS[name])
-        globals()[name] = module
-        return module
-    if name in _EXPORTS:
-        module_name, symbol = _EXPORTS[name]
-        value = getattr(import_module(module_name), symbol)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return resolve_export(globals(), _EXPORTS, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -27,7 +27,12 @@ from nvalchemiops.neighbors.naive import (
 from nvalchemiops.neighbors.neighbor_utils import (
     estimate_max_neighbors,
 )
-from nvalchemiops.torch._warp_op_helpers import register_noop_fake
+from nvalchemiops.torch._warnings import _warn_compile_missing_argument_inference
+from nvalchemiops.torch._warp_op_helpers import (
+    register_noop_fake,
+    scoped_torch_warp_stream,
+)
+from nvalchemiops.torch.neighbors._fixed_cell import _FixedCellGeometry
 from nvalchemiops.torch.neighbors.neighbor_utils import (
     compute_naive_num_shifts,
     get_neighbor_list_from_neighbor_matrix,
@@ -47,6 +52,7 @@ __all__ = ["batch_naive_neighbor_list_dual_cutoff"]
         "num_neighbors2",
     ),
 )
+@scoped_torch_warp_stream
 def _batch_naive_neighbor_matrix_no_pbc_dual_cutoff(
     positions: torch.Tensor,
     cutoff1: float,
@@ -121,6 +127,7 @@ def _batch_naive_neighbor_matrix_no_pbc_dual_cutoff(
         "num_neighbors2",
     ),
 )
+@scoped_torch_warp_stream
 def _batch_naive_neighbor_matrix_pbc_dual_cutoff(
     positions: torch.Tensor,
     cell: torch.Tensor,
@@ -144,6 +151,7 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff(
     positions_wrapped_buffer: torch.Tensor | None = None,
     per_atom_cell_offsets_buffer: torch.Tensor | None = None,
     inv_cell_buffer: torch.Tensor | None = None,
+    reuse_inv_cell: bool = False,
 ) -> None:
     """Compute batch neighbor matrices with PBC using dual cutoffs.
 
@@ -201,6 +209,10 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff(
     )
 
     if max_atoms_per_system is None:
+        _warn_compile_missing_argument_inference(
+            missing="`max_atoms_per_system`",
+            inference="inferring it from `batch_ptr`",
+        )
         max_atoms_per_system = (batch_ptr[1:] - batch_ptr[:-1]).max().item()
 
     wp_positions_wrapped = (
@@ -256,6 +268,7 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff(
         positions_wrapped_buffer=wp_positions_wrapped,
         per_atom_cell_offsets_buffer=wp_per_atom_cell_offsets,
         inv_cell_buffer=wp_inv_cell,
+        reuse_inv_cell=reuse_inv_cell,
     )
 
 
@@ -268,6 +281,7 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff(
         "num_neighbors2",
     ),
 )
+@scoped_torch_warp_stream
 def _batch_naive_neighbor_matrix_no_pbc_dual_cutoff_selective(
     positions: torch.Tensor,
     cutoff1: float,
@@ -349,6 +363,7 @@ def _batch_naive_neighbor_matrix_no_pbc_dual_cutoff_selective(
         "num_neighbors2",
     ),
 )
+@scoped_torch_warp_stream
 def _batch_naive_neighbor_matrix_pbc_dual_cutoff_selective(
     positions: torch.Tensor,
     cell: torch.Tensor,
@@ -373,6 +388,7 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff_selective(
     positions_wrapped_buffer: torch.Tensor | None = None,
     per_atom_cell_offsets_buffer: torch.Tensor | None = None,
     inv_cell_buffer: torch.Tensor | None = None,
+    reuse_inv_cell: bool = False,
 ) -> None:
     """Selective batched naive dual cutoff PBC neighbor matrix custom op.
 
@@ -462,6 +478,10 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff_selective(
     )
 
     if max_atoms_per_system is None:
+        _warn_compile_missing_argument_inference(
+            missing="`max_atoms_per_system`",
+            inference="inferring it from `batch_ptr`",
+        )
         max_atoms_per_system = (batch_ptr[1:] - batch_ptr[:-1]).max().item()
 
     batch_naive_neighbor_matrix_pbc_dual_cutoff(
@@ -490,6 +510,7 @@ def _batch_naive_neighbor_matrix_pbc_dual_cutoff_selective(
         positions_wrapped_buffer=wp_positions_wrapped,
         per_atom_cell_offsets_buffer=wp_per_atom_cell_offsets,
         inv_cell_buffer=wp_inv_cell,
+        reuse_inv_cell=reuse_inv_cell,
     )
 
 
@@ -527,6 +548,8 @@ def batch_naive_neighbor_list_dual_cutoff(
     positions_wrapped_buffer: torch.Tensor | None = None,
     per_atom_cell_offsets_buffer: torch.Tensor | None = None,
     inv_cell_buffer: torch.Tensor | None = None,
+    *,
+    _fixed_cell_geometry: _FixedCellGeometry | None = None,
 ) -> (
     tuple[
         torch.Tensor,
@@ -711,6 +734,8 @@ def batch_naive_neighbor_list_dual_cutoff(
 
     if cell is not None:
         cell = cell if cell.ndim == 3 else cell.unsqueeze(0)
+    if _fixed_cell_geometry is not None and _fixed_cell_geometry.inv_cell is not None:
+        inv_cell_buffer = _fixed_cell_geometry.inv_cell
     if pbc is not None:
         pbc = pbc if pbc.ndim == 2 else pbc.unsqueeze(0)
 
@@ -800,8 +825,7 @@ def batch_naive_neighbor_list_dual_cutoff(
         device=positions.device,
     )
 
-    # Validate batch_idx size matches total_atoms (check here since prepare_batch_idx_ptr
-    # is @torch.compile decorated and the check would be skipped during tracing)
+    # Validate batch_idx size matches total_atoms at the public batched entry point.
     if batch_idx.shape[0] != total_atoms:
         raise RuntimeError(
             f"batch_idx length ({batch_idx.shape[0]}) does not match "
@@ -857,6 +881,11 @@ def batch_naive_neighbor_list_dual_cutoff(
                 num_neighbors2,
             )
     else:
+        if max_atoms_per_system is None:
+            _warn_compile_missing_argument_inference(
+                missing="`max_atoms_per_system`",
+                inference="inferring it from `batch_ptr`",
+            )
         if rebuild_flags is not None:
             _batch_naive_neighbor_matrix_pbc_dual_cutoff_selective(
                 positions=positions,
@@ -882,6 +911,10 @@ def batch_naive_neighbor_list_dual_cutoff(
                 positions_wrapped_buffer=positions_wrapped_buffer,
                 per_atom_cell_offsets_buffer=per_atom_cell_offsets_buffer,
                 inv_cell_buffer=inv_cell_buffer,
+                reuse_inv_cell=(
+                    _fixed_cell_geometry is not None
+                    and _fixed_cell_geometry.inv_cell is not None
+                ),
             )
         else:
             _batch_naive_neighbor_matrix_pbc_dual_cutoff(
@@ -907,6 +940,10 @@ def batch_naive_neighbor_list_dual_cutoff(
                 positions_wrapped_buffer=positions_wrapped_buffer,
                 per_atom_cell_offsets_buffer=per_atom_cell_offsets_buffer,
                 inv_cell_buffer=inv_cell_buffer,
+                reuse_inv_cell=(
+                    _fixed_cell_geometry is not None
+                    and _fixed_cell_geometry.inv_cell is not None
+                ),
             )
         if return_neighbor_list:
             neighbor_list1, neighbor_ptr1, unit_shifts1 = (

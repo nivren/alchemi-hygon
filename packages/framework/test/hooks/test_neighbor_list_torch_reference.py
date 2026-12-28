@@ -17,10 +17,7 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -47,9 +44,7 @@ def _batch() -> Batch:
 
 
 def _call_eager(hook: NeighborListHook, batch: Batch) -> None:
-    NeighborListHook.__call__.__wrapped__(
-        hook, HookContext(batch=batch), None
-    )
+    hook(HookContext(batch=batch), None)
 
 
 def test_reference_hook_import_and_matrix_writeback_without_warp():
@@ -66,7 +61,7 @@ def test_reference_hook_import_and_matrix_writeback_without_warp():
     assert batch.num_neighbors.tolist() == [1, 1, 1, 1]
 
 
-def test_reference_hook_compiled_entrypoint():
+def test_reference_hook_public_entrypoint():
     hook = NeighborListHook(NeighborConfig(cutoff=2.0), backend="torch_reference")
     batch = _batch()
     hook(HookContext(batch=batch), None)
@@ -78,10 +73,10 @@ def test_reference_hook_compiled_entrypoint():
     ]
 
 
-def test_reference_hook_supports_coo_and_auto():
+def test_reference_hook_supports_coo():
     hook = NeighborListHook(
         NeighborConfig(cutoff=2.0, format=NeighborListFormat.COO),
-        backend="auto",
+        backend="torch_reference",
     )
     batch = _batch()
     _call_eager(hook, batch)
@@ -139,28 +134,6 @@ def test_reference_hook_selects_periodic_cell_list_strategy():
     _call_eager(hook, batch)
     assert torch.equal(batch.neighbor_matrix, first)
     assert batch.neighbor_matrix_shifts[:, :1].tolist() == [[[-1, 0, 0]], [[1, 0, 0]]]
-
-
-def test_shared_dynamics_stage_keeps_stage_timing_domain_without_warp():
-    framework = Path(__file__).parents[2]
-    environment = os.environ | {"PYTHONPATH": f"{framework}:{framework.parent / 'ops'}"}
-    script = """
-import sys
-from nvalchemi._dynamics_stage import DynamicsStage
-from nvalchemi.hooks.stage_timing import _stage_domain
-assert _stage_domain(DynamicsStage.BEFORE_COMPUTE) == 'dynamics'
-assert 'nvalchemi.dynamics' not in sys.modules
-assert 'warp' not in sys.modules
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=framework.parent.parent,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_reference_hook_selects_cell_list_strategy():
@@ -392,3 +365,13 @@ def test_reference_capacity_survives_repeated_skin_rebuilds():
 
     assert capacities == [32, 16, 32, 16, 32, 16]
     assert int(batch.num_neighbors.max()) == 1
+
+def test_admission_invalidates_same_shape_skin_cache():
+    from nvalchemi.dynamics import DynamicsStage
+    hook = NeighborListHook(NeighborConfig(cutoff=1.0), skin=0.4, backend="torch_reference")
+    batch = _batch()
+    _call_eager(hook, batch)
+    batch.positions[1, 0] += 0.1
+    hook(HookContext(batch=batch), DynamicsStage.ON_ADMISSION)
+    _call_eager(hook, batch)
+    torch.testing.assert_close(hook._ref_positions, batch.positions)

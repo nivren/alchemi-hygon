@@ -1,5 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Warp-independent Torch reference cell-list neighbor construction.
 
 This module implements the core upstream build/query layering.  It intentionally
@@ -22,6 +34,7 @@ from nvalchemiops._cell_list_abi import (
 )
 from nvalchemiops.torch_reference import (
     NeighborOverflowError,
+    _PairDistance,
     _normalize_periodic_geometry,
     _prepare_batch_ptr,
     _validate_positions,
@@ -74,7 +87,7 @@ def _grid_spec(
         raise ValueError("cell-list allocation limits must be positive")
     try:
         inverse = torch.linalg.inv(cell)
-    except RuntimeError as exc:
+    except torch.linalg.LinAlgError as exc:
         raise RuntimeError(
             "Cell with volume == 0.0 detected and is not supported"
         ) from exc
@@ -375,7 +388,7 @@ def _query_pairs(
         - atom_periodic_shifts[columns].to(torch.int64)
         + cell_images[pair_id]
     ).to(torch.int32)
-    vectors = positions[rows] - positions[columns] - shifts.to(positions.dtype) @ geometry
+    vectors = positions[columns] - positions[rows] + shifts.to(positions.dtype) @ geometry
     distance_sq = vectors.square().sum(dim=-1)
     active = ((rows != columns) | torch.any(shifts != 0, dim=1)) & (
         distance_sq < cutoff * cutoff
@@ -450,7 +463,7 @@ def _scatter(
     distances: torch.Tensor | None = None,
     vectors: torch.Tensor | None = None,
 ) -> None:
-    rows, columns, pair_shifts, distance_sq, pair_vectors = pairs
+    rows, columns, pair_shifts, _distance_sq, pair_vectors = pairs
     row_end = matrix.shape[0] if row_end is None else row_end
     matrix[row_start:row_end].fill_(fill_value)
     shifts[row_start:row_end].zero_()
@@ -474,7 +487,7 @@ def _scatter(
     matrix[rows, ranks] = columns.to(torch.int32)
     shifts[rows, ranks] = pair_shifts
     if distances is not None:
-        distances[rows, ranks] = distance_sq.sqrt()
+        distances[rows, ranks] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[rows, ranks] = pair_vectors
 
@@ -504,7 +517,7 @@ def _result(
     )
     output = [
         torch.stack((rows, matrix[active].to(torch.int32)), dim=0),
-        torch.cat([torch.zeros(1, dtype=torch.int32, device=matrix.device), counts.cumsum(0)]),
+        torch.cat([torch.zeros(1, dtype=torch.int32, device=matrix.device), counts.cumsum(0, dtype=torch.int32)]),
     ]
     if shifts is not None:
         output.append(shifts[active])
@@ -1092,6 +1105,10 @@ def neighbor_list(
     **kwargs: object,
 ) -> tuple[torch.Tensor, ...]:
     _validate_positions(positions)
+    if not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("cutoff must be positive and finite")
+    if max_neighbors is not None and max_neighbors < 0:
+        raise ValueError("max_neighbors must be non-negative")
     if target_indices is not None:
         raise NotImplementedError("Torch reference cell-list does not support target_indices yet")
     if kwargs:

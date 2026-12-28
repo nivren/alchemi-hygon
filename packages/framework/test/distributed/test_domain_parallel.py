@@ -122,6 +122,33 @@ class TestInit:
         dp, inner = _make_dp()
         assert dp.model is inner.model
 
+    def test_exit_status_matches_inner_dynamics(self) -> None:
+        """The wrapper and inner dynamics use one completion threshold."""
+        model = DemoModelWrapper(DemoModel())
+        inner = DemoDynamics(model=model, n_steps=1, exit_status=3)
+        config = DomainConfig(cutoff=3.0, skin=0.5)
+
+        with pytest.warns(
+            UserWarning,
+            match="overriding exit_status=99 with dynamics.exit_status=3",
+        ):
+            dp = DomainParallel(dynamics=inner, config=config, exit_status=99)
+
+        assert dp.exit_status == inner.exit_status == 3
+
+    def test_reads_reprime_on_entry_from_inner_dynamics(self) -> None:
+        model = DemoModelWrapper(DemoModel())
+        inner = DemoDynamics(model=model, n_steps=1, reprime_on_entry=True)
+        dp = DomainParallel(dynamics=inner, config=DomainConfig(cutoff=3.0, skin=0.5))
+        assert dp.reprime_on_entry is True
+
+    def test_rejects_reprime_on_entry(self) -> None:
+        model = DemoModelWrapper(DemoModel())
+        inner = DemoDynamics(model=model, n_steps=1)
+        config = DomainConfig(cutoff=3.0, skin=0.5)
+        with pytest.raises(TypeError, match="set reprime_on_entry on the wrapped"):
+            DomainParallel(dynamics=inner, config=config, reprime_on_entry=True)
+
 
 # ======================================================================
 # Property delegation — __needs_keys__ / __provides_keys__ read from
@@ -186,6 +213,46 @@ class TestPartitionSingleProcess:
         dp.partition(batch)
         assert dp._sharded_batch is None
         assert dp._dist_model is None
+
+
+class TestPartitionClosesPreviousModel:
+    """A repeated ``partition`` must retire the previous model first.
+
+    Each model's adapters are installed on module-level targets and restored when
+    the model closes. If the old model were closed (or collected) after the new
+    one installed, it would put the stock functions back over the new model's
+    replacements.
+    """
+
+    def test_second_partition_closes_the_first_model(self) -> None:
+        dp, _ = _make_dp()
+        first, second = MagicMock(), MagicMock()
+        calls: list[str] = []
+        first.close.side_effect = lambda: calls.append("close first")
+
+        def _build(*args: Any, **kwargs: Any) -> MagicMock:
+            calls.append("build")
+            return [first, second][calls.count("build") - 1]
+
+        with (
+            patch.object(dist, "is_initialized", return_value=True),
+            patch.object(dist, "get_world_size", return_value=2),
+            patch(
+                "nvalchemi.distributed.distributed_model.DistributedModel",
+                side_effect=_build,
+            ),
+            patch("nvalchemi.distributed.domain_parallel.strategy_for_policy"),
+            patch(
+                "nvalchemi.distributed.domain_parallel.DynamicsDistributionCoordinator"
+            ),
+        ):
+            dp.partition(MagicMock())
+            first.close.assert_not_called()
+            dp.partition(MagicMock())
+
+        # The first model is closed before the second is built, not after.
+        assert calls == ["build", "close first", "build"]
+        assert dp._dist_model is second
 
 
 class TestGatherSingleProcess:
@@ -395,6 +462,156 @@ class TestRankResolution:
 
 
 class TestPrimeForces:
+    def test_refill_retains_whole_batch_priming(self) -> None:
+        """Domain decomposition does not use per-graph refill priming."""
+        dp, _ = _make_dp()
+        batch = _make_batch()
+        batch.status = torch.tensor([[dp.exit_status]])
+        dp.sampler = MagicMock()
+        del dp.sampler.assemble_samples
+        dp.sampler.max_atoms = dp.sampler.max_edges = dp.sampler.max_batch_size = None
+        dp.sampler.request_replacements_budget.return_value = batch.to_data_list()
+        dp._forces_primed = True
+
+        result = dp.refill_check(batch, dp.exit_status)
+
+        assert result is not None
+        assert not dp._forces_primed
+        assert not result.reprime_pending.any()
+
+    def test_distributed_step_initializes_admission_before_priming(self) -> None:
+        """Initialize admission and safely publish mixed-dtype model outputs."""
+        dp, _ = _make_dp()
+        batch = _make_batch()
+        # At step 1, a frequency-2 hook would be skipped without the admission bypass.
+        hook = _RecordingHook(stage=DynamicsStage.ON_ADMISSION, frequency=2)
+        dp.register_hook(hook)
+        dp.step_count = 1
+        dp._dist_model = MagicMock()
+
+        with (
+            patch.object(dp, "_prime_forces", side_effect=RuntimeError("stop")),
+            pytest.raises(RuntimeError, match="stop"),
+        ):
+            dp.step(batch)
+
+        assert len(hook.calls) == 1
+
+        data = [
+            AtomicData(
+                atomic_numbers=torch.tensor([6], dtype=torch.long),
+                positions=torch.randn(1, 3),
+            )
+            for _ in range(2)
+        ]
+        distributed_batch = Batch.from_data_list(data)
+        distributed_batch.forces = torch.zeros(distributed_batch.num_nodes, 3)
+        distributed_batch.energy = torch.tensor([[-11.0], [-13.0]], dtype=torch.float32)
+        active_graph_mask = torch.tensor([True, False])
+        dp._sharded_batch = MagicMock()
+        dp._dist_model = MagicMock(
+            return_value={
+                "energy": torch.tensor([[1.25], [2.5]], dtype=torch.float64),
+                "forces": torch.ones(distributed_batch.num_nodes, 3),
+            }
+        )
+        dp._composite = True
+
+        dp._distributed_compute(distributed_batch, active_graph_mask)
+
+        assert distributed_batch.energy.dtype == torch.float32
+        torch.testing.assert_close(
+            distributed_batch.energy,
+            torch.tensor([[1.25], [-13.0]], dtype=torch.float32),
+        )
+        assert dp._dynamics._last_outputs["energy"].dtype == torch.float64
+
+    def test_distributed_compute_allocates_forces_in_state_dtype(self) -> None:
+        """An fp32 model on an fp64 state leaves ``batch.forces`` in fp64."""
+        dp, _ = _make_dp()
+        batch = Batch.from_data_list(
+            [
+                AtomicData(
+                    atomic_numbers=torch.tensor([6], dtype=torch.long),
+                    positions=torch.randn(1, 3, dtype=torch.float64),
+                )
+                for _ in range(2)
+            ]
+        )
+        assert getattr(batch, "forces", None) is None
+        dp._sharded_batch = MagicMock()
+        dp._dist_model = MagicMock(
+            return_value={"forces": torch.ones(batch.num_nodes, 3)}  # fp32
+        )
+        dp._composite = True
+
+        dp._distributed_compute(batch, None)
+
+        assert batch.forces.dtype == batch.positions.dtype == torch.float64
+        torch.testing.assert_close(batch.forces, torch.ones_like(batch.positions))
+
+    @pytest.mark.parametrize("mask", [None, [True, False]])
+    def test_distributed_compute_rejects_wider_forces_before_writing(
+        self, mask
+    ) -> None:
+        """A wider forces buffer raises with the energy buffer untouched."""
+        dp, _ = _make_dp()
+        batch = Batch.from_data_list(
+            [
+                AtomicData(
+                    atomic_numbers=torch.tensor([6], dtype=torch.long),
+                    positions=torch.zeros(1, 3),  # fp32 state
+                )
+                for _ in range(2)
+            ]
+        )
+        batch["forces"] = torch.zeros(2, 3, dtype=torch.float64)
+        batch["energy"] = torch.full((2, 1), 3.0)
+        dp._sharded_batch = MagicMock()
+        dp._dist_model = MagicMock(
+            return_value={
+                "energy": torch.zeros(2, 1),
+                "forces": torch.ones(batch.num_nodes, 3),
+            }
+        )
+        dp._composite = True
+        active = None if mask is None else torch.tensor(mask)
+
+        with pytest.raises(ValueError, match="positions.dtype"):
+            dp._distributed_compute(batch, active)
+
+        assert torch.equal(batch.energy, torch.full((2, 1), 3.0))
+        assert batch.forces.dtype == torch.float64
+
+    @pytest.mark.parametrize(
+        ("reprime_on_entry", "drop_forces", "expected_primed"),
+        [(False, False, True), (True, False, False), (False, True, False)],
+    )
+    def test_received_system_reprimes_when_needed(
+        self, reprime_on_entry: bool, drop_forces: bool, expected_primed: bool
+    ) -> None:
+        """Reprime a received system when opted in or when it lacks forces."""
+        model = DemoModelWrapper(DemoModel())
+        inner = DemoDynamics(model=model, n_steps=1, reprime_on_entry=reprime_on_entry)
+        dp = DomainParallel(dynamics=inner, config=DomainConfig(cutoff=3.0, skin=0.5))
+        dp.prior_rank = 0
+        # Model the first arrival at startup: valid received outputs must
+        # change the initially unprimed stage to primed.
+        dp._forces_primed = False
+        received = _make_batch()
+        if drop_forces:
+            del received["forces"]
+
+        with (
+            patch.object(Batch, "irecv") as irecv,
+            patch.object(dp, "partition", return_value=received),
+        ):
+            irecv.return_value.wait.return_value = received
+            dp._prestep_sync_buffers()
+
+        assert dp.active_batch is received
+        assert dp._forces_primed is expected_primed
+
     def test_prime_forces_not_called_in_single_process(self) -> None:
         """No ``_dist_model`` means step() short-circuits to inner
         dynamics; force priming is never triggered."""

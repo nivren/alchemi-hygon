@@ -1,5 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Torch materialization for isolated native Batch cell-list candidates.
 
 Native HIP query candidates contain only discrete topology: source rows,
@@ -16,6 +28,7 @@ from __future__ import annotations
 
 import torch
 
+from nvalchemiops.torch_reference import _PairDistance
 from nvalchemiops.torch_reference_cell_list import _sort_pairs
 
 
@@ -257,12 +270,11 @@ def _materialize_canonical_geometry(
     if rows.numel() == 0 or (distances is None and vectors is None):
         return
     geometry = cells[batch_idx[rows].to(torch.long)]
-    pair_vectors = positions[rows] - positions[columns] - torch.einsum(
+    pair_vectors = positions[columns] - positions[rows] + torch.einsum(
         "pi,pij->pj", pair_shifts.to(positions.dtype), geometry
     )
-    distance_sq = pair_vectors.square().sum(dim=-1)
     if distances is not None:
-        distances[rows, ranks] = distance_sq.sqrt()
+        distances[rows, ranks] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[rows, ranks] = pair_vectors
 
@@ -306,16 +318,14 @@ def materialize_batch_query_topology_geometry_into(
         positions.shape[0], device=positions.device
     )[:, None].expand_as(public_matrix)
     rows = rows_grid[active]
-    if rows.numel() == 0:
-        return
     columns = public_matrix[active].to(torch.long)
     pair_shifts = public_shifts[active]
     geometry = cells[batch_idx[rows].to(torch.long)]
-    pair_vectors = positions[rows] - positions[columns] - torch.einsum(
+    pair_vectors = positions[columns] - positions[rows] + torch.einsum(
         "pi,pij->pj", pair_shifts.to(positions.dtype), geometry
     )
     if distances is not None:
-        distances[active] = pair_vectors.square().sum(dim=-1).sqrt()
+        distances[active] = _PairDistance.apply(pair_vectors)
     if vectors is not None:
         vectors[active] = pair_vectors
 

@@ -45,13 +45,17 @@ Notes
 * Only a **single species** is supported in this wrapper.  Epsilon and sigma
   are scalar parameters shared across all atom pairs.
 * Stress/virial computation (needed for NPT/NPH) is available via
-  ``model_config.active_outputs`` including ``"stress"``.  When enabled, the
-  wrapper returns a ``"stress"`` key containing the tensile-positive Cauchy
-  stress ``-W/V`` in energy units.  After calling ``Batch.from_data_list``, set
-  the placeholder directly:
-  ``batch["stress"] = torch.zeros(batch.num_graphs, 3, 3)``.  This is
-  required because ``"stress"`` is not a named ``AtomicData`` field and is
-  therefore not carried through batching automatically.
+  ``model_config.active_outputs`` including ``"stress"`` (e.g. via
+  ``model.set_config("active_outputs", {"energy", "forces", "stress"})``).
+  When enabled, the wrapper returns a ``"stress"`` key containing the
+  tensile-positive Cauchy stress ``-W/V`` in energy units.  After calling
+  ``Batch.from_data_list``, set the placeholder directly:
+  ``batch["stress"] = torch.zeros(batch.num_graphs, 3, 3)``.  NPT/NPH
+  integrators read ``batch.stress`` before the first model evaluation and
+  the compute loop updates it in place, so the tensor must already exist.
+  It can be omitted only when the source data already carries ``stress``,
+  which is a named :class:`~nvalchemi.data.AtomicData` field and survives
+  batching.
 """
 
 from __future__ import annotations
@@ -159,6 +163,10 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
         self.switch_width = switch_width
         self.half_list = half_list
         self.backend = backend
+        # Exact executor IDs are scoped to LJ, not neighbor construction.
+        self._neighbor_backend = (
+            "torch_reference" if backend == "torch_reference" else None
+        )
         # Instance-level model_config so callers can mutate it.
         # active_outputs defaults to energy + forces; stress is opt-in
         # via model.set_config("active_outputs", {"energy", "forces", "stress"})
@@ -207,7 +215,7 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
         MLIPSpec
             The halo spec plus one :class:`OpAdapter` per LJ kernel.
         """
-        if self.backend != "warp":
+        if self.backend not in (None, "warp"):
             raise NotImplementedError(
                 "Torch reference LennardJonesModelWrapper does not support "
                 "distributed domain decomposition yet"
@@ -391,11 +399,30 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
             keys.add("stress")
         return keys
 
+    def direct_derivative_keys(self) -> set[str]:
+        """Report which outputs are computed analytically by the kernel.
+
+        Returns
+        -------
+        set[str]
+            ``{"forces", "stress"}`` intersected with the declared outputs. LJ
+            evaluates forces and the virial directly in the Warp kernel and its
+            kernel energy carries no autograd graph, so a pipeline autograd group
+            keeps and sums them rather than recomputing them from the energy.
+        """
+        keys: set[str] = set()
+        if "forces" in self.model_config.outputs:
+            keys.add("forces")
+        if "stress" in self.model_config.outputs:
+            keys.add("stress")
+        return keys
+
     # ------------------------------------------------------------------
     # Forward pass
     # ------------------------------------------------------------------
 
     @torch.compiler.disable
+    @torch.enable_grad()
     def _forward_reference(
         self,
         data: AtomicData | Batch,
@@ -428,7 +455,7 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
             # The Warp wrapper produces analytic forces without changing the
             # input gradient state. Keep that default behavior while giving
             # the reference implementation an explicit autograd leaf.
-            positions = positions.detach().requires_grad_(True)
+            positions = positions.clone().requires_grad_(True)
 
         atomic_energies, forces = dispatch_lj_energy_forces(
             positions=positions,
@@ -560,6 +587,11 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
                 switch_width=self.switch_width,
                 half_list=self.half_list,
             )
+            atomic_energies, forces, virial = (
+                atomic_energies.detach(),
+                forces.detach(),
+                virial.detach(),
+            )
             atomic_virial = virial.view(N, 3, 3)
             virials = torch.zeros(
                 B, 3, 3, dtype=atomic_virial.dtype, device=positions.device
@@ -579,6 +611,7 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
                 switch_width=self.switch_width,
                 half_list=self.half_list,
             )
+            atomic_energies, forces = atomic_energies.detach(), forces.detach()
             virials = None
 
         # Scatter per-atom energies to per-system totals. For fp32 inputs,

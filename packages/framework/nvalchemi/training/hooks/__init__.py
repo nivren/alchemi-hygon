@@ -16,22 +16,30 @@
 
 from __future__ import annotations
 
-from nvalchemi.training.hooks.checkpoint import CheckpointHook
-from nvalchemi.training.hooks.ddp import DDPHook
-from nvalchemi.training.hooks.ema import EMAHook
-from nvalchemi.training.hooks.finetune import ModulePatchHook, TrainableParameterHook
-from nvalchemi.training.hooks.mixed_precision import MixedPrecisionHook
-from nvalchemi.training.hooks.update import (
-    TrainingUpdateHook,
-    TrainingUpdateOrchestrator,
-)
+from nvalchemi._optional import resolve_export
+
+_EXPORTS = {
+    "BaseFingerprintHook": "nvalchemi.training.peft.fingerprints",
+    "CheckpointHook": "nvalchemi.training.hooks.checkpoint",
+    "DDPHook": "nvalchemi.training.hooks.ddp",
+    "EMAHook": "nvalchemi.training.hooks.ema",
+    "FineTuningSummaryHook": "nvalchemi.training.hooks.finetune",
+    "MixedPrecisionHook": "nvalchemi.training.hooks.mixed_precision",
+    "ModulePatchHook": "nvalchemi.training.hooks.finetune",
+    "TorchProfilerHook": "nvalchemi.hooks",
+    "TrainableParameterHook": "nvalchemi.training.hooks.finetune",
+    "TrainingUpdateHook": "nvalchemi.training.hooks.update",
+    "TrainingUpdateOrchestrator": "nvalchemi.training.hooks.update",
+}
 
 __all__ = [
     "CheckpointHook",
+    "BaseFingerprintHook",
     "DDPHook",
     "EMAHook",
     "MixedPrecisionHook",
     "TorchProfilerHook",
+    "FineTuningSummaryHook",
     "ModulePatchHook",
     "TrainableParameterHook",
     "TrainingUpdateHook",
@@ -39,10 +47,9 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
-    """Load the optional PhysicsNeMo profiler only when requested."""
-    if name == "TorchProfilerHook":
-        from nvalchemi.hooks import TorchProfilerHook
+def __getattr__(name: str) -> object:
+    return resolve_export(globals(), _EXPORTS, name)
 
-        return TorchProfilerHook
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

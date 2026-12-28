@@ -53,7 +53,7 @@ def _run(device: torch.device) -> dict[str, object]:
             batch_ptr=batch_ptr,
             max_neighbors=4,
             half_fill=half_list,
-            backend="auto",
+            backend="torch_reference",
             return_backend=True,
         )
         (atomic_energies, forces), lj_selection = dispatch_lj_energy_forces(
@@ -64,7 +64,7 @@ def _run(device: torch.device) -> dict[str, object]:
             sigma=sigma,
             cutoff=cutoff,
             half_list=half_list,
-            backend="auto",
+            backend="torch_reference",
             return_backend=True,
         )
         energy = atomic_energies.sum()

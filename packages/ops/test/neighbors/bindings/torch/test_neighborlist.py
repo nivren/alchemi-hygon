@@ -15,6 +15,11 @@
 
 """API tests for the generic neighbor_list wrapper function."""
 
+import os
+import subprocess
+import sys
+import tempfile
+
 import pytest
 import torch
 
@@ -39,7 +44,11 @@ from nvalchemiops.torch.neighbors.naive import (
 from nvalchemiops.torch.neighbors.naive_dual_cutoff import (
     naive_neighbor_list_dual_cutoff,
 )
-from nvalchemiops.torch.neighbors.neighbor_utils import prepare_batch_idx_ptr
+from nvalchemiops.torch.neighbors.neighbor_utils import (
+    NeighborOverflowError,
+    get_neighbor_list_from_neighbor_matrix,
+    prepare_batch_idx_ptr,
+)
 
 from ...test_utils import (
     assert_neighbor_matrix_equal,
@@ -166,8 +175,11 @@ class TestNeighborListAutoSelection:
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("CUDA is required for this test parameter")
 
-        # Large system: 2000 atoms
-        positions = torch.randn(2000, 3, dtype=dtype, device=device) * 50.0
+        # Uniform in a box at a density and size where cell_list genuinely
+        # wins; a sparser geometry selects naive, which returns no shifts.
+        num_atoms = 50_000
+        box_size = (num_atoms / 0.01) ** (1 / 3)
+        positions = torch.rand(num_atoms, 3, dtype=dtype, device=device) * box_size
         cutoff = 2.0
 
         # Call wrapper with no method specified
@@ -180,7 +192,7 @@ class TestNeighborListAutoSelection:
         )  # With PBC (auto-created), so includes neighbor_ptr and shifts
         neighbor_list_result, neighbor_ptr, shifts = result
         assert neighbor_list_result.shape[0] == 2  # COO format
-        assert neighbor_ptr.shape[0] == 2001
+        assert neighbor_ptr.shape[0] == num_atoms + 1
         assert neighbor_ptr[0] == 0
         assert shifts.shape[1] == 3  # 3D shifts
 
@@ -359,8 +371,12 @@ class TestNeighborListAutoSelection:
         monkeypatch.setattr(neighbor_module, "naive_neighbor_list", fail_naive)
         monkeypatch.setattr(neighbor_module, "cell_list", fake_cell_list)
 
-        positions = torch.zeros(1000, 3, dtype=torch.float32)
-        cell = torch.eye(3, dtype=torch.float32) * 100.0
+        # Sized so cell_list is genuinely the cheapest strategy. A sparser
+        # geometry selects naive instead.
+        num_atoms = 50_000
+        box_size = (num_atoms / 0.01) ** (1 / 3)
+        positions = torch.zeros(num_atoms, 3, dtype=torch.float32)
+        cell = torch.eye(3, dtype=torch.float32) * box_size
         pbc = torch.zeros(3, dtype=torch.bool)
 
         assert (
@@ -468,11 +484,17 @@ class TestNeighborListAutoSelection:
         monkeypatch.setattr(neighbor_module, "batch_cell_list", fail_batch_cell_list)
         monkeypatch.setattr(neighbor_module, "cell_list", fake_cell_list)
 
-        positions = torch.zeros(1000, 3, dtype=torch.float32)
-        cell = (torch.eye(3, dtype=torch.float32) * 100.0).reshape(1, 3, 3)
+        # Sized so cell_list is genuinely the cheapest strategy (see
+        # test_auto_dispatch_sparse_geometry_uses_cell_list); the point of this
+        # test is the unbatching, which only exercises the cell_list path if
+        # cell_list is what the selector picks.
+        num_atoms = 50_000
+        box_size = (num_atoms / 0.01) ** (1 / 3)
+        positions = torch.zeros(num_atoms, 3, dtype=torch.float32)
+        cell = (torch.eye(3, dtype=torch.float32) * box_size).reshape(1, 3, 3)
         pbc = torch.zeros(1, 3, dtype=torch.bool)
-        batch_idx = torch.zeros(1000, dtype=torch.int32)
-        batch_ptr = torch.tensor([0, 1000], dtype=torch.int32)
+        batch_idx = torch.zeros(num_atoms, dtype=torch.int32)
+        batch_ptr = torch.tensor([0, num_atoms], dtype=torch.int32)
 
         assert (
             neighbor_module.neighbor_list(
@@ -510,8 +532,12 @@ class TestNeighborListAutoSelection:
         monkeypatch.setattr(neighbor_module, "naive_neighbor_list", fail_naive)
         monkeypatch.setattr(neighbor_module, "cell_list", fake_cell_list)
 
-        positions = torch.zeros(2048, 3, dtype=torch.float32)
-        cell = torch.eye(3, dtype=torch.float32) * 30.0
+        # Sized so atom-centric genuinely wins while cluster_tile stays below
+        # its eligibility gate, which is what this test guards.
+        num_atoms = 8192
+        box_size = (num_atoms / 0.1) ** (1 / 3)
+        positions = torch.zeros(num_atoms, 3, dtype=torch.float32)
+        cell = torch.eye(3, dtype=torch.float32) * box_size
         pbc = torch.ones(3, dtype=torch.bool)
 
         assert (
@@ -972,6 +998,40 @@ class TestNeighborListAutoSelection:
 
 class TestNeighborListExplicitMethod:
     """Test explicit method selection."""
+
+    def test_cluster_tile_exact_coo_returns_geometry(self):
+        """The public dispatcher preserves exact cluster-tile COO geometry."""
+        if not torch.cuda.is_available():
+            pytest.skip("cluster_tile requires CUDA")
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        cell = torch.eye(3, dtype=torch.float32, device="cuda") * 8.0
+        pbc = torch.ones(3, dtype=torch.bool, device="cuda")
+
+        pairs, pointer, shifts, distances, vectors = neighbor_list(
+            positions,
+            cutoff=1.0,
+            cell=cell,
+            pbc=pbc,
+            method="cluster_tile",
+            return_neighbor_list=True,
+            return_distances=True,
+            return_vectors=True,
+            max_pairs=8,
+            max_tiles_per_group=1,
+        )
+
+        expected_vectors = (
+            positions[pairs[1].long()]
+            - positions[pairs[0].long()]
+            + shifts.to(positions.dtype) @ cell
+        )
+        assert pointer[-1].item() == pairs.shape[1]
+        torch.testing.assert_close(vectors, expected_vectors)
+        torch.testing.assert_close(distances, expected_vectors.norm(dim=-1))
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -1554,6 +1614,89 @@ class TestNeighborListReturnFormats:
         assert shifts.ndim == 2
         assert shifts.shape[1] == 3  # 3D shifts
 
+    @pytest.mark.parametrize("with_shifts", [False, True], ids=["no_shifts", "shifts"])
+    def test_matrix_to_coo_ordering_and_alignment(self, with_shifts):
+        """Matrix conversion preserves row-major pairs, pointers, and shifts."""
+        neighbor_matrix = torch.tensor(
+            [[5, 7, -1, 9], [-1, -1, -1, -1], [4, -1, 6, -1]],
+            dtype=torch.int32,
+        )
+        num_neighbors = torch.tensor([3, 0, 2], dtype=torch.int32)
+        shifts = torch.arange(36, dtype=torch.int32).reshape(3, 4, 3)
+        result = get_neighbor_list_from_neighbor_matrix(
+            neighbor_matrix,
+            num_neighbors,
+            neighbor_shift_matrix=shifts if with_shifts else None,
+        )
+
+        assert torch.equal(
+            result[0],
+            torch.tensor([[0, 0, 0, 2, 2], [5, 7, 9, 4, 6]], dtype=torch.int32),
+        )
+        assert torch.equal(result[1], torch.tensor([0, 3, 3, 5], dtype=torch.int32))
+        if with_shifts:
+            row_idx = torch.tensor([0, 0, 0, 2, 2])
+            slot_idx = torch.tensor([0, 1, 3, 0, 2])
+            assert torch.equal(result[2], shifts[row_idx, slot_idx])
+
+    @pytest.mark.parametrize("with_shifts", [False, True], ids=["no_shifts", "shifts"])
+    def test_fullgraph_compiled_conversion_handles_changing_edge_counts(
+        self, device, with_shifts
+    ):
+        """Fullgraph conversion preserves optional shifts across dynamic COO lengths."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA is required for this test parameter")
+
+        @torch.compile(fullgraph=True)
+        def convert(matrix, counts, shifts):
+            return get_neighbor_list_from_neighbor_matrix(
+                matrix,
+                counts,
+                neighbor_shift_matrix=shifts if with_shifts else None,
+            )
+
+        first_shifts = torch.arange(18, dtype=torch.int32, device=device).reshape(
+            2, 3, 3
+        )
+        first = convert(
+            torch.tensor([[0, 1, -1], [-1, -1, -1]], dtype=torch.int32, device=device),
+            torch.tensor([2, 0], dtype=torch.int32, device=device),
+            first_shifts,
+        )
+        second_shifts = torch.arange(
+            100, 118, dtype=torch.int32, device=device
+        ).reshape(2, 3, 3)
+        second = convert(
+            torch.tensor([[0, -1, -1], [2, 3, -1]], dtype=torch.int32, device=device),
+            torch.tensor([1, 2], dtype=torch.int32, device=device),
+            second_shifts,
+        )
+        assert first[0].shape == (2, 2)
+        assert second[0].shape == (2, 3)
+        assert first[1].tolist() == [0, 2, 2]
+        assert second[1].tolist() == [0, 1, 3]
+        if with_shifts:
+            assert torch.equal(first[2], first_shifts[0, :2])
+            assert torch.equal(
+                second[2],
+                torch.stack(
+                    [second_shifts[0, 0], second_shifts[1, 0], second_shifts[1, 1]]
+                ),
+            )
+
+    def test_compiled_overflow_raises_on_cpu(self):
+        """Compiled CPU overflow uses the assertion path, not eager fields."""
+
+        @torch.compile(fullgraph=True)
+        def convert(matrix, counts):
+            return get_neighbor_list_from_neighbor_matrix(matrix, counts)
+
+        with pytest.raises(RuntimeError, match="capacity|assert"):
+            convert(
+                torch.full((1, 1), -1, dtype=torch.int32),
+                torch.tensor([2], dtype=torch.int32),
+            )
+
 
 class TestNeighborListHalfFill:
     """Test half_fill parameter."""
@@ -2041,8 +2184,22 @@ class TestNeighborListFineGrainedMethodEquivalence:
     @pytest.mark.parametrize("method", ["naive_scalar", "naive_tile"])
     def test_naive_suboptions_match_naive(self, device, method):
         """``naive_scalar`` / ``naive_tile`` match the base ``naive`` pair set."""
+        if method == "naive_tile" and device == "cpu":
+            pytest.skip("CUDA is required for naive_tile.")
         positions, cell, pbc = self._periodic_float32_system(device)
         cutoff = 5.0
+
+        if method == "naive_tile" and device == "cpu":
+            with pytest.raises(ValueError, match="strategy='tile' requires CUDA"):
+                neighbor_list(
+                    positions,
+                    cutoff,
+                    cell=cell,
+                    pbc=pbc,
+                    method=method,
+                    return_neighbor_list=True,
+                )
+            return
 
         base = neighbor_list(
             positions,
@@ -2061,6 +2218,59 @@ class TestNeighborListFineGrainedMethodEquivalence:
             return_neighbor_list=True,
         )
         torch.testing.assert_close(_sorted_pairs(fine[0]), _sorted_pairs(base[0]))
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="CUDA is required for naive_tile partial"
+    )
+    def test_naive_tile_partial_smoke(self):
+        """Fine-grained naive_tile reaches compact unbatched and batched routes."""
+        device = "cuda"
+        positions = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [2.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+        targets = torch.tensor([2, 0], dtype=torch.int32, device=device)
+        matrix, counts = neighbor_list(
+            positions,
+            0.75,
+            max_neighbors=4,
+            target_indices=targets,
+            method="naive_tile",
+        )
+        assert matrix.shape == (2, 4)
+        assert counts.shape == (2,)
+        torch.testing.assert_close(
+            counts,
+            torch.tensor([1, 1], dtype=torch.int32, device=device),
+        )
+        torch.testing.assert_close(
+            matrix[:, 0],
+            torch.tensor([3, 1], dtype=torch.int32, device=device),
+        )
+
+        batch_idx = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=device)
+        batch_ptr = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+        batch_matrix, batch_counts = neighbor_list(
+            positions,
+            0.75,
+            max_neighbors=4,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            target_indices=targets,
+            method="batch_naive_tile",
+        )
+        assert batch_matrix.shape == (2, 4)
+        assert batch_counts.shape == (2,)
+        torch.testing.assert_close(
+            batch_counts,
+            torch.tensor([1, 1], dtype=torch.int32, device=device),
+        )
+        torch.testing.assert_close(
+            batch_matrix[:, 0],
+            torch.tensor([3, 1], dtype=torch.int32, device=device),
+        )
 
     @pytest.mark.parametrize(
         "device",
@@ -2158,6 +2368,20 @@ class TestNeighborListFineGrainedMethodEquivalence:
         )
         batch_ptr = torch.tensor([0, n1, n1 + n2], dtype=torch.int32, device=device)
         cutoff = 5.0
+
+        if device == "cpu":
+            with pytest.raises(ValueError, match="strategy='tile' requires CUDA"):
+                neighbor_list(
+                    positions,
+                    cutoff,
+                    cell=cell,
+                    pbc=pbc,
+                    batch_idx=batch_idx,
+                    batch_ptr=batch_ptr,
+                    method="batch_naive_tile",
+                    return_neighbor_list=True,
+                )
+            return
 
         base = neighbor_list(
             positions,
@@ -2397,6 +2621,39 @@ class TestNeighborListKwargs:
 class TestNeighborListEdgeCases:
     """Test edge cases."""
 
+    def test_matrix_to_coo_zero_edges_and_empty_rows(self):
+        """Zero-edge and zero-row matrices retain documented output shapes."""
+        matrix = torch.full((2, 3), -1, dtype=torch.int32)
+        counts = torch.zeros(2, dtype=torch.int32)
+        shifts = torch.empty((2, 3, 3), dtype=torch.int32)
+        result = get_neighbor_list_from_neighbor_matrix(matrix, counts, shifts)
+        assert result[0].shape == (2, 0)
+        assert result[1].tolist() == [0, 0, 0]
+        assert result[2].shape == (0, 3)
+
+        empty_result = get_neighbor_list_from_neighbor_matrix(
+            torch.empty((0, 3), dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+            torch.empty((0, 3, 3), dtype=torch.int32),
+        )
+        assert empty_result[0].shape == (2, 0)
+        assert empty_result[1].shape == (1,)
+        assert empty_result[1].dtype == torch.int32
+        assert empty_result[2].shape == (0, 3)
+
+    def test_matrix_to_coo_eager_overflow_preserves_error_fields(self):
+        """Eager capacity errors retain capacity and observed count."""
+        with pytest.raises(NeighborOverflowError) as error_info:
+            get_neighbor_list_from_neighbor_matrix(
+                torch.full((2, 2), -1, dtype=torch.int32),
+                torch.tensor([3, 0], dtype=torch.int32),
+            )
+
+        error = error_info.value
+        assert error.max_neighbors == 2
+        assert error.num_neighbors == 3
+        assert error.system_index is None
+
     @pytest.mark.parametrize("device", ["cpu", "cuda"])
     def test_empty_system(self, device):
         """Test with empty system (0 atoms)."""
@@ -2589,3 +2846,46 @@ def test_host_only_naive_shift_metadata_rejects_inside_torch_compile():
 
     with pytest.raises(RuntimeError, match="compute_naive_num_shifts"):
         torch.compile(run)(cell, pbc)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_cuda_compiled_overflow_isolated_subprocess():
+    """A CUDA device assertion is checked in a fresh process."""
+    script = """
+import torch
+from nvalchemiops.torch.neighbors.neighbor_utils import (
+    get_neighbor_list_from_neighbor_matrix,
+)
+
+@torch.compile(fullgraph=True)
+def convert(matrix, counts):
+    return get_neighbor_list_from_neighbor_matrix(matrix, counts)
+
+matrix = torch.full((1, 1), -1, dtype=torch.int32, device="cuda")
+counts = torch.tensor([2], dtype=torch.int32, device="cuda")
+try:
+    convert(matrix, counts)
+    torch.cuda.synchronize()
+except RuntimeError as error:
+    message = str(error).lower()
+    if not any(token in message for token in ("assert", "capacity", "neighbor matrix")):
+        raise
+else:
+    raise AssertionError("compiled CUDA overflow did not raise")
+"""
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        tempfile.TemporaryDirectory() as inductor_cache_dir,
+    ):
+        environment = os.environ.copy()
+        environment["WARP_CACHE_PATH"] = cache_dir
+        environment["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache_dir
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
+            timeout=120,
+        )
+    assert result.returncode == 0, result.stderr

@@ -32,6 +32,10 @@ from nvalchemiops.jax.neighbors.batch_cell_list import (
     estimate_batch_cell_list_sizes,
 )
 from nvalchemiops.jax.neighbors.batch_naive import batch_naive_neighbor_list
+from nvalchemiops.jax.neighbors.neighbor_utils import (
+    get_fixed_capacity_neighbor_list_from_neighbor_matrix,
+)
+from nvalchemiops.neighbors.cell_list import compute_batch_pair_centric_n_outer
 
 from .conftest import requires_gpu
 
@@ -42,12 +46,12 @@ batch_cell_list_module = importlib.import_module(
 )
 
 
-def _compact_pair_shift_set(neighbor_matrix, num_neighbors, shifts, targets):
+def _compact_pair_shift_multiset(neighbor_matrix, num_neighbors, shifts, targets):
     nm = np.asarray(neighbor_matrix)
     nn = np.asarray(num_neighbors)
     nms = np.asarray(shifts)
     target_values = np.asarray(targets)
-    return {
+    return sorted(
         (
             int(target_values[row]),
             int(nm[row, slot]),
@@ -55,7 +59,19 @@ def _compact_pair_shift_set(neighbor_matrix, num_neighbors, shifts, targets):
         )
         for row in range(nm.shape[0])
         for slot in range(int(nn[row]))
-    }
+    )
+
+
+def _compact_pair_shift_set(neighbor_matrix, num_neighbors, shifts, targets):
+    """Return unique pair/shift tuples for legacy set-based assertions."""
+    return set(
+        _compact_pair_shift_multiset(
+            neighbor_matrix,
+            num_neighbors,
+            shifts,
+            targets,
+        )
+    )
 
 
 class TestBatchCellList:
@@ -104,6 +120,50 @@ class TestBatchCellList:
         assert neighbor_matrix.shape[0] == 4
         assert num_neighbors.shape == (4,)
         assert shifts.shape[0] == 4
+
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+    def test_managed_atom_centric_grid_matches_naive_unequal_batch(self, dtype):
+        """Batched atom-centric grids recover exact pairs and shifts."""
+        rng = np.random.default_rng(83)
+        right = np.asarray([[7.0, 0.2, 0.1], [0.5, 8.0, 0.3], [-0.2, 0.6, 9.0]])
+        left = right.copy()
+        left[0] *= -1.0
+        cell = jnp.asarray(np.stack((right, left)), dtype=dtype)
+        counts = (7, 13)
+        positions = jnp.concatenate(
+            [
+                jnp.asarray(rng.random((count, 3)), dtype=dtype) @ cell[index]
+                for index, count in enumerate(counts)
+            ]
+        )
+        pbc = jnp.asarray([[True, True, True], [True, False, True]])
+        batch_ptr = jnp.asarray([0, counts[0], sum(counts)], dtype=jnp.int32)
+        batch_idx = jnp.repeat(jnp.arange(2, dtype=jnp.int32), jnp.asarray(counts))
+
+        nm, nn, shifts = batch_cell_list(
+            positions,
+            cutoff=2.2,
+            cell=cell,
+            pbc=pbc,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            max_neighbors=96,
+            strategy="atom_centric",
+        )
+        naive_nm, naive_nn, naive_shifts = batch_naive_neighbor_list(
+            positions,
+            cutoff=2.2,
+            cell=cell,
+            pbc=pbc,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            max_neighbors=96,
+        )
+        targets = jnp.arange(positions.shape[0], dtype=jnp.int32)
+
+        assert _compact_pair_shift_multiset(nm, nn, shifts, targets) == (
+            _compact_pair_shift_multiset(naive_nm, naive_nn, naive_shifts, targets)
+        )
 
     def test_default_cell_pbc_matches_explicit_identity(self):
         """Default batch cell/PBC inputs match explicit identity/all-periodic."""
@@ -1009,6 +1069,94 @@ class TestBatchCellListJIT:
         assert shifts.shape[0] == 4
         assert shifts.shape[2] == 3
 
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_jit_fixed_capacity_coo(self, compiled):
+        """Eager and compiled batched calls retain fixed COO recovery metadata."""
+        positions = jnp.array(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            dtype=jnp.float32,
+        )
+        cells = jnp.stack([jnp.eye(3), jnp.eye(3)]).astype(jnp.float32) * 10.0
+        pbcs = jnp.ones((2, 3), dtype=jnp.bool_)
+        batch_idx = jnp.array([0, 0, 1], dtype=jnp.int32)
+        batch_ptr = jnp.array([0, 2, 3], dtype=jnp.int32)
+
+        def jitted_batch_cell_list(positions, cells, pbcs):
+            return batch_cell_list(
+                positions,
+                cutoff=1.0,
+                cell=cells,
+                pbc=pbcs,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                max_neighbors=4,
+                max_total_cells=16,
+                return_neighbor_list=True,
+                coo_capacity=4,
+                strategy="atom_centric",
+            )
+
+        if compiled:
+            jitted_batch_cell_list = jax.jit(jitted_batch_cell_list)
+
+        neighbor_list, neighbor_ptr, shifts, counts, metadata_valid = (
+            jitted_batch_cell_list(
+                positions,
+                cells,
+                pbcs,
+            )
+        )
+
+        assert neighbor_list.shape == (2, 4)
+        assert neighbor_ptr.shape == (4,)
+        assert shifts.shape == (4, 3)
+        assert int(neighbor_ptr[-1]) == 2
+        np.testing.assert_array_equal(counts, jnp.array([1, 1, 0], dtype=jnp.int32))
+        assert bool(metadata_valid)
+
+    def test_fixed_coo_partial_rows_preserve_batch_ownership(self):
+        """Fixed COO retains raw and stored counts for the owning batch rows."""
+        system_positions = jnp.array(
+            [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0], [0.75, 0.0, 0.0]],
+            dtype=jnp.float32,
+        )
+        positions = jnp.concatenate((system_positions, system_positions), axis=0)
+        cells = jnp.stack((jnp.eye(3), jnp.eye(3))).astype(jnp.float32) * 10.0
+        pbcs = jnp.zeros((2, 3), dtype=jnp.bool_)
+        batch_idx = jnp.repeat(jnp.arange(2, dtype=jnp.int32), 4)
+        batch_ptr = jnp.array([0, 4, 8], dtype=jnp.int32)
+        target_indices = jnp.array([0, 4], dtype=jnp.int32)
+
+        _neighbor_list, neighbor_ptr, _shifts, counts, metadata_valid = batch_cell_list(
+            positions,
+            cutoff=1.0,
+            cell=cells,
+            pbc=pbcs,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            max_neighbors=4,
+            max_total_cells=16,
+            target_indices=target_indices,
+            return_neighbor_list=True,
+            coo_capacity=4,
+            strategy="atom_centric",
+        )
+
+        owners = batch_idx[target_indices]
+        stored = neighbor_ptr[1:] - neighbor_ptr[:-1]
+        np.testing.assert_array_equal(counts, jnp.array([3, 3], dtype=jnp.int32))
+        np.testing.assert_array_equal(stored, jnp.array([3, 1], dtype=jnp.int32))
+        np.testing.assert_array_equal(
+            jnp.bincount(owners, weights=counts, length=2),
+            jnp.array([3, 3], dtype=jnp.float32),
+        )
+        np.testing.assert_array_equal(
+            jnp.bincount(owners, weights=stored, length=2),
+            jnp.array([3, 1], dtype=jnp.float32),
+        )
+        assert int(owners[1]) == 1
+        assert bool(metadata_valid)
+
     def test_jit_auto_falls_back_when_pair_centric_sizing_is_traced(self):
         """``strategy='auto'`` must not expose pair-centric host reads to JIT."""
         atoms_per_system = 200
@@ -1068,8 +1216,8 @@ class TestBatchCellListJIT:
         assert nn.shape == (total_atoms,)
         assert shifts.shape == (total_atoms, max_neighbors, 3)
 
-    def test_jit_explicit_pair_centric_still_requires_concrete_sizing(self):
-        """Explicit pair-centric keeps the concrete launch-sizing contract."""
+    def test_jit_explicit_pair_centric_with_static_launch_matches_atom_centric(self):
+        """Static launch sizing makes batched pair-centric JIT-compatible."""
         atoms_per_system = 200
         total_atoms = atoms_per_system * 2
         box_size = 15.0
@@ -1103,6 +1251,24 @@ class TestBatchCellListJIT:
             ]
         )
         batch_ptr = jnp.array([0, atoms_per_system, total_atoms], dtype=jnp.int32)
+        max_total_cells, cells_per_dimension, neighbor_search_radius = (
+            estimate_batch_cell_list_sizes(
+                positions,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                cell=cells * 1.5,
+                pbc=pbcs,
+                cutoff=6.0,
+            )
+        )
+        pair_centric_total_cells = int(jnp.sum(jnp.prod(cells_per_dimension, axis=1)))
+        pair_centric_r_max = tuple(
+            int(value) for value in jnp.max(neighbor_search_radius, axis=0)
+        )
+        pair_centric_n_outer = compute_batch_pair_centric_n_outer(
+            pair_centric_r_max,
+            False,
+        )
 
         @jax.jit
         def jitted_batch_cell_list(positions, cells, pbcs, batch_idx, batch_ptr):
@@ -1114,12 +1280,137 @@ class TestBatchCellListJIT:
                 batch_idx=batch_idx,
                 batch_ptr=batch_ptr,
                 max_neighbors=128,
-                max_total_cells=32,
+                max_total_cells=max_total_cells,
                 strategy="pair_centric",
+                pair_centric_total_cells=pair_centric_total_cells,
+                pair_centric_n_outer=pair_centric_n_outer,
+                pair_centric_r_max=pair_centric_r_max,
             )
 
-        with pytest.raises(ValueError, match="needs a concrete neighbor_search_radius"):
-            jitted_batch_cell_list(positions, cells, pbcs, batch_idx, batch_ptr)
+        pair_result = jitted_batch_cell_list(
+            positions,
+            cells,
+            pbcs,
+            batch_idx,
+            batch_ptr,
+        )
+        atom_result = batch_cell_list(
+            positions,
+            cutoff=6.0,
+            cell=cells * 1.5,
+            pbc=pbcs,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            max_neighbors=128,
+            max_total_cells=max_total_cells,
+            strategy="atom_centric",
+        )
+
+        assert _compact_pair_shift_set(
+            *pair_result,
+            jnp.arange(total_atoms, dtype=jnp.int32),
+        ) == _compact_pair_shift_set(
+            *atom_result,
+            jnp.arange(total_atoms, dtype=jnp.int32),
+        )
+
+    def test_jit_pair_centric_stale_cell_count_reports_overflow(self):
+        """Live cell-count changes invalidate a compiled launch safely."""
+        atoms_per_system = 32
+        total_atoms = 2 * atoms_per_system
+        box_size = 15.0
+        positions = (
+            jax.random.uniform(
+                jax.random.PRNGKey(45),
+                (total_atoms, 3),
+                dtype=jnp.float32,
+            )
+            * box_size
+        )
+        cells = jnp.stack([jnp.eye(3, dtype=jnp.float32) * box_size] * 2)
+        pbcs = jnp.ones((2, 3), dtype=jnp.bool_)
+        batch_idx = jnp.repeat(jnp.arange(2, dtype=jnp.int32), atoms_per_system)
+        batch_ptr = jnp.array([0, atoms_per_system, total_atoms], dtype=jnp.int32)
+        max_total_cells, cells_per_dimension, neighbor_search_radius = (
+            estimate_batch_cell_list_sizes(
+                positions,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                cell=cells,
+                pbc=pbcs,
+                cutoff=6.0,
+            )
+        )
+        total_cells = int(jnp.sum(jnp.prod(cells_per_dimension, axis=1)))
+        r_max = tuple(int(value) for value in jnp.max(neighbor_search_radius, axis=0))
+        n_outer = compute_batch_pair_centric_n_outer(r_max, False)
+
+        @jax.jit
+        def jitted_batch_cell_list(positions):
+            return batch_cell_list(
+                positions,
+                cutoff=6.0,
+                cell=cells,
+                pbc=pbcs,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                max_neighbors=32,
+                max_total_cells=max_total_cells,
+                strategy="pair_centric",
+                pair_centric_total_cells=total_cells - 1,
+                pair_centric_n_outer=n_outer,
+                pair_centric_r_max=r_max,
+            )
+
+        _, num_neighbors, _ = jitted_batch_cell_list(positions)
+
+        np.testing.assert_array_equal(
+            np.asarray(num_neighbors), np.full(total_atoms, 33)
+        )
+
+    def test_pair_centric_rejects_inconsistent_static_launch_metadata(self):
+        """Host-static pair-centric metadata must describe one launch grid."""
+        positions = jnp.zeros((2, 3), dtype=jnp.float32)
+        cells = jnp.stack([jnp.eye(3, dtype=jnp.float32) * 10.0] * 2)
+        pbcs = jnp.ones((2, 3), dtype=jnp.bool_)
+        batch_idx = jnp.arange(2, dtype=jnp.int32)
+        batch_ptr = jnp.arange(3, dtype=jnp.int32)
+        r_max = (1, 1, 1)
+
+        with pytest.raises(ValueError, match="must match pair_centric_r_max"):
+            batch_cell_list(
+                positions,
+                cutoff=1.0,
+                cell=cells,
+                pbc=pbcs,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                max_neighbors=4,
+                max_total_cells=16,
+                strategy="pair_centric",
+                pair_centric_total_cells=2,
+                pair_centric_n_outer=1,
+                pair_centric_r_max=r_max,
+            )
+
+        n_outer = compute_batch_pair_centric_n_outer(r_max, False)
+        with pytest.raises(
+            ValueError, match="exceeds the allocated cell-list capacity"
+        ):
+            batch_cell_list(
+                positions,
+                cutoff=1.0,
+                cell=cells,
+                pbc=pbcs,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                max_neighbors=4,
+                max_total_cells=16,
+                strategy="pair_centric",
+                pair_centric_total_cells=17,
+                pair_centric_n_outer=n_outer,
+                pair_centric_r_max=r_max,
+            )
 
 
 class TestBatchCellListReturnNeighborList:
@@ -1423,6 +1714,158 @@ class TestBatchCellListSelectiveRebuildFlags:
         assert jnp.all(nn2 == saved_nn), (
             "num_neighbors must be unchanged when all rebuild_flags are False"
         )
+
+    def test_selective_query_does_not_copy_retained_lists(self, dtype):
+        """Retained rows stay in the in-out buffers; no list-sized temporaries."""
+        num_systems, atoms_per_system, box, cutoff, max_neighbors = (
+            4,
+            256,
+            12.0,
+            4.0,
+            64,
+        )
+        total_atoms = num_systems * atoms_per_system
+        positions = (
+            jax.random.uniform(jax.random.key(0), (total_atoms, 3), dtype=dtype) * box
+        )
+        batch_idx = jnp.repeat(
+            jnp.arange(num_systems, dtype=jnp.int32), atoms_per_system
+        )
+        batch_ptr = jnp.arange(num_systems + 1, dtype=jnp.int32) * atoms_per_system
+        cells = jnp.broadcast_to(jnp.eye(3, dtype=dtype) * box, (num_systems, 3, 3))
+        pbcs = jnp.ones((num_systems, 3), dtype=jnp.bool_)
+        built = batch_build_cell_list(
+            positions,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            cutoff=cutoff,
+            cell=cells,
+            pbc=pbcs,
+        )
+
+        def query(current_positions, matrix, counts, shifts, flags):
+            return batch_query_cell_list(
+                current_positions,
+                batch_idx=batch_idx,
+                batch_ptr=batch_ptr,
+                cutoff=cutoff,
+                cell=cells,
+                pbc=pbcs,
+                cells_per_dimension=built[0],
+                atom_periodic_shifts=built[1],
+                atom_to_cell_mapping=built[2],
+                atoms_per_cell_count=built[3],
+                cell_atom_start_indices=built[4],
+                cell_atom_list=built[5],
+                neighbor_search_radius=built[6],
+                max_neighbors=max_neighbors,
+                neighbor_matrix=matrix,
+                num_neighbors=counts,
+                neighbor_matrix_shifts=shifts,
+                rebuild_flags=flags,
+                strategy="atom_centric",
+            )
+
+        compiled = (
+            jax.jit(query, donate_argnums=(1, 2, 3))
+            .lower(
+                positions,
+                jnp.full((total_atoms, max_neighbors), total_atoms, jnp.int32),
+                jnp.zeros((total_atoms,), jnp.int32),
+                jnp.zeros((total_atoms, max_neighbors, 3), jnp.int32),
+                jnp.arange(num_systems) % 2 == 0,
+            )
+            .compile()
+        )
+        memory = compiled.memory_analysis()
+        if memory is None:
+            pytest.skip("backend does not report compiled memory usage")
+        matrix_bytes = total_atoms * max_neighbors * 4
+        assert memory.temp_size_in_bytes < matrix_bytes
+
+    def test_mixed_rebuild_fixed_coo_keeps_retained_rows_aligned(self, dtype):
+        """Mixed rebuild flags update one system and retain the other in fixed COO."""
+        system_positions = jnp.array(
+            [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            dtype=dtype,
+        )
+        positions = jnp.concatenate((system_positions, system_positions), axis=0)
+        updated_positions = positions.at[2].set(jnp.array([3.0, 0.0, 0.0], dtype=dtype))
+        cells = jnp.stack((jnp.eye(3), jnp.eye(3))).astype(dtype) * 10.0
+        pbcs = jnp.zeros((2, 3), dtype=jnp.bool_)
+        batch_idx = jnp.repeat(jnp.arange(2, dtype=jnp.int32), 3)
+        batch_ptr = jnp.array([0, 3, 6], dtype=jnp.int32)
+        common = {
+            "cutoff": 1.0,
+            "cell": cells,
+            "pbc": pbcs,
+            "batch_idx": batch_idx,
+            "batch_ptr": batch_ptr,
+            "max_neighbors": 4,
+            "strategy": "atom_centric",
+        }
+        (
+            cells_per_dimension,
+            atom_periodic_shifts,
+            atom_to_cell_mapping,
+            atoms_per_cell_count,
+            cell_atom_start_indices,
+            cell_atom_list,
+            neighbor_search_radius,
+            _cell_origin,
+        ) = batch_build_cell_list(
+            positions,
+            cutoff=common["cutoff"],
+            cell=common["cell"],
+            pbc=common["pbc"],
+            batch_idx=common["batch_idx"],
+            batch_ptr=common["batch_ptr"],
+        )
+        query_common = {
+            **common,
+            "cells_per_dimension": cells_per_dimension,
+            "atom_periodic_shifts": atom_periodic_shifts,
+            "atom_to_cell_mapping": atom_to_cell_mapping,
+            "atoms_per_cell_count": atoms_per_cell_count,
+            "cell_atom_start_indices": cell_atom_start_indices,
+            "cell_atom_list": cell_atom_list,
+            "neighbor_search_radius": neighbor_search_radius,
+        }
+        neighbor_matrix, num_neighbors, neighbor_shifts = batch_query_cell_list(
+            positions,
+            **query_common,
+        )
+        rebuild_flags = jnp.array([True, False], dtype=jnp.bool_)
+        updated_matrix, updated_counts, updated_shifts = batch_query_cell_list(
+            updated_positions,
+            neighbor_matrix=neighbor_matrix,
+            num_neighbors=num_neighbors,
+            neighbor_matrix_shifts=neighbor_shifts,
+            rebuild_flags=rebuild_flags,
+            **query_common,
+        )
+        _neighbor_list, neighbor_ptr, _shifts, counts, metadata_valid = (
+            get_fixed_capacity_neighbor_list_from_neighbor_matrix(
+                updated_matrix,
+                updated_counts,
+                capacity=18,
+                neighbor_shift_matrix=updated_shifts,
+                fill_value=positions.shape[0],
+            )
+        )
+
+        np.testing.assert_array_equal(updated_matrix[3:], neighbor_matrix[3:])
+        np.testing.assert_array_equal(updated_counts[3:], num_neighbors[3:])
+        np.testing.assert_array_equal(updated_shifts[3:], neighbor_shifts[3:])
+        assert not np.array_equal(
+            np.asarray(updated_counts[:3]), np.asarray(num_neighbors[:3])
+        )
+        np.testing.assert_array_equal(counts, updated_counts)
+        np.testing.assert_array_equal(
+            neighbor_ptr[1:] - neighbor_ptr[:-1],
+            updated_counts,
+        )
+        assert bool(metadata_valid)
 
     def test_rebuild_updates_data(self, dtype):
         """True flags: rebuilt system data should match a fresh full rebuild."""

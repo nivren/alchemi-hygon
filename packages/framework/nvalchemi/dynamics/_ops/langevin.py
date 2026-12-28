@@ -30,7 +30,10 @@ The BAOAB splitting scheme applies:
 Functions
 ---------
 langevin_half_step
-    Pre-force half: B-A-O-A sequence.
+    Pre-force half: B-A-O-A sequence.  The noise stream is ``random_seed +
+    step_offset[0]`` (``step_offset``: optional read-only int32 device tensor,
+    read when the kernel runs, so a replayed CUDA graph draws fresh noise once
+    the caller advances the counter).
 langevin_finalize
     Post-force half: final B step.
 """
@@ -39,6 +42,12 @@ from __future__ import annotations
 
 import torch
 import torch.library
+
+from nvalchemi.dynamics._ops._bridge import (
+    _scalar_type,
+    _vec_type,
+    _warp_launch_scope,
+)
 from nvalchemiops.backend import BackendSelection
 from nvalchemiops.executor import execute_selected
 
@@ -61,6 +70,7 @@ def _langevin_half_step_warp(
     friction: torch.Tensor,
     random_seed: int,
     batch_idx: torch.Tensor,
+    step_offset: torch.Tensor | None = None,
 ) -> None:
     r"""BAOAB Langevin pre-force half-step (B-A-O-A).
 
@@ -91,27 +101,36 @@ def _langevin_half_step_warp(
         to produce unique random numbers per atom per step.
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
+    step_offset : torch.Tensor, optional
+        One-element ``int32`` tensor on the same device, added to *random_seed*
+        when the kernel runs (``None``: offset 0).  The op only reads it; the
+        caller advances it (``step_offset.add_(1)``), and the advance recorded
+        in a CUDA graph makes every replay draw fresh noise, where a Python
+        ``int`` seed is baked into the captured launch.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        langevin_baoab_half_step as _lang_half,
-    )
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+    from nvalchemiops.dynamics.integrators import langevin_baoab_half_step as _lang_half
 
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
-    _lang_half(
-        wp.from_torch(positions, dtype=vec_t),
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        wp.from_torch(temperature, dtype=scl_t),
-        wp.from_torch(friction, dtype=scl_t),
-        random_seed,
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    with _warp_launch_scope(positions.device):
+        _lang_half(
+            wp.from_torch(positions, dtype=vec_t),
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            wp.from_torch(temperature, dtype=scl_t),
+            wp.from_torch(friction, dtype=scl_t),
+            random_seed,
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+            step_offset=(
+                None
+                if step_offset is None
+                else wp.from_torch(step_offset, dtype=wp.int32)
+            ),
+        )
 
 
 @_langevin_half_step_warp.register_fake
@@ -125,6 +144,7 @@ def _langevin_half_step_fake(
     friction,
     random_seed,
     batch_idx,
+    step_offset=None,
 ) -> None:
     pass
 
@@ -159,21 +179,19 @@ def _langevin_finalize_warp(
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        langevin_baoab_finalize as _lang_finalize,
-    )
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+    from nvalchemiops.dynamics.integrators import langevin_baoab_finalize as _lang_finalize
 
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
-    _lang_finalize(
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces_new, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    with _warp_launch_scope(velocities.device):
+        _lang_finalize(
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces_new, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+        )
 
 
 @_langevin_finalize_warp.register_fake
@@ -191,6 +209,7 @@ def langevin_half_step(
     friction: torch.Tensor,
     random_seed: int,
     batch_idx: torch.Tensor,
+    step_offset: torch.Tensor | None = None,
     *,
     backend: str | None = None,
     selection: BackendSelection | None = None,
@@ -218,6 +237,7 @@ def langevin_half_step(
         friction,
         random_seed,
         batch_idx,
+        step_offset,
     )
 
 

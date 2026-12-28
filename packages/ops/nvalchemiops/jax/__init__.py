@@ -16,19 +16,20 @@
 
 This module provides JAX-compatible wrappers for GPU-accelerated atomistic
 simulation primitives implemented in NVIDIA Warp.
+
+Submodules are imported by path rather than re-exported here; see
+``nvalchemiops.jax.lbfgs`` for the L-BFGS geometry optimizer,
+``nvalchemiops.jax.neighbors`` for neighbor lists, and
+``nvalchemiops.jax.interactions`` for interatomic interactions.
 """
 
-import importlib.util
+import importlib
 
 if importlib.util.find_spec("jax") is None:
     raise ImportError(
         "JAX is required for `nvalchemiops.jax` namespace."
         " Please install via `pip install 'nvalchemiops[jax]'`."
     )
-
-from nvalchemiops import initialize_warp
-
-initialize_warp()
 
 from nvalchemiops.jax.types import (
     get_warp_device,

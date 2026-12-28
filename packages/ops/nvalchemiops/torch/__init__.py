@@ -29,6 +29,8 @@ fire2
 segment_ops
     Differentiable PyTorch wrappers for segmented reductions and broadcasts
     with explicit first- and second-order backward support.
+segment_mm
+    Segmented matrix multiplication with runtime lengths and higher-order gradients.
 """
 
 import importlib.util
@@ -39,33 +41,49 @@ if importlib.util.find_spec("torch") is None:
         " Please install via `pip install 'nvalchemiops[torch]'`."
     )
 
-from nvalchemiops import initialize_warp
+# Keep the upstream custom-op registrations eager when Warp is installed.
+if importlib.util.find_spec("warp") is not None:
+    from nvalchemiops.torch._warp_op_helpers import torch_custom_op
+    from nvalchemiops.torch.fire2 import (
+        fire2_compute_extended_reductions,
+        fire2_step_coord,
+        fire2_step_coord_cell,
+        fire2_step_coord_cell_apply,
+        fire2_step_coord_cell_couple,
+        fire2_step_coord_cell_mix,
+        fire2_step_extended,
+    )
+    from nvalchemiops.torch.lbfgs import (
+        LBFGSCellState,
+        LBFGSState,
+        lbfgs_prepare_cell_state,
+        lbfgs_prepare_state,
+        lbfgs_step_coord,
+        lbfgs_step_coord_cell,
+    )
+    from nvalchemiops.torch.segment_mm import segment_mm
+    from nvalchemiops.torch.segment_ops import (
+        segmented_dot,
+        segmented_matvec,
+        segmented_mean,
+        segmented_mul,
+        segmented_rms_norm,
+        segmented_sum,
+    )
+    from nvalchemiops.torch.types import (
+        get_wp_dtype,
+        get_wp_mat_dtype,
+        get_wp_vec_dtype,
+    )
 
-initialize_warp()
+else:
+    def __getattr__(name: str):
+        if name in __all__:
+            raise ModuleNotFoundError(
+                f"{__name__}.{name} requires warp-lang (import warp)", name="warp"
+            )
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-from nvalchemiops.torch._warp_op_helpers import torch_custom_op
-from nvalchemiops.torch.fire2 import (
-    fire2_compute_extended_reductions,
-    fire2_step_coord,
-    fire2_step_coord_cell,
-    fire2_step_coord_cell_apply,
-    fire2_step_coord_cell_couple,
-    fire2_step_coord_cell_mix,
-    fire2_step_extended,
-)
-from nvalchemiops.torch.segment_ops import (
-    segmented_dot,
-    segmented_matvec,
-    segmented_mean,
-    segmented_mul,
-    segmented_rms_norm,
-    segmented_sum,
-)
-from nvalchemiops.torch.types import (
-    get_wp_dtype,
-    get_wp_mat_dtype,
-    get_wp_vec_dtype,
-)
 
 __all__ = [
     "torch_custom_op",
@@ -79,10 +97,17 @@ __all__ = [
     "fire2_step_coord_cell_apply",
     "fire2_compute_extended_reductions",
     "fire2_step_extended",
+    "segment_mm",
     "segmented_dot",
     "segmented_matvec",
     "segmented_mean",
     "segmented_mul",
     "segmented_rms_norm",
     "segmented_sum",
+    "LBFGSState",
+    "LBFGSCellState",
+    "lbfgs_prepare_state",
+    "lbfgs_prepare_cell_state",
+    "lbfgs_step_coord",
+    "lbfgs_step_coord_cell",
 ]

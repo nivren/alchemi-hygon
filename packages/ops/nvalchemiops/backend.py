@@ -1,6 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Capability registry for device-neutral operation dispatch.
 
 The registry answers only whether a concrete implementation can satisfy an
@@ -23,7 +34,7 @@ BackendRequest: TypeAlias = str | None
 BackendFamily: TypeAlias = str
 ImplementationId: TypeAlias = str
 
-_AUTO_FAMILIES = ("triton", "hip", "torch_reference")
+_KNOWN_FAMILIES = ("triton", "hip", "torch_reference")
 
 
 class BackendUnavailableError(RuntimeError):
@@ -115,8 +126,7 @@ class ImplementationRegistry:
         """Register an implementation, rejecting duplicate stable identifiers."""
         if implementation.implementation_id in self._by_id:
             raise ValueError(
-                "duplicate implementation_id "
-                f"{implementation.implementation_id!r}"
+                f"duplicate implementation_id {implementation.implementation_id!r}"
             )
         if not implementation.operation:
             raise ValueError("implementation operation must be non-empty")
@@ -154,16 +164,12 @@ class ImplementationRegistry:
                 not entrypoint or not entrypoint.isidentifier()
                 for entrypoint in implementation.entrypoints
             ):
-                raise ValueError(
-                    "implementation entrypoints must be valid identifiers"
-                )
+                raise ValueError("implementation entrypoints must be valid identifiers")
             if any(
                 not part or not part.isidentifier()
                 for part in implementation.executor.split(".")
             ):
-                raise ValueError(
-                    "implementation executor must be a dotted module path"
-                )
+                raise ValueError("implementation executor must be a dotted module path")
         self._by_id[implementation.implementation_id] = implementation
         self._implementations.append(implementation)
 
@@ -171,7 +177,9 @@ class ImplementationRegistry:
         """Return metadata for one implementation without importing it."""
         return self._by_id.get(implementation_id)
 
-    def implementations(self, *, operation: str | None = None) -> tuple[Implementation, ...]:
+    def implementations(
+        self, *, operation: str | None = None
+    ) -> tuple[Implementation, ...]:
         """Return registered metadata without importing any executor."""
         if operation is None:
             return tuple(self._implementations)
@@ -279,7 +287,7 @@ class ImplementationRegistry:
             )
 
         if requested == "auto":
-            families = _AUTO_FAMILIES
+            families = ("auto",)
             request_candidates: tuple[Implementation, ...] = ()
             effective_strategy = strategy
         elif requested in self._by_id:
@@ -301,7 +309,7 @@ class ImplementationRegistry:
                 candidates = (
                     implementation
                     for implementation in self._implementations
-                    if implementation.family == family
+                    if requested == "auto" or implementation.family == family
                 )
             matches = self._matching(
                 (
@@ -318,10 +326,14 @@ class ImplementationRegistry:
             )
             if not matches:
                 continue
+            if requested == "auto" and len(matches) > 1:
+                raise BackendUnavailableError(
+                    "Multiple eligible implementations require an explicit selection"
+                )
             implementation = matches[0]
             is_auto = requested == "auto"
             reason = (
-                "auto selected the highest-priority verified capability"
+                "auto selected the only eligible verified capability"
                 if is_auto
                 else "explicit verified implementation capability"
             )
@@ -359,7 +371,7 @@ class ImplementationRegistry:
         known = {
             "auto",
             "warp",
-            *_AUTO_FAMILIES,
+            *_KNOWN_FAMILIES,
             *self._by_id,
             *(item.family for item in self._implementations),
         }

@@ -40,17 +40,18 @@ __all__ = ["StageTimingHook"]
 
 def _get_dynamics_stage_type() -> type[Enum]:
     """Import and return the dynamics stage enum on demand."""
-    from nvalchemi._dynamics_stage import DynamicsStage
+    from nvalchemi.dynamics.base import DynamicsStage
 
     return DynamicsStage
 
 
 def _stage_domain(stage: Enum) -> str:
     """Return a stable domain label for a stage enum."""
-    from nvalchemi._dynamics_stage import DynamicsStage
-
     stage_type = type(stage)
-    if stage_type is DynamicsStage:
+    if (
+        stage_type.__name__ == "DynamicsStage"
+        and stage_type.__module__ == "nvalchemi.dynamics.base"
+    ):
         return "dynamics"
     return "custom"
 
@@ -79,7 +80,8 @@ class StageTimingHook:
     profiled_stages : set[Enum] | {"all", "step", "detailed"}
         Which stages to instrument.
 
-        * ``"all"`` (default): every dynamics stage except ``ON_CONVERGE``.
+        * ``"all"`` (default): every dynamics stage except ``ON_CONVERGE`` and
+          ``ON_GRADUATE``.
         * ``"step"``: ``BEFORE_STEP`` and ``AFTER_STEP`` only.
         * ``"detailed"``: all stages from ``BEFORE_STEP`` through
           ``AFTER_STEP`` (excluding ``ON_CONVERGE``).
@@ -155,7 +157,9 @@ class StageTimingHook:
             dynamics_stage = _get_dynamics_stage_type()
             if profiled_stages == "all":
                 resolved = {
-                    s for s in dynamics_stage if s != dynamics_stage.ON_CONVERGE
+                    s
+                    for s in dynamics_stage
+                    if s not in (dynamics_stage.ON_CONVERGE, dynamics_stage.ON_GRADUATE)
                 }
             elif profiled_stages == "step":
                 resolved = {dynamics_stage.BEFORE_STEP, dynamics_stage.AFTER_STEP}

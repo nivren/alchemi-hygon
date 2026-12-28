@@ -55,16 +55,18 @@ from __future__ import annotations
 
 import inspect
 
+from nvalchemi.dynamics._ops.stress import stress_to_cell_force
+
 import torch
 import torch.library
 
 from nvalchemi.dynamics._ops._bridge import _mat_type, _scalar_type, _vec_type
-from nvalchemi.dynamics._ops.stress import stress_to_cell_force
 
 
 def _vec9_type(dtype: torch.dtype):
     """Return the warp vec9 type matching the given torch float dtype."""
-    from nvalchemiops.dynamics.integrators.npt import vec9d, vec9f
+    from nvalchemiops.dynamics.integrators.npt import vec9d
+    from nvalchemiops.dynamics.integrators.npt import vec9f
 
     return vec9f if dtype == torch.float32 else vec9d
 
@@ -296,9 +298,7 @@ def compute_scalar_pressure(
         Output buffer ``[M]``, same dtype.  Written in-place.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        compute_scalar_pressure as _compute_P_scalar,
-    )
+    from nvalchemiops.dynamics.integrators import compute_scalar_pressure as _compute_P_scalar
 
     dtype = pressure_tensor.dtype
     vec9_t = _vec9_type(dtype)
@@ -342,9 +342,7 @@ def compute_barostat_mass(
         Output buffer ``[M]``, same dtype.  Written in-place.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        compute_barostat_mass as _compute_baro_mass,
-    )
+    from nvalchemiops.dynamics.integrators import compute_barostat_mass as _compute_baro_mass
 
     dtype = masses_out.dtype
     scl_t = _scalar_type(dtype)
@@ -405,9 +403,7 @@ def nph_barostat_half_step(
         Per-system timestep ``[M]``, same dtype.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        nph_barostat_half_step as _nph_baro_half,
-    )
+    from nvalchemiops.dynamics.integrators import nph_barostat_half_step as _nph_baro_half
 
     dtype = cell_velocity.dtype
     mat_t = _mat_type(dtype)
@@ -486,9 +482,7 @@ def nph_velocity_half_step(
         or ``"triclinic"``.  Default ``"isotropic"``.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        nph_velocity_half_step as _nph_vel_half,
-    )
+    from nvalchemiops.dynamics.integrators import nph_velocity_half_step as _nph_vel_half
 
     N = velocities.shape[0]
     dtype = velocities.dtype
@@ -569,9 +563,7 @@ def npt_barostat_half_step(
         Per-system timestep ``[M]``, same dtype.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        npt_barostat_half_step as _npt_baro_half,
-    )
+    from nvalchemiops.dynamics.integrators import npt_barostat_half_step as _npt_baro_half
 
     dtype = cell_velocity.dtype
     mat_t = _mat_type(dtype)
@@ -664,9 +656,7 @@ def npt_thermostat_half_step(
         Per-system timestep ``[M]``, same dtype.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        npt_thermostat_half_step as _npt_thermo_half,
-    )
+    from nvalchemiops.dynamics.integrators import npt_thermostat_half_step as _npt_thermo_half
 
     dtype = eta.dtype
     scl_t = _scalar_type(dtype)
@@ -746,9 +736,7 @@ def npt_velocity_half_step(
         or ``"triclinic"``.  Default ``"isotropic"``.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        npt_velocity_half_step as _npt_vel_half,
-    )
+    from nvalchemiops.dynamics.integrators import npt_velocity_half_step as _npt_vel_half
 
     N = velocities.shape[0]
     dtype = velocities.dtype

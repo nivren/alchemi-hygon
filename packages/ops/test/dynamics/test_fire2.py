@@ -36,6 +36,7 @@ import numpy as np
 import pytest
 import torch
 import warp as wp
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from nvalchemiops.dynamics.optimizers import (
     fire2_apply_step,
@@ -57,6 +58,9 @@ from nvalchemiops.torch.fire2 import (
 # ==============================================================================
 
 DEVICES = ["cuda:0"]
+CPU_AND_CUDA_DEVICES = ["cpu"] + (
+    ["cuda:0"] if wp.is_cuda_available() and torch.cuda.is_available() else []
+)
 
 DTYPE_CONFIGS = [
     pytest.param(wp.vec3f, wp.float32, np.float32, id="float32"),
@@ -250,8 +254,8 @@ def make_fire2_scratch(M, dtype_scalar, device):
     return vf, v_sumsq, f_sumsq, max_norm
 
 
-def _pack_upper_triangular_cell_np(cell: np.ndarray) -> np.ndarray:
-    """Pack one upper-triangular cell matrix into the 2x3 FIRE2 layout."""
+def _pack_lower_triangular_cell_np(cell: np.ndarray) -> np.ndarray:
+    """Pack one lower-triangular cell matrix into the 2x3 FIRE2 layout."""
     return np.array(
         [
             [cell[0, 0], cell[1, 0], cell[2, 0]],
@@ -261,8 +265,8 @@ def _pack_upper_triangular_cell_np(cell: np.ndarray) -> np.ndarray:
     )
 
 
-def _unpack_upper_triangular_cell_np(packed: np.ndarray) -> np.ndarray:
-    """Unpack the 2x3 FIRE2 cell layout into a 3x3 upper-triangular matrix."""
+def _unpack_lower_triangular_cell_np(packed: np.ndarray) -> np.ndarray:
+    """Unpack the 2x3 FIRE2 cell layout into a 3x3 lower-triangular matrix."""
     return np.array(
         [
             [packed[0, 0], 0.0, 0.0],
@@ -276,9 +280,9 @@ def _unpack_upper_triangular_cell_np(packed: np.ndarray) -> np.ndarray:
 def _fractional_coordinates_np(
     positions: np.ndarray, cells: np.ndarray, batch_idx: np.ndarray
 ) -> np.ndarray:
-    """Compute fractional coordinates for row-major NumPy position arrays."""
-    cells_inv_t = np.linalg.inv(cells)[batch_idx].transpose(0, 2, 1)
-    return np.einsum("ni,nij->nj", positions, cells_inv_t)
+    """Compute fractional coordinates for row-major NumPy positions and row-cell matrices."""
+    cells_inv = np.linalg.inv(cells)[batch_idx]
+    return np.einsum("ni,nij->nj", positions, cells_inv)
 
 
 def _fire2_coord_cell_reference_step(
@@ -303,10 +307,10 @@ def _fire2_coord_cell_reference_step(
     cell_force_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Single-system NumPy reference for the coupled FIRE2 variable-cell step."""
-    ext_vel = np.vstack([velocities, _pack_upper_triangular_cell_np(cell_velocities)])
+    ext_vel = np.vstack([velocities, _pack_lower_triangular_cell_np(cell_velocities)])
     cell_force_divisor = positions.shape[0] * cell_force_scale
     ext_forces = np.vstack(
-        [forces, _pack_upper_triangular_cell_np(cell_force / cell_force_divisor)]
+        [forces, _pack_lower_triangular_cell_np(cell_force / cell_force_divisor)]
     )
 
     dt_old = dt[0]
@@ -334,15 +338,15 @@ def _fire2_coord_cell_reference_step(
     ext_vel_mixed = (1.0 - alpha_new) * ext_vel_half + alpha_new * ratio * ext_forces
 
     velocities_mixed = ext_vel_mixed[: positions.shape[0]]
-    cell_velocities_mixed = _unpack_upper_triangular_cell_np(
+    cell_velocities_mixed = _unpack_lower_triangular_cell_np(
         ext_vel_mixed[positions.shape[0] :]
     )
 
     factor = -0.5 if vf <= 0.0 else 1.0
     raw_cell_step = factor * dt_new * cell_velocities_mixed
-    transform = (cell + raw_cell_step) @ np.linalg.inv(cell)
+    transform = np.linalg.inv(cell) @ (cell + raw_cell_step)
     raw_displacement = (
-        positions @ transform.T + factor * dt_new * velocities_mixed - positions
+        positions @ transform + factor * dt_new * velocities_mixed - positions
     )
     max_norm = np.linalg.norm(raw_displacement, axis=1).max()
     inv = min(1.0, maxstep / max_norm) if max_norm > 0.0 else 1.0
@@ -454,6 +458,22 @@ def make_fire2_torch_state(N, M, torch_dtype, device, *, rng=None):
         dt_np.copy(),
         nsteps_np.copy(),
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_torch_fire2_step_uses_current_stream(torch_stream_runner):
+    """FIRE2 consumes event-gated state and exposes updates on the caller's stream."""
+    device = torch.device("cuda:0")
+    source = make_fire2_torch_state(12, 2, torch.float64, device)[:7]
+    actual = tuple(torch.empty_like(tensor) for tensor in source)
+
+    def step(values):
+        fire2_step_coord(*values, **FIRE2_DEFAULTS)
+        return values
+
+    _, snapshots, expected = torch_stream_runner(source, actual, step)
+    for result, reference in zip(snapshots, expected, strict=True):
+        torch.testing.assert_close(result, reference)
 
 
 def make_fire2_variable_state(
@@ -1184,8 +1204,293 @@ class TestFire2Convergence:
 # ==============================================================================
 
 
+class TestFire2TorchRegistration:
+    """Tests for the registered PyTorch FIRE2 operators."""
+
+    def test_fire2_steps_trace_as_custom_ops(self):
+        """Both public FIRE2 steps should trace as opaque nvalchemiops nodes."""
+
+        def coord_step(positions, velocities, forces, batch_idx, alpha, dt, nsteps):
+            fire2_step_coord(
+                positions, velocities, forces, batch_idx, alpha, dt, nsteps
+            )
+
+        def coord_cell_step(
+            positions,
+            velocities,
+            forces,
+            cell,
+            cell_velocities,
+            cell_force,
+            batch_idx,
+            alpha,
+            dt,
+            nsteps,
+        ):
+            fire2_step_coord_cell(
+                positions,
+                velocities,
+                forces,
+                cell,
+                cell_velocities,
+                cell_force,
+                batch_idx,
+                alpha,
+                dt,
+                nsteps,
+            )
+
+        coord_args = (
+            torch.empty(2, 3),
+            torch.empty(2, 3),
+            torch.empty(2, 3),
+            torch.zeros(2, dtype=torch.int32),
+            torch.empty(1),
+            torch.empty(1),
+            torch.empty(1, dtype=torch.int32),
+        )
+        cell_args = (
+            *coord_args[:3],
+            torch.empty(1, 3, 3),
+            torch.empty(1, 3, 3),
+            torch.empty(1, 3, 3),
+            *coord_args[3:],
+        )
+
+        coord_graph = make_fx(coord_step, tracing_mode="fake")(*coord_args)
+        cell_graph = make_fx(coord_cell_step, tracing_mode="fake")(*cell_args)
+
+        coord_node = next(
+            node
+            for node in coord_graph.graph.nodes
+            if node.target is torch.ops.nvalchemiops.fire2_step_coord.default
+        )
+        cell_node = next(
+            node
+            for node in cell_graph.graph.nodes
+            if node.target is torch.ops.nvalchemiops.fire2_step_coord_cell.default
+        )
+        assert len(coord_node.args) == len(
+            torch.ops.nvalchemiops.fire2_step_coord.default._schema.arguments
+        )
+        assert len(cell_node.args) == len(
+            torch.ops.nvalchemiops.fire2_step_coord_cell.default._schema.arguments
+        )
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_coord_step_compiles_fullgraph(self, device):
+        """The coordinate wrapper should match eager execution under compile."""
+        state = make_fire2_torch_state(
+            24, 2, torch.float32, device, rng=np.random.default_rng(71)
+        )[:7]
+        eager_args = tuple(tensor.clone() for tensor in state)
+        compiled_args = tuple(tensor.clone() for tensor in state)
+
+        def run(positions, velocities, forces, batch_idx, alpha, dt, nsteps_inc):
+            fire2_step_coord(
+                positions,
+                velocities,
+                forces,
+                batch_idx,
+                alpha,
+                dt,
+                nsteps_inc,
+                **FIRE2_DEFAULTS,
+            )
+            return positions, velocities, alpha, dt, nsteps_inc
+
+        expected = run(*eager_args)
+        torch._dynamo.reset()
+        compiled = torch.compile(run, fullgraph=True)
+        actual = compiled(*compiled_args)
+        torch.cuda.synchronize()
+
+        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+            torch.testing.assert_close(actual_tensor, expected_tensor)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_coord_cell_step_compiles_fullgraph(self, device):
+        """The variable-cell wrapper should match eager execution under compile."""
+        rng = np.random.default_rng(72)
+        state = make_fire2_torch_state(24, 2, torch.float32, device, rng=rng)[:7]
+        cell = torch.tensor(
+            _make_lower_triangular_cell(2, np.float32, rng=rng),
+            dtype=torch.float32,
+            device=device,
+        )
+        cell_velocities = torch.zeros_like(cell)
+        cell_force = torch.tensor(
+            rng.standard_normal((2, 3, 3)).astype(np.float32) * 0.01,
+            device=device,
+        )
+        args = (
+            *state[:3],
+            cell,
+            cell_velocities,
+            cell_force,
+            *state[3:],
+        )
+        eager_args = tuple(tensor.clone() for tensor in args)
+        compiled_args = tuple(tensor.clone() for tensor in args)
+
+        def run(
+            positions,
+            velocities,
+            forces,
+            cell,
+            cell_velocities,
+            cell_force,
+            batch_idx,
+            alpha,
+            dt,
+            nsteps_inc,
+        ):
+            fire2_step_coord_cell(
+                positions,
+                velocities,
+                forces,
+                cell,
+                cell_velocities,
+                cell_force,
+                batch_idx,
+                alpha,
+                dt,
+                nsteps_inc,
+                **FIRE2_CELL_DEFAULTS,
+            )
+            return positions, velocities, cell, cell_velocities, alpha, dt, nsteps_inc
+
+        expected = run(*eager_args)
+        torch._dynamo.reset()
+        compiled = torch.compile(run, fullgraph=True)
+        actual = compiled(*compiled_args)
+        torch.cuda.synchronize()
+
+        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+            torch.testing.assert_close(actual_tensor, expected_tensor)
+
+
 class TestFire2TorchCoord:
     """Tests for the PyTorch adapter fire2_step_coord."""
+
+    @pytest.mark.parametrize(
+        "device, n_atoms",
+        [
+            *((device, 4096) for device in CPU_AND_CUDA_DEVICES),
+            pytest.param(
+                "cuda:0",
+                1_048_576,
+                marks=[
+                    pytest.mark.gpu,
+                    pytest.mark.slow,
+                    pytest.mark.skipif(
+                        "cuda:0" not in CPU_AND_CUDA_DEVICES, reason="requires CUDA"
+                    ),
+                ],
+                id="large-cuda",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize(
+        "options, sideways_velocity, expected_dt, expected_alpha",
+        [
+            ({"maxstep": 1 / 1024}, 0.0, 1 / 128, 0.25),
+            (
+                {"delaystep": 0, "dtgrow": 2.0, "tmax": 1.0, "maxstep": 1.0},
+                1 / 32,
+                0.25,
+                0.25 * 0.985,
+            ),
+        ],
+        ids=["clamp", "grow"],
+    )
+    def test_coord_step_uses_same_state_for_all_atoms(
+        self,
+        device,
+        n_atoms,
+        dtype,
+        options,
+        sideways_velocity,
+        expected_dt,
+        expected_alpha,
+    ):
+        """Use the same adapted parameters and clamp for every atom."""
+        # The large CUDA case spans enough blocks to expose the race. Use
+        # powers of two so the float32 reductions for these inputs are exact.
+        initial_dt = 1 / 8
+        positions = torch.zeros((n_atoms, 3), device=device, dtype=dtype)
+        velocities = torch.zeros_like(positions)
+        velocities[:, 1] = sideways_velocity
+        forces = torch.zeros_like(positions)
+        forces[:, 0] = 1.0
+        batch_idx = torch.zeros(n_atoms, dtype=torch.int32, device=device)
+        dt = torch.full((1,), initial_dt, device=device, dtype=dtype)
+        alpha = torch.full_like(dt, 0.25)
+        nsteps_inc = torch.zeros(1, dtype=torch.int32, device=device)
+
+        fire2_step_coord(
+            positions, velocities, forces, batch_idx, alpha, dt, nsteps_inc, **options
+        )
+
+        # Expected displacement uses the adapted alpha and includes any clamp.
+        unmixed_fraction = 1 - expected_alpha
+        half_step_speed = math.hypot(initial_dt, sideways_velocity)
+        expected_positions = torch.zeros_like(positions)
+        expected_positions[:, 0] = expected_dt * (
+            unmixed_fraction * initial_dt + expected_alpha * half_step_speed
+        )
+        expected_positions[:, 1] = expected_dt * unmixed_fraction * sideways_velocity
+        torch.testing.assert_close(positions, expected_positions, atol=1e-7, rtol=1e-5)
+        torch.testing.assert_close(dt, torch.full_like(dt, expected_dt))
+        torch.testing.assert_close(alpha, torch.full_like(alpha, expected_alpha))
+        torch.testing.assert_close(nsteps_inc, torch.ones_like(nsteps_inc))
+
+    @pytest.mark.parametrize("device", CPU_AND_CUDA_DEVICES)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_coord_step_adapts_state_across_group_boundary(self, device, dtype):
+        """A downhill group grows its timestep while an uphill group shrinks it."""
+        # The second group starts inside a mix thread's chunk. Its remaining
+        # atoms also start new chunks and must read the same pre-update state.
+        boundary = 3
+        n_atoms = boundary + 4096
+        positions = torch.zeros((n_atoms, 3), device=device, dtype=dtype)
+        velocities = torch.zeros_like(positions)
+        velocities[boundary:, 0] = -0.5
+        forces = torch.zeros_like(positions)
+        forces[:, 0] = 1.0
+        batch_idx = torch.zeros(n_atoms, dtype=torch.int32, device=device)
+        batch_idx[boundary:] = 1
+        dt = torch.tensor([0.125, 0.25], device=device, dtype=dtype)
+        alpha = torch.tensor([0.75, 0.5], device=device, dtype=dtype)
+        nsteps_inc = torch.tensor([2, 7], device=device, dtype=torch.int32)
+
+        fire2_step_coord(
+            positions,
+            velocities,
+            forces,
+            batch_idx,
+            alpha,
+            dt,
+            nsteps_inc,
+            delaystep=0,
+            dtgrow=2.0,
+            dtshrink=0.5,
+            alphashrink=0.5,
+            alpha0=0.25,
+            tmax=1.0,
+            maxstep=1.0,
+        )
+
+        expected_positions = forces * (1 / 32)
+        expected_positions[boundary:] = forces[boundary:] * (1 / 128)
+        torch.testing.assert_close(positions, expected_positions)
+        torch.testing.assert_close(
+            velocities[boundary:], torch.zeros_like(velocities[boundary:])
+        )
+        torch.testing.assert_close(dt, dt.new_tensor([0.25, 0.125]))
+        torch.testing.assert_close(alpha, alpha.new_tensor([0.375, 0.25]))
+        torch.testing.assert_close(nsteps_inc, nsteps_inc.new_tensor([3, 0]))
 
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("torch_dtype", [torch.float32, torch.float64])
@@ -2517,7 +2822,7 @@ class TestFire2EdgeCases:
         """fire2_step with zero forces but non-zero velocities stays finite.
 
         When all forces are zero but velocities are non-zero: P=v.f=0 (uphill),
-        the f_sumsq=0 guard ensures ratio=0, and kernel 3 zeros velocities
+        the f_sumsq=0 guard ensures ratio=0, and the clamp kernel zeros velocities
         for the uphill system. All outputs must remain finite.
         """
         N, M = 10, 1
@@ -2784,8 +3089,8 @@ class TestFire2TorchCoordErrors:
 # ==============================================================================
 
 
-def _make_upper_triangular_cell(M, np_dtype, *, rng=None, scale=5.0):
-    """Create random upper-triangular cell matrices (M, 3, 3)."""
+def _make_lower_triangular_cell(M, np_dtype, *, rng=None, scale=5.0):
+    """Create random lower-triangular cell matrices (M, 3, 3)."""
     if rng is None:
         rng = np.random.default_rng(99)
     cells = np.zeros((M, 3, 3), dtype=np_dtype)
@@ -2816,7 +3121,7 @@ class TestFire2TorchCoordCell:
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
 
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -2860,7 +3165,7 @@ class TestFire2TorchCoordCell:
         (pos_a, vel_a, forces, batch_idx, alpha_a, dt_a, nsteps_a, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell_a = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel_a = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.2
@@ -2923,7 +3228,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
@@ -2955,7 +3260,7 @@ class TestFire2TorchCoordCell:
         forces = torch.empty(0, 3, dtype=torch_dtype, device=device)
         batch_idx = torch.empty(0, dtype=torch.int32, device=device)
         cell = torch.tensor(
-            _make_upper_triangular_cell(M, np_dtype),
+            _make_lower_triangular_cell(M, np_dtype),
             dtype=torch_dtype,
             device=device,
         )
@@ -3019,7 +3324,7 @@ class TestFire2TorchCoordCell:
         forces = torch.zeros_like(positions)
         batch_idx = torch.zeros(N, dtype=torch.int32, device=device)
         cell = torch.tensor(
-            _make_upper_triangular_cell(M, np_dtype, rng=rng),
+            _make_lower_triangular_cell(M, np_dtype, rng=rng),
             dtype=torch_dtype,
             device=device,
         )
@@ -3044,20 +3349,39 @@ class TestFire2TorchCoordCell:
                 **FIRE2_CELL_DEFAULTS,
             )
 
-    @pytest.mark.parametrize("device", DEVICES)
-    def test_cell_only_motion_preserves_fractional_coordinates(self, device):
-        """Cell-only coupled motion preserves atom fractional coordinates."""
+    @pytest.mark.parametrize("device", CPU_AND_CUDA_DEVICES)
+    @pytest.mark.parametrize("torch_dtype", [torch.float32, torch.float64])
+    def test_cell_only_motion_preserves_fractional_coordinates(
+        self, device, torch_dtype
+    ):
+        """Skew row-cell motion preserves fractions across ragged FIRE2 systems."""
         rng = np.random.default_rng(525)
-        N, M = 12, 2
-        torch_dtype = torch.float64
-        np_dtype = np.float64
-        pos_np = rng.standard_normal((N, 3)).astype(np_dtype)
-        batch_idx_np = np.repeat(np.arange(M, dtype=np.int32), N // M)
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
-        cell_force_np = np.zeros((M, 3, 3), dtype=np_dtype)
-        cell_force_np[:, 0, 0] = np.array([0.5, -0.3], dtype=np_dtype)
-        cell_force_np[:, 1, 1] = np.array([0.2, 0.4], dtype=np_dtype)
-        cell_force_np[:, 2, 2] = np.array([-0.1, 0.3], dtype=np_dtype)
+        atom_counts = [3, 6, 5]
+        N, M = sum(atom_counts), len(atom_counts)
+        np_dtype = np.float32 if torch_dtype == torch.float32 else np.float64
+        pos_np = (1.5 * rng.standard_normal((N, 3))).astype(np_dtype)
+        batch_idx_np = np.concatenate(
+            [np.full(n, i, dtype=np.int32) for i, n in enumerate(atom_counts)]
+        )
+        cell_np = np.array(
+            [
+                [[4.0, 0.0, 0.0], [0.65, 4.5, 0.0], [-0.3, 0.45, 5.0]],
+                [[4.4, 0.0, 0.0], [-0.55, 4.2, 0.0], [0.4, 0.3, 4.8]],
+                [[3.8, 0.0, 0.0], [0.7, 4.6, 0.0], [-0.5, -0.35, 4.3]],
+            ],
+            dtype=np_dtype,
+        )
+        cell_force_np = np.array(
+            [
+                [[0.4, 0.0, 0.0], [0.08, 0.3, 0.0], [-0.06, 0.04, 0.35]],
+                [[0.3, 0.0, 0.0], [-0.05, 0.35, 0.0], [0.04, 0.06, 0.25]],
+                [[0.35, 0.0, 0.0], [0.07, 0.25, 0.0], [-0.03, -0.05, 0.4]],
+            ],
+            dtype=np_dtype,
+        )
+        cell_vel_np = np.stack(
+            [-4.0 * cell_force_np[0], 4.0 * cell_force_np[1], 4.0 * cell_force_np[2]]
+        )
 
         positions = torch.tensor(pos_np.copy(), dtype=torch_dtype, device=device)
         velocities = torch.zeros(N, 3, dtype=torch_dtype, device=device)
@@ -3065,12 +3389,13 @@ class TestFire2TorchCoordCell:
         batch_idx = torch.tensor(batch_idx_np, dtype=torch.int32, device=device)
         cell = torch.tensor(cell_np.copy(), dtype=torch_dtype, device=device)
         cell_before = cell.clone()
-        cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
+        cell_vel = torch.tensor(cell_vel_np, dtype=torch_dtype, device=device)
         cell_force = torch.tensor(cell_force_np, dtype=torch_dtype, device=device)
         alpha = torch.full((M,), 0.09, dtype=torch_dtype, device=device)
-        dt = torch.full((M,), 0.05, dtype=torch_dtype, device=device)
-        nsteps_inc = torch.zeros(M, dtype=torch.int32, device=device)
-        defaults = {**FIRE2_CELL_DEFAULTS, "maxstep": 10.0}
+        dt = torch.full((M,), 0.08, dtype=torch_dtype, device=device)
+        nsteps_inc = torch.full((M,), 2, dtype=torch.int32, device=device)
+        maxstep = 0.003
+        defaults = {**FIRE2_CELL_DEFAULTS, "maxstep": maxstep}
 
         frac_before = _fractional_coordinates_np(pos_np, cell_np, batch_idx_np)
 
@@ -3087,13 +3412,30 @@ class TestFire2TorchCoordCell:
             nsteps_inc,
             **defaults,
         )
-        torch.cuda.synchronize()
+        if str(device).startswith("cuda"):
+            torch.cuda.synchronize()
 
         frac_after = _fractional_coordinates_np(
             positions.cpu().numpy(), cell.cpu().numpy(), batch_idx_np
         )
-        np.testing.assert_allclose(frac_after, frac_before, atol=1e-10, rtol=1e-10)
+        tolerance = 4e-5 if np_dtype == np.float32 else 2e-10
+        np.testing.assert_allclose(
+            frac_after, frac_before, atol=tolerance, rtol=tolerance
+        )
         assert not torch.allclose(cell, cell_before)
+        np.testing.assert_array_equal(nsteps_inc.cpu().numpy(), [0, 3, 3])
+        torch.testing.assert_close(
+            cell_vel[0], torch.zeros_like(cell_vel[0]), atol=0.0, rtol=0.0
+        )
+        assert torch.linalg.vector_norm(cell_vel[1:]) > 0
+
+        positions_after = positions.cpu().numpy()
+        displacement = np.linalg.norm(positions_after - pos_np, axis=1)
+        max_displacement = np.array(
+            [displacement[batch_idx_np == i].max() for i in range(M)]
+        )
+        assert np.all(max_displacement <= maxstep + tolerance)
+        assert np.all(dt.cpu().numpy() < 0.08)
 
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("torch_dtype", [torch.float32, torch.float64])
@@ -3109,7 +3451,7 @@ class TestFire2TorchCoordCell:
         alpha_np = np.array([0.07], dtype=np_dtype)
         dt_np = np.array([0.05], dtype=np_dtype)
         nsteps_np = np.array([5], dtype=np.int32)
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)[0]
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)[0]
         cell_vel_np = rng.standard_normal((3, 3)).astype(np_dtype) * 0.05
         cell_vel_np[np.triu_indices(3, k=1)] = 0.0
         cell_force_np = rng.standard_normal((3, 3)).astype(np_dtype) * 0.3
@@ -3196,7 +3538,7 @@ class TestFire2TorchCoordCell:
         bidx_np = np.concatenate(
             [np.full(n, i, dtype=np.int32) for i, n in enumerate(atom_counts)]
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell_vel_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.04
         cell_vel_np[:, np.triu_indices(3, k=1)[0], np.triu_indices(3, k=1)[1]] = 0.0
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.25
@@ -3300,7 +3642,7 @@ class TestFire2TorchCoordCell:
         vel_np = rng.standard_normal((N, 3)).astype(np_dtype) * 0.2
         forces_np = -vel_np.copy()
         batch_idx_np = np.zeros(N, dtype=np.int32)
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell_vel_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.05
         cell_vel_np[:, np.triu_indices(3, k=1)[0], np.triu_indices(3, k=1)[1]] = 0.0
         cell_force_np = -cell_vel_np.copy()
@@ -3351,7 +3693,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3402,7 +3744,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3440,7 +3782,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3547,7 +3889,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3587,7 +3929,7 @@ class TestFire2TorchCoordCell:
         (pos, vel, forces, batch_idx, alpha, dt, nsteps_inc, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3625,7 +3967,7 @@ class TestFire2TorchCoordCell:
         (pos_a, vel_a, forces, batch_idx, alpha_a, dt_a, nsteps_a, *_) = (
             make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
         )
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell_a = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel_a = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3749,7 +4091,7 @@ class TestFire2TorchCoordCell:
         dt = torch.full((M,), 0.05, dtype=torch_dtype, device=device)
         nsteps_inc = torch.zeros(M, dtype=torch.int32, device=device)
 
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell = torch.tensor(cell_np, dtype=torch_dtype, device=device)
         cell_vel = torch.zeros(M, 3, 3, dtype=torch_dtype, device=device)
         cell_force_np = rng.standard_normal((M, 3, 3)).astype(np_dtype) * 0.01
@@ -3795,7 +4137,7 @@ class TestFire2TorchCoordCell:
         vel_np = np.zeros((N, 3), dtype=np_dtype)
         forces_np = np.zeros((N, 3), dtype=np_dtype)
         batch_idx_np = np.repeat(np.arange(M, dtype=np.int32), N // M)
-        cell_np = _make_upper_triangular_cell(M, np_dtype, rng=rng)
+        cell_np = _make_lower_triangular_cell(M, np_dtype, rng=rng)
         cell_force_np = np.zeros((M, 3, 3), dtype=np_dtype)
         cell_force_np[:, 0, 0] = np.array([0.8, -0.6], dtype=np_dtype)
         cell_force_np[:, 1, 1] = np.array([0.4, 0.5], dtype=np_dtype)
@@ -4041,7 +4383,7 @@ class TestFire2ComputeReductions:
                 make_fire2_torch_state(N, M, torch_dtype, device, rng=rng)
             )
             cell = torch.tensor(
-                _make_upper_triangular_cell(M, np_dtype, rng=rng),
+                _make_lower_triangular_cell(M, np_dtype, rng=rng),
                 dtype=torch_dtype,
                 device=device,
             )
@@ -4155,7 +4497,7 @@ class TestFire2ComputeReductions:
                 rng.standard_normal((N, 3)).astype(np_dtype), device=device
             )
             cell = torch.tensor(
-                _make_upper_triangular_cell(M, np_dtype, rng=rng),
+                _make_lower_triangular_cell(M, np_dtype, rng=rng),
                 dtype=torch_dtype,
                 device=device,
             )
@@ -4246,7 +4588,7 @@ class TestFire2ComputeReductions:
                     rng.standard_normal((N, 3)).astype(np_dtype), device=device
                 ),
                 torch.tensor(
-                    _make_upper_triangular_cell(M, np_dtype, rng=rng),
+                    _make_lower_triangular_cell(M, np_dtype, rng=rng),
                     dtype=torch_dtype,
                     device=device,
                 ),
@@ -4325,3 +4667,810 @@ class TestFire2ComputeReductions:
         torch.testing.assert_close(vd, vr, rtol=rtol, atol=rtol)
         torch.testing.assert_close(dd, dr, rtol=rtol, atol=rtol)
         torch.testing.assert_close(ad, ar, rtol=rtol, atol=rtol)
+
+
+class TestFire2CellTermPrecision:
+    """The cell sums are reduced directly, not as (atoms + cell) - atoms.
+
+    Many atoms with large forces and a small cell force make the atom sums
+    dwarf the cell sums, so a subtraction in fp32 cancels most digits.
+    """
+
+    M = 2
+    PER = 6000
+
+    @classmethod
+    def _state(cls, device):
+        M, per = cls.M, cls.PER
+        N = M * per
+        g = torch.Generator(device="cpu").manual_seed(0)
+        f32 = torch.float32
+
+        def r(*shape, scale=1.0):
+            return (torch.randn(*shape, generator=g, dtype=f32) * scale).to(device)
+
+        return dict(
+            positions=torch.rand(N, 3, generator=g, dtype=f32).to(device),
+            velocities=r(N, 3),
+            forces=r(N, 3, scale=10.0),
+            cell=(torch.eye(3, dtype=f32) * 10).expand(M, 3, 3).contiguous().to(device),
+            cell_velocities=r(M, 3, 3, scale=1e-2),
+            cell_force=r(M, 3, 3, scale=1e-2 * per),
+            batch_idx=torch.arange(
+                M, dtype=torch.int32, device=device
+            ).repeat_interleave(per),
+            dt=torch.full((M,), 0.05, dtype=f32, device=device),
+        )
+
+    @staticmethod
+    def _reference(ext_vel, ext_forces, dt, M):
+        """Float64 sums over the 2 cell rows of each system (packed layout)."""
+        ref = []
+        n_ext = ext_vel.shape[0]
+        per = (n_ext - 2 * M) // M
+        for s in range(M):
+            end = (s + 1) * (per + 2)
+            v = ext_vel[end - 2 : end].double()
+            f = ext_forces[end - 2 : end].double()
+            w = v + f * dt[s].double()
+            ref.append(torch.stack([(w * f).sum(), (w * w).sum(), (f * f).sum()]))
+        return torch.stack(ref).T  # (3, M)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_extended_reductions_cell_term_is_direct(self, device):
+        """``cell_term`` matches a float64 reference to fp32 precision."""
+        st = self._state(device)
+        N_ext = st["positions"].shape[0] + 2 * self.M
+        ev = torch.empty(N_ext, 3, dtype=torch.float32, device=device)
+        ef = torch.empty_like(ev)
+        _, cell_t = fire2_compute_extended_reductions(
+            st["positions"],
+            st["velocities"],
+            st["forces"],
+            st["cell"],
+            st["cell_velocities"],
+            st["cell_force"],
+            st["batch_idx"],
+            st["dt"],
+            ext_velocities=ev,
+            ext_forces=ef,
+        )
+        ref = self._reference(ev, ef, st["dt"], self.M)
+        got = torch.stack(cell_t).double()
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=0.0)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_mix_hook_cell_term_is_direct(self, device):
+        """With the atom sums zeroed by the hook, the mix sums are the cell sums."""
+        st = self._state(device)
+        M = self.M
+        N_ext = st["positions"].shape[0] + 2 * M
+        ev = torch.empty(N_ext, 3, dtype=torch.float32, device=device)
+        ef = torch.empty_like(ev)
+        vf, vv, ff, mn = (
+            torch.zeros(M, dtype=torch.float32, device=device) for _ in range(4)
+        )
+
+        def drop_atoms(a, b, c):
+            a.zero_()
+            b.zero_()
+            c.zero_()
+
+        # The mix rewrites the velocities, so take the reference first.
+        ev0 = torch.empty_like(ev)
+        ef0 = torch.empty_like(ef)
+        fire2_compute_extended_reductions(
+            st["positions"],
+            st["velocities"],
+            st["forces"],
+            st["cell"],
+            st["cell_velocities"],
+            st["cell_force"],
+            st["batch_idx"],
+            st["dt"],
+            ext_velocities=ev0,
+            ext_forces=ef0,
+        )
+        ref = self._reference(ev0, ef0, st["dt"], M)
+        fire2_step_coord_cell_mix(
+            st["positions"],
+            st["velocities"],
+            st["forces"],
+            st["cell"],
+            st["cell_velocities"],
+            st["cell_force"],
+            st["batch_idx"],
+            torch.full((M,), 0.09, dtype=torch.float32, device=device),
+            st["dt"].clone(),
+            torch.zeros(M, dtype=torch.int32, device=device),
+            vf=vf,
+            v_sumsq=vv,
+            f_sumsq=ff,
+            max_norm=mn,
+            ext_velocities=ev,
+            ext_forces=ef,
+            reduce_partials=drop_atoms,
+            global_atom_counts=torch.full(
+                (M,), self.PER, dtype=torch.int32, device=device
+            ),
+            **{k: v for k, v in FIRE2_CELL_DEFAULTS.items() if k != "maxstep"},
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            torch.stack([vf, vv, ff]).double(), ref, rtol=1e-4, atol=0.0
+        )
+
+
+class TestFire2PartialSystems:
+    """A caller that holds part of each system reproduces the whole-system step.
+
+    Two shards stand in for two ranks: each holds half of every system's atoms
+    plus its own copy of the replicated state (``alpha``, ``dt``, ``nsteps_inc``,
+    cell and cell velocity). Each hook sums or maxes the partials the other
+    shard contributes, as a collective would.
+    """
+
+    HP = dict(
+        delaystep=0,
+        dtgrow=1.05,
+        dtshrink=0.75,
+        alphashrink=0.985,
+        alpha0=0.09,
+        tmax=0.08,
+        tmin=0.005,
+        maxstep=0.02,
+    )
+
+    @staticmethod
+    def _system(device, *, with_cell, seed=7):
+        rng = np.random.default_rng(seed)
+        M, per = 2, 8
+        N = M * per
+        dtype = torch.float64
+
+        def t(a):
+            return torch.tensor(a, dtype=dtype, device=device)
+
+        data = {
+            "positions": t(rng.random((N, 3)) * 5.0),
+            "velocities": t(rng.standard_normal((N, 3)) * 0.05),
+            "forces": t(rng.standard_normal((N, 3))),
+            "batch_idx": torch.arange(
+                M, device=device, dtype=torch.int32
+            ).repeat_interleave(per),
+            "alpha": torch.full((M,), 0.09, dtype=dtype, device=device),
+            "dt": t(np.array([0.05, 0.03])),
+            "nsteps_inc": torch.zeros(M, dtype=torch.int32, device=device),
+        }
+        if with_cell:
+            data["cell"] = t(_make_lower_triangular_cell(M, np.float64, scale=6.0))
+            data["cell_velocities"] = t(rng.standard_normal((M, 3, 3)) * 0.01)
+            data["cell_force"] = t(rng.standard_normal((M, 3, 3)) * 0.5)
+        return data
+
+    @staticmethod
+    def _shard(data, keep):
+        """Rows ``keep`` of every per-atom field; replicated fields are cloned."""
+        per_atom = ("positions", "velocities", "forces", "batch_idx")
+        return {
+            k: (v[keep].clone() if k in per_atom else v.clone())
+            for k, v in data.items()
+        }
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_coordinate_step_matches_whole_system(self, device):
+        full = self._system(device, with_cell=False)
+        ref = {k: v.clone() for k, v in full.items()}
+        fire2_step_coord(
+            ref["positions"],
+            ref["velocities"],
+            ref["forces"],
+            ref["batch_idx"],
+            ref["alpha"],
+            ref["dt"],
+            ref["nsteps_inc"],
+            **self.HP,
+        )
+
+        idx = torch.arange(full["positions"].shape[0], device=device)
+        keeps = [idx[idx % 2 == 0], idx[idx % 2 == 1]]
+
+        def run(shard, partials, max_norm):
+            """One shard's step; ``partials`` / ``max_norm`` come from the peers."""
+            seen = {}
+
+            def sum_partials(vf, vv, ff):
+                seen["local"] = (vf.clone(), vv.clone(), ff.clone())
+                for buf, other in zip((vf, vv, ff), partials):
+                    buf += other
+
+            def max_reduce(mn):
+                seen["max"] = mn.clone()
+                if max_norm is not None:
+                    torch.maximum(mn, max_norm, out=mn)
+
+            fire2_step_coord(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                reduce_partials=sum_partials,
+                reduce_max_norm=max_reduce,
+                **self.HP,
+            )
+            return seen
+
+        zero = tuple(
+            torch.zeros(2, dtype=torch.float64, device=device) for _ in range(3)
+        )
+        # Pass 1 on clones: each shard's local partials, then the maxima that
+        # follow from the combined partials.
+        local = [run(self._shard(full, k), zero, None)["local"] for k in keeps]
+        combined = tuple(local[0][q] + local[1][q] for q in range(3))
+        peers = [tuple(combined[q] - loc[q] for q in range(3)) for loc in local]
+        maxima = [
+            run(self._shard(full, k), peers[i], None)["max"]
+            for i, k in enumerate(keeps)
+        ]
+        global_max = torch.maximum(*maxima)
+        shards = [self._shard(full, k) for k in keeps]
+        for i, shard in enumerate(shards):
+            run(shard, peers[i], global_max)
+
+        for key in ("positions", "velocities"):
+            merged = torch.empty_like(ref[key])
+            for shard, keep in zip(shards, keeps):
+                merged[keep] = shard[key]
+            torch.testing.assert_close(merged, ref[key], rtol=1e-12, atol=1e-12)
+        for shard in shards:
+            for key in ("alpha", "dt", "nsteps_inc"):
+                torch.testing.assert_close(shard[key], ref[key], rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_variable_cell_step_matches_whole_system(self, device):
+        full = self._system(device, with_cell=True)
+        ref = {k: v.clone() for k, v in full.items()}
+        fire2_step_coord_cell(
+            ref["positions"],
+            ref["velocities"],
+            ref["forces"],
+            ref["cell"],
+            ref["cell_velocities"],
+            ref["cell_force"],
+            ref["batch_idx"],
+            ref["alpha"],
+            ref["dt"],
+            ref["nsteps_inc"],
+            **self.HP,
+        )
+
+        n_atoms = full["positions"].shape[0]
+        idx = torch.arange(n_atoms, device=device)
+        keeps = [idx[idx % 2 == 0], idx[idx % 2 == 1]]
+        counts = torch.bincount(full["batch_idx"].long(), minlength=2)
+
+        def mix(shard, partials):
+            seen = {}
+
+            def sum_partials(vf, vv, ff):
+                seen["local"] = (vf.clone(), vv.clone(), ff.clone())
+                for buf, other in zip((vf, vv, ff), partials):
+                    buf += other
+
+            vf = torch.zeros(2, dtype=torch.float64, device=device)
+            vv, ff, mn = (
+                torch.zeros_like(vf),
+                torch.zeros_like(vf),
+                torch.zeros_like(vf),
+            )
+            fire2_step_coord_cell_mix(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["cell_force"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                vf=vf,
+                v_sumsq=vv,
+                f_sumsq=ff,
+                max_norm=mn,
+                reduce_partials=sum_partials,
+                global_atom_counts=counts,
+                **{k: v for k, v in self.HP.items() if k != "maxstep"},
+            )
+            seen["vf"], seen["max_norm"] = vf, mn
+            return seen
+
+        zero = tuple(
+            torch.zeros(2, dtype=torch.float64, device=device) for _ in range(3)
+        )
+        local = [mix(self._shard(full, k), zero)["local"] for k in keeps]
+        combined = tuple(local[0][q] + local[1][q] for q in range(3))
+        peers = [tuple(combined[q] - loc[q] for q in range(3)) for loc in local]
+
+        shards = [self._shard(full, k) for k in keeps]
+        seen = [mix(shard, peers[i]) for i, shard in enumerate(shards)]
+        for shard, s in zip(shards, seen):
+            fire2_step_coord_cell_couple(
+                shard["positions"],
+                shard["velocities"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["dt"],
+                s["vf"],
+                shard["batch_idx"],
+                s["max_norm"],
+            )
+        global_max = torch.maximum(seen[0]["max_norm"], seen[1]["max_norm"])
+        for shard, s in zip(shards, seen):
+            s["max_norm"].copy_(global_max)
+            fire2_step_coord_cell_apply(
+                shard["positions"],
+                shard["velocities"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["dt"],
+                s["vf"],
+                shard["batch_idx"],
+                s["max_norm"],
+                maxstep=self.HP["maxstep"],
+            )
+
+        for key in ("positions", "velocities"):
+            merged = torch.empty_like(ref[key])
+            for shard, keep in zip(shards, keeps):
+                merged[keep] = shard[key]
+            torch.testing.assert_close(merged, ref[key], rtol=1e-11, atol=1e-11)
+        for shard in shards:
+            for key in ("cell", "cell_velocities", "alpha", "dt", "nsteps_inc"):
+                torch.testing.assert_close(shard[key], ref[key], rtol=1e-11, atol=1e-11)
+
+    # Which atoms each emulated rank holds (N=16: atoms 0-7 are system 0, 8-15
+    # are system 1). ``None`` entries are filled in by ``_layout``.
+    LAYOUTS = {
+        "each_rank_lacks_a_system": (slice(0, 8), slice(8, 16)),
+        "one_rank_lacks_a_system": (slice(0, 12), slice(12, 16)),
+        "empty_rank": (slice(0, 16), slice(0, 0)),
+        "empty_middle_rank": (slice(0, 6), slice(0, 0), slice(6, 16)),
+    }
+
+    @classmethod
+    def _layout(cls, name, device):
+        idx = torch.arange(16, device=device)
+        return [idx[s] for s in cls.LAYOUTS[name]]
+
+    @staticmethod
+    def _make_uphill(full, system):
+        """Point system ``system`` uphill (vf <= 0) so alpha and dt change."""
+        mask = full["batch_idx"] == system
+        full["velocities"][mask] = -full["forces"][mask]
+        full["alpha"].fill_(0.05)
+        full["nsteps_inc"].fill_(3)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    @pytest.mark.parametrize("uphill", [0, 1])
+    @pytest.mark.parametrize("layout", list(LAYOUTS))
+    def test_coordinate_controls_match_on_every_shard(self, device, layout, uphill):
+        """Alpha, dt and nsteps_inc agree with the whole-system step on every shard.
+
+        Includes shards that hold no atom of a system and shards with no atoms.
+        """
+        full = self._system(device, with_cell=False)
+        self._make_uphill(full, uphill)
+        initial = {k: full[k].clone() for k in ("alpha", "dt", "nsteps_inc")}
+        ref = {k: v.clone() for k, v in full.items()}
+        fire2_step_coord(
+            ref["positions"],
+            ref["velocities"],
+            ref["forces"],
+            ref["batch_idx"],
+            ref["alpha"],
+            ref["dt"],
+            ref["nsteps_inc"],
+            **self.HP,
+        )
+        # The controls must actually move for both systems.
+        for key in ("alpha", "dt", "nsteps_inc"):
+            assert (ref[key] != initial[key]).all()
+
+        keeps = self._layout(layout, device)
+        zero = tuple(
+            torch.zeros(2, dtype=torch.float64, device=device) for _ in range(3)
+        )
+
+        def run(shard, peers, peer_max):
+            seen = {}
+
+            def sum_partials(vf, vv, ff):
+                seen["local"] = (vf.clone(), vv.clone(), ff.clone())
+                for buf, other in zip((vf, vv, ff), peers):
+                    buf += other
+
+            def max_reduce(mn):
+                seen["max"] = mn.clone()
+                if peer_max is not None:
+                    torch.maximum(mn, peer_max, out=mn)
+
+            fire2_step_coord(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                reduce_partials=sum_partials,
+                reduce_max_norm=max_reduce,
+                **self.HP,
+            )
+            return seen
+
+        local = [run(self._shard(full, k), zero, None)["local"] for k in keeps]
+        combined = tuple(sum(loc[q] for loc in local) for q in range(3))
+        peers = [tuple(combined[q] - loc[q] for q in range(3)) for loc in local]
+        maxima = [
+            run(self._shard(full, k), peers[i], None)["max"]
+            for i, k in enumerate(keeps)
+        ]
+        global_max = torch.stack(maxima).max(dim=0).values
+        shards = [self._shard(full, k) for k in keeps]
+        for i, shard in enumerate(shards):
+            run(shard, peers[i], global_max)
+
+        for key in ("positions", "velocities"):
+            merged = torch.empty_like(ref[key])
+            for shard, keep in zip(shards, keeps):
+                merged[keep] = shard[key]
+            torch.testing.assert_close(merged, ref[key], rtol=1e-12, atol=1e-12)
+        for shard in shards:
+            for key in ("alpha", "dt", "nsteps_inc"):
+                torch.testing.assert_close(shard[key], ref[key], rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    @pytest.mark.parametrize("compute_reductions", [True, False])
+    @pytest.mark.parametrize("hooks", ["partials", "max_norm", "both"])
+    def test_coordinate_hook_combinations(self, device, hooks, compute_reductions):
+        """Each hook combination, with ``compute_reductions`` on and off.
+
+        ``reduce_partials`` replaces ``compute_reductions``. With only
+        ``reduce_max_norm``, ``compute_reductions=False`` must keep the caller's
+        whole-system sums, and ``True`` mixes against the local sums.
+        """
+        use_partials = hooks in ("partials", "both")
+        use_max = hooks in ("max_norm", "both")
+        whole = use_partials or not compute_reductions
+        full = self._system(device, with_cell=False)
+        self._make_uphill(full, 1)
+        ref = {k: v.clone() for k, v in full.items()}
+        sums = tuple(torch.zeros(2, dtype=torch.float64, device=device) for _ in "abc")
+        fire2_step_coord(
+            ref["positions"],
+            ref["velocities"],
+            ref["forces"],
+            ref["batch_idx"],
+            ref["alpha"],
+            ref["dt"],
+            ref["nsteps_inc"],
+            vf=sums[0],
+            v_sumsq=sums[1],
+            f_sumsq=sums[2],
+            **self.HP,
+        )
+        # Alternate atoms: every shard holds both systems, so local sums differ
+        # from the whole-system sums. Whole-system cases also drop a system.
+        idx = torch.arange(full["positions"].shape[0], device=device)
+        keeps = (
+            self._layout("each_rank_lacks_a_system", device)
+            if whole
+            else [idx[idx % 2 == 0], idx[idx % 2 == 1]]
+        )
+        zero = tuple(torch.zeros_like(x) for x in sums)
+
+        def run(shard, peers, peer_max):
+            seen = {}
+
+            def sum_partials(vf, vv, ff):
+                seen["local"] = (vf.clone(), vv.clone(), ff.clone())
+                for buf, other in zip((vf, vv, ff), peers):
+                    buf += other
+
+            def max_reduce(mn):
+                seen["max"] = mn.clone()
+                if peer_max is not None:
+                    torch.maximum(mn, peer_max, out=mn)
+
+            kwargs = {}
+            if use_partials:
+                kwargs["reduce_partials"] = sum_partials
+            if use_max:
+                kwargs["reduce_max_norm"] = max_reduce
+            if not compute_reductions and not use_partials:
+                kwargs.update(
+                    vf=sums[0].clone(),
+                    v_sumsq=sums[1].clone(),
+                    f_sumsq=sums[2].clone(),
+                    compute_reductions=False,
+                )
+            fire2_step_coord(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                **kwargs,
+                **self.HP,
+            )
+            return seen
+
+        peers = [zero] * len(keeps)
+        if use_partials:
+            local = [run(self._shard(full, k), zero, None)["local"] for k in keeps]
+            combined = tuple(sum(loc[q] for loc in local) for q in range(3))
+            peers = [tuple(combined[q] - loc[q] for q in range(3)) for loc in local]
+        global_max = None
+        if use_max:
+            maxima = [
+                run(self._shard(full, k), peers[i], None)["max"]
+                for i, k in enumerate(keeps)
+            ]
+            global_max = torch.stack(maxima).max(dim=0).values
+        shards = [self._shard(full, k) for k in keeps]
+        for i, shard in enumerate(shards):
+            run(shard, peers[i], global_max)
+
+        if whole:
+            # Without ``reduce_max_norm`` each shard clamps by its own norm, so
+            # positions and dt only match the whole system when it is given.
+            for key in ("positions", "velocities") if use_max else ("velocities",):
+                merged = torch.empty_like(ref[key])
+                for shard, keep in zip(shards, keeps):
+                    merged[keep] = shard[key]
+                torch.testing.assert_close(merged, ref[key], rtol=1e-12, atol=1e-12)
+            for shard in shards:
+                for key in (
+                    ("alpha", "dt", "nsteps_inc")
+                    if use_max
+                    else (
+                        "alpha",
+                        "nsteps_inc",
+                    )
+                ):
+                    torch.testing.assert_close(
+                        shard[key], ref[key], rtol=1e-12, atol=1e-12
+                    )
+        else:
+            # Local sums: each shard mixes like a standalone step on its atoms.
+            for shard, keep in zip(shards, keeps):
+                alone = self._shard(full, keep)
+                fire2_step_coord(
+                    alone["positions"],
+                    alone["velocities"],
+                    alone["forces"],
+                    alone["batch_idx"],
+                    alone["alpha"],
+                    alone["dt"],
+                    alone["nsteps_inc"],
+                    **self.HP,
+                )
+                for key in ("velocities", "alpha", "nsteps_inc"):
+                    torch.testing.assert_close(
+                        shard[key], alone[key], rtol=1e-12, atol=1e-12
+                    )
+
+    @pytest.mark.parametrize("device", DEVICES)
+    @pytest.mark.parametrize("uphill", [0, 1])
+    @pytest.mark.parametrize("layout", list(LAYOUTS))
+    def test_variable_cell_controls_match_on_every_shard(self, device, layout, uphill):
+        """Every shard, empty or missing a system, ends the cell step like the whole system.
+
+        Compares positions, velocities, cell, cell velocities, alpha, dt and
+        nsteps_inc, and checks the reduction hook runs exactly once per shard
+        and pass.
+        """
+        full = self._system(device, with_cell=True)
+        self._make_uphill(full, uphill)
+        initial = {k: full[k].clone() for k in ("alpha", "dt", "nsteps_inc")}
+        ref = {k: v.clone() for k, v in full.items()}
+        fire2_step_coord_cell(
+            ref["positions"],
+            ref["velocities"],
+            ref["forces"],
+            ref["cell"],
+            ref["cell_velocities"],
+            ref["cell_force"],
+            ref["batch_idx"],
+            ref["alpha"],
+            ref["dt"],
+            ref["nsteps_inc"],
+            **self.HP,
+        )
+        for key in ("alpha", "dt", "nsteps_inc"):
+            assert (ref[key] != initial[key]).all()
+
+        keeps = self._layout(layout, device)
+        counts = torch.bincount(full["batch_idx"].long(), minlength=2)
+        mix_hp = {k: v for k, v in self.HP.items() if k != "maxstep"}
+
+        def mix(shard, peers):
+            seen = {"calls": 0}
+
+            def sum_partials(vf, vv, ff):
+                seen["calls"] += 1
+                seen["local"] = (vf.clone(), vv.clone(), ff.clone())
+                for buf, other in zip((vf, vv, ff), peers):
+                    buf += other
+
+            vf = torch.zeros(2, dtype=torch.float64, device=device)
+            vv, ff, mn = (
+                torch.zeros_like(vf),
+                torch.zeros_like(vf),
+                torch.zeros_like(vf),
+            )
+            fire2_step_coord_cell_mix(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["cell_force"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                vf=vf,
+                v_sumsq=vv,
+                f_sumsq=ff,
+                max_norm=mn,
+                reduce_partials=sum_partials,
+                global_atom_counts=counts,
+                **mix_hp,
+            )
+            seen["vf"], seen["max_norm"] = vf, mn
+            return seen
+
+        zero = tuple(
+            torch.zeros(2, dtype=torch.float64, device=device) for _ in range(3)
+        )
+        local = []
+        for k in keeps:
+            seen = mix(self._shard(full, k), zero)
+            assert seen["calls"] == 1
+            local.append(seen["local"])
+        combined = tuple(sum(loc[q] for loc in local) for q in range(3))
+        peers = [tuple(combined[q] - loc[q] for q in range(3)) for loc in local]
+
+        shards = [self._shard(full, k) for k in keeps]
+        seen = []
+        for i, shard in enumerate(shards):
+            seen.append(mix(shard, peers[i]))
+            assert seen[-1]["calls"] == 1
+        for shard, s in zip(shards, seen):
+            fire2_step_coord_cell_couple(
+                shard["positions"],
+                shard["velocities"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["dt"],
+                s["vf"],
+                shard["batch_idx"],
+                s["max_norm"],
+            )
+        global_max = torch.stack([s["max_norm"] for s in seen]).max(dim=0).values
+        for shard, s in zip(shards, seen):
+            s["max_norm"].copy_(global_max)
+            fire2_step_coord_cell_apply(
+                shard["positions"],
+                shard["velocities"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["dt"],
+                s["vf"],
+                shard["batch_idx"],
+                s["max_norm"],
+                maxstep=self.HP["maxstep"],
+                whole_system_sums=True,
+            )
+
+        for key in ("positions", "velocities"):
+            merged = torch.empty_like(ref[key])
+            for shard, keep in zip(shards, keeps):
+                merged[keep] = shard[key]
+            torch.testing.assert_close(merged, ref[key], rtol=1e-11, atol=1e-11)
+        for shard in shards:
+            for key in ("cell", "cell_velocities", "alpha", "dt", "nsteps_inc"):
+                torch.testing.assert_close(shard[key], ref[key], rtol=1e-11, atol=1e-11)
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_variable_cell_hook_requires_global_atom_counts(self, device):
+        """A hooked mix without ``global_atom_counts`` raises before any hook runs."""
+        full = self._system(device, with_cell=True)
+        shard = self._shard(full, torch.arange(0, device=device))
+        calls = []
+        with pytest.raises(ValueError, match="global_atom_counts"):
+            fire2_step_coord_cell_mix(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["cell_force"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+                reduce_partials=lambda *sums: calls.append(1),
+            )
+        assert not calls
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_variable_cell_without_hook_still_rejects_missing_system(self, device):
+        """Without a hook, a system with no atoms keeps raising its ValueError."""
+        full = self._system(device, with_cell=True)
+        shard = self._shard(full, torch.arange(8, device=device))
+        with pytest.raises(ValueError, match="at least one atom per system"):
+            fire2_step_coord_cell_mix(
+                shard["positions"],
+                shard["velocities"],
+                shard["forces"],
+                shard["cell"],
+                shard["cell_velocities"],
+                shard["cell_force"],
+                shard["batch_idx"],
+                shard["alpha"],
+                shard["dt"],
+                shard["nsteps_inc"],
+            )
+
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_hookless_staged_apply_without_atoms_is_a_no_op(self, device):
+        """Hookless couple + apply at N == 0 leave cell, cell velocity and dt alone.
+
+        The hookless mix zeroes ``vf`` when it holds no atoms, so applying it
+        would treat the system as uphill and move the cell. Passing
+        ``whole_system_sums=True`` (the hooked path) does apply the step.
+        """
+        dtype = torch.float64
+
+        def state():
+            cell = torch.eye(3, dtype=dtype, device=device).repeat(2, 1, 1)
+            cv = torch.full((2, 3, 3), 0.5, dtype=dtype, device=device)
+            dt = torch.full((2,), 0.05, dtype=dtype, device=device)
+            return cell, cv, dt
+
+        z = lambda *s: torch.zeros(*s, dtype=dtype, device=device)  # noqa: E731
+        b = torch.zeros(0, dtype=torch.int32, device=device)
+        cell, cv, dt = state()
+        cell0, cv0, dt0 = cell.clone(), cv.clone(), dt.clone()
+        vf, mn = z(2), z(2)
+        fire2_step_coord_cell_couple(z(0, 3), z(0, 3), cell, cv, dt, vf, b, mn)
+        fire2_step_coord_cell_apply(
+            z(0, 3), z(0, 3), cell, cv, dt, vf, b, mn, maxstep=0.1
+        )
+        torch.testing.assert_close(cell, cell0, rtol=0, atol=0)
+        torch.testing.assert_close(cv, cv0, rtol=0, atol=0)
+        torch.testing.assert_close(dt, dt0, rtol=0, atol=0)
+
+        cell, cv, dt = state()
+        vf = torch.ones(2, dtype=dtype, device=device)  # whole-system, downhill
+        fire2_step_coord_cell_apply(
+            z(0, 3),
+            z(0, 3),
+            cell,
+            cv,
+            dt,
+            vf,
+            b,
+            mn,
+            maxstep=0.1,
+            whole_system_sums=True,
+        )
+        assert (cell != cell0).any()

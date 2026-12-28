@@ -225,9 +225,50 @@ class NeighborOverflowError(Exception):
         self.system_index = system_index
 
 
+class TileBufferOverflow(Exception):
+    """Raised when an eager cluster-tile build exceeds its tile-pair buffer.
+
+    See :ref:`cluster-tile-buffer-capacity` for allocation and retry sizing.
+
+    Parameters
+    ----------
+    max_tiles : int
+        Number of tile-pair entries the compact buffer or overflowing system
+        segment can hold.
+    num_tiles : int
+        Number of tile-pair entries discovered by the compact build or
+        overflowing system.
+    system_index : int, optional
+        System index for a segmented batched tile buffer.
+    """
+
+    def __init__(self, max_tiles: int, num_tiles: int, system_index: int | None = None):
+        if system_index is None:
+            message = (
+                f"Cluster-tile construction required {num_tiles} tile-pair "
+                f"entries, but the buffer holds {max_tiles}. Allocate at least "
+                f"{num_tiles} entries before retrying. If you did not supply "
+                "the tile arrays, increase max_tiles_per_group."
+            )
+        else:
+            message = (
+                f"Cluster-tile construction for system {system_index} required "
+                f"{num_tiles} tile-pair entries, but its segment holds "
+                f"{max_tiles}. Reallocate the segmented tile state so that "
+                f"system has at least {num_tiles} entries before retrying. "
+                "When using estimate_batch_cluster_tile_segments, increase "
+                "max_tiles_per_group."
+            )
+        super().__init__(message)
+        self.max_tiles = max_tiles
+        self.num_tiles = num_tiles
+        self.system_index = system_index
+
+
 __all__ = [
     "DTYPE_INFO_ALL",
     "NeighborOverflowError",
+    "TileBufferOverflow",
     "dtype_info",
     "empty_sentinel",
     "compute_naive_num_shifts",
@@ -656,6 +697,139 @@ def get_compute_naive_num_shifts_kernel(wp_dtype: type) -> wp.Kernel:
             dtype=wp_dtype,
             entries=(("operation", "compute_naive_num_shifts"),),
         ),
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _check_naive_shift_coverage(
+    cell: wp.array(dtype=Any),
+    cutoff: Any,
+    pbc: wp.array2d(dtype=wp.bool),
+    prepared_range: wp.array(dtype=wp.vec3i),
+    rebuild_flags: wp.array(dtype=wp.bool),
+    status: wp.array(dtype=wp.int32),
+) -> None:
+    """Check runtime periodic-image coverage against prepared ranges.
+
+    Parameters
+    ----------
+    cell : wp.array, shape (num_systems, 3, 3), dtype=wp.mat33*
+        Runtime cell matrices.
+    cutoff : float
+        Largest cutoff used by the prepared route.
+    pbc : wp.array, shape (num_systems, 3), dtype=wp.bool
+        Periodic-axis flags.
+    prepared_range : wp.array, shape (num_systems, 3), dtype=wp.vec3i
+        Fixed ranges allocated during preparation.
+    rebuild_flags : wp.array, shape (num_systems,), dtype=wp.bool
+        Systems selected for validation.
+    status : wp.array, shape (num_systems,), dtype=wp.int32
+        OUTPUT: 1 for covered, 0 for insufficient coverage, and 2 for an
+        invalid or singular runtime cell.
+
+    Returns
+    -------
+    None
+        Writes one coverage status for each system. Unselected systems receive
+        status 1; selected systems receive status 0 when the periodic image
+        range exceeds the prepared range, or status 2 when the runtime cell or
+        a computed range is invalid.
+
+    Notes
+    -----
+    - Thread launch: one thread per prepared system.
+    - Modifies: ``status``.
+
+    See Also
+    --------
+    get_check_naive_shift_coverage_kernel : Create the dtype-specific kernel.
+    check_naive_shift_coverage : Launch this coverage check.
+    """
+    tid = wp.tid()
+    if not rebuild_flags[tid]:
+        status[tid] = 1
+        return
+    current = cell[tid]
+    determinant = wp.determinant(current)
+    if determinant != determinant or wp.abs(determinant) <= type(determinant)(1.0e-12):
+        status[tid] = 2
+        return
+    inverse = wp.transpose(wp.inverse(current))
+    d0 = (
+        wp.length(inverse[0]) * type(inverse[0, 0])(cutoff)
+        if pbc[tid, 0]
+        else type(inverse[0, 0])(0.0)
+    )
+    d1 = (
+        wp.length(inverse[1]) * type(inverse[0, 0])(cutoff)
+        if pbc[tid, 1]
+        else type(inverse[0, 0])(0.0)
+    )
+    d2 = (
+        wp.length(inverse[2]) * type(inverse[0, 0])(cutoff)
+        if pbc[tid, 2]
+        else type(inverse[0, 0])(0.0)
+    )
+    max_int32 = type(inverse[0, 0])(2147483646.0)
+    if (
+        d0 != d0
+        or d1 != d1
+        or d2 != d2
+        or d0 > max_int32
+        or d1 > max_int32
+        or d2 > max_int32
+    ):
+        status[tid] = 2
+        return
+    required = wp.vec3i(
+        wp.int32(wp.ceil(d0)) if pbc[tid, 0] else 0,
+        wp.int32(wp.ceil(d1)) if pbc[tid, 1] else 0,
+        wp.int32(wp.ceil(d2)) if pbc[tid, 2] else 0,
+    )
+    status[tid] = 1
+    if (
+        required[0] > prepared_range[tid][0]
+        or required[1] > prepared_range[tid][1]
+        or required[2] > prepared_range[tid][2]
+    ):
+        status[tid] = 0
+
+
+@lru_cache(maxsize=None)
+def get_check_naive_shift_coverage_kernel(wp_dtype: type) -> wp.Kernel:
+    """Return the specialized prepared-shift coverage kernel."""
+    _vec_dtype, mat_dtype = dtype_info(wp_dtype)
+    kernel = wp.overload(
+        _check_naive_shift_coverage,
+        [
+            wp.array(dtype=mat_dtype),
+            wp_dtype,
+            wp.array2d(dtype=wp.bool),
+            wp.array(dtype=wp.vec3i),
+            wp.array(dtype=wp.bool),
+            wp.array(dtype=wp.int32),
+        ],
+    )
+    name = kernel_specialization_name("_check_naive_shift_coverage", wp_dtype=wp_dtype)
+    return set_fn_doc(set_fn_name(kernel, name), kernel.__doc__)
+
+
+def check_naive_shift_coverage(
+    cell: wp.array,
+    cutoff: float,
+    pbc: wp.array,
+    prepared_range: wp.array,
+    rebuild_flags: wp.array,
+    status: wp.array,
+    wp_dtype: type,
+    device: str,
+) -> None:
+    """Launch the prepared-state periodic-image coverage check."""
+    wp.launch(
+        kernel=get_check_naive_shift_coverage_kernel(wp_dtype),
+        dim=cell.shape[0],
+        inputs=[cell, wp_dtype(cutoff), pbc, prepared_range, rebuild_flags, status],
+        device=device,
     )
 
 
@@ -1785,6 +1959,130 @@ def fill_neighbor_matrix_tail(
         dim=[int(natom)],
         inputs=[
             num_neighbors,
+            int(natom),
+            int(max_neighbors),
+            int(fill_value),
+            neighbor_matrix,
+        ],
+        block_dim=block_dim,
+        device=device,
+    )
+
+
+def _make_selective_fill_neighbor_matrix_tail_kernel(*, batched: bool, block_dim: int):
+    """Build the selective neighbor-matrix tail-fill kernel."""
+    BATCHED = wp.constant(bool(batched))
+    block_dim = int(block_dim)
+    if block_dim <= 0:
+        raise ValueError("block_dim must be positive")
+    block_dim_const = wp.constant(block_dim)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def _kernel(
+        num_neighbors: wp.array(dtype=wp.int32),
+        batch_idx: wp.array(dtype=wp.int32),
+        rebuild_flags: wp.array(dtype=wp.bool),
+        natom: wp.int32,
+        max_neighbors: wp.int32,
+        fill_value: wp.int32,
+        neighbor_matrix: wp.array2d(dtype=wp.int32),
+    ) -> None:
+        """Fill unused columns for selectively rebuilt atom rows
+
+        Parameters
+        ----------
+        num_neighbors : wp.array, shape (natom,), dtype=wp.int32
+            Active-slot count for each atom row.
+        batch_idx : wp.array, shape (natom,), dtype=wp.int32
+            System index for each atom. Ignored by the single-system
+            specialization.
+        rebuild_flags : wp.array, shape (num_systems,), dtype=wp.bool
+            Per-system flags selecting rows to update.
+        natom : wp.int32
+            Number of atom rows to process.
+        max_neighbors : wp.int32
+            Number of columns in ``neighbor_matrix``.
+        fill_value : wp.int32
+            Value written to unused columns.
+        neighbor_matrix : wp.array, shape (natom, max_neighbors), dtype=wp.int32
+            OUTPUT: Neighbor matrix whose selected inactive tails are filled.
+
+        Returns
+        -------
+        None
+            This function modifies ``neighbor_matrix`` in-place.
+
+        Notes
+        -----
+        - Thread launch: One tiled thread block per atom row.
+        - Modifies: Tail columns of rows whose system rebuild flag is true.
+
+        See Also
+        --------
+        _selective_fill_neighbor_matrix_tail : Launch this selective tail-fill kernel.
+        """
+        atom_i = wp.tid()
+        if atom_i >= natom:
+            return
+        isys = wp.int32(0)
+        if BATCHED:
+            isys = batch_idx[atom_i]
+        if not rebuild_flags[isys]:
+            return
+        nn = num_neighbors[atom_i]
+        if nn >= max_neighbors:
+            return
+        lane_tile = wp.tile_arange(block_dim_const, dtype=wp.int32)
+        lane = wp.untile(lane_tile)
+        k = nn + lane
+        while k < max_neighbors:
+            neighbor_matrix[atom_i, k] = fill_value
+            k += block_dim_const
+
+    base = (
+        "_selective_fill_neighbor_matrix_tail"
+        if batched
+        else "_selective_fill_neighbor_matrix_tail_single"
+    )
+    name = kernel_specialization_name(base, features=(f"block_{block_dim}",))
+    return set_fn_name(_kernel, name)
+
+
+@lru_cache(maxsize=None)
+def _get_selective_fill_neighbor_matrix_tail_kernel(
+    *, batched: bool, block_dim: int
+) -> wp.Kernel:
+    """Return the cached selective tail-fill kernel."""
+    return _make_selective_fill_neighbor_matrix_tail_kernel(
+        batched=bool(batched), block_dim=int(block_dim)
+    )
+
+
+def _selective_fill_neighbor_matrix_tail(
+    num_neighbors: wp.array,
+    batch_idx: wp.array | None,
+    rebuild_flags: wp.array,
+    natom: int,
+    max_neighbors: int,
+    fill_value: int,
+    neighbor_matrix: wp.array,
+    device: str,
+    *,
+    batched: bool,
+    block_dim: int = FILL_TAIL_BLOCK_DIM,
+) -> None:
+    """Fill unused matrix columns only for selectively rebuilt rows."""
+    block_dim = int(block_dim)
+    batch_idx_arg = batch_idx if batched else _empty_sentinel(1, wp.int32, device)
+    wp.launch_tiled(
+        kernel=_get_selective_fill_neighbor_matrix_tail_kernel(
+            batched=bool(batched), block_dim=block_dim
+        ),
+        dim=[int(natom)],
+        inputs=[
+            num_neighbors,
+            batch_idx_arg,
+            rebuild_flags,
             int(natom),
             int(max_neighbors),
             int(fill_value),

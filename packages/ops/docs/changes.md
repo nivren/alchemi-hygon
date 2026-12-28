@@ -2,6 +2,72 @@
 
 # Change Log
 
+## Unreleased
+
+### Changed
+
+- **Unused Warp adjoint generation:** The per-(order, lmax) PME multipole kernel modules no longer generate Warp adjoint code, because gradients are computed with hand-written backward kernels. Skipping the adjoint removes most of the cold whole-package compile time.
+
+## 0.5.0
+
+### Added
+
+- **Segmented matrix multiplication:** Added Warp `segment_mm` with FP32/BF16 PyTorch and JAX bindings, runtime device lengths, and higher-order framework differentiation. Supports whole-system JAX `shard_map` and PyTorch DDP training with caller-packed local systems.
+- **L-BFGS optimizer:** Added an L-BFGS geometry optimizer with Warp, PyTorch, and JAX bindings for fixed-cell and variable-cell relaxation.
+- **Trust-region step control:** L-BFGS bounds step sizes with a trust region without energy evaluations.
+- **Batch state management:** Added `LBFGSState` and `LBFGSCellState` structures with preparation functions that allocate and validate optimizer state.
+- **Precision preservation:** L-BFGS matches coordinate precision end-to-end and selects curvature thresholds for float32 and float64.
+- **Fourier DFT-D3 dispersion:** Added periodic `fourier_dftd3` in PyTorch and JAX for energy, forces, and optional virial on batched neighbor lists.
+- **Fourier DFT-D3 caching:** Added `FourierD3Parameters` for reusable C6 coefficients and `FourierD3Setup` for optional cell and mesh preprocessing caches.
+- **Prepared cluster-tile execution:** PyTorch `prepare_neighbor_list` accepts cluster-tile methods, preparing reusable neighbor list storage for repeated calls.
+- **Compiled cluster-tile lists:** PyTorch cluster-tile neighbor lists support `torch.compile` and `torch.cuda.CUDAGraph` replay with selective rebuilds.
+- **Reciprocal Miller topology:** Added `generate_ewald_miller_indices` and `k_vectors_from_miller_indices` in PyTorch and JAX to cache reciprocal grids.
+- **Buffer overflow detection:** Added the `TileBufferOverflow` exception and `max_tiles_per_group` parameter to detect undersized cluster-tile buffers.
+- **JAX compilation boundaries:** Added fixed-capacity `jax.jit` support for naive and cell-list neighbor lists through `coo_capacity`.
+- **JAX D3 parameters:** JAX `dftd3` accepts `D3Parameters` directly under `jax.jit` without manual array unpacking.
+- **Precision-selective erfc:** Added `wp_erfc_f32_fast` (an explicitly float32-grade approximation) and `wp_erfc_input_precision` (dispatches by input dtype) in `nvalchemiops.math`.
+- **Squared-magnitude PME grids:** Added `generate_k_squared_pme` in the Torch and JAX electrostatics namespaces for reciprocal paths that use squared magnitudes.
+- **Legacy electrostatics mode query:** Added `electrostatics_uses_legacy_fp32()` to report whether the legacy float64-core path is forced.
+
+### Changed
+
+- **Minimum Warp version:** Raised the minimum `warp-lang` requirement to 1.16.0.
+- **Minimum PyTorch version:** PyTorch extras now require PyTorch 2.10 or newer for compiled matrix-to-COO conversions.
+- **JAX dual-cutoff validation:** JAX dual-cutoff neighbor functions now require the second cutoff to be greater than or equal to the first.
+- **Segmented index types:** PyTorch segmented operations now accept int64 indices whose values fit in int32.
+- **Fourier DFT-D3 coordination numbers:** Fourier DFT-D3 tapers coordination numbers to zero at the cutoff radius. This produces small numerical differences from standard DFT-D3.
+- **PME mesh sizing:** PME mesh estimation now covers the requested spline support and prefers FFT-smooth dimensions. The default spline order is now 5 (previously 4), which can change numerical results; pass `spline_order=4` and the previous `mesh_dimensions` to reproduce the old configuration.
+- **Reduced PME peak memory:** PME energy and force paths generate only the squared reciprocal grid when Cartesian reciprocal vectors are unused; virial and cell-gradient paths still generate them.
+- **float32 electrostatics fast path:** Monopole Ewald and PME now evaluate in float32 for float32 CUDA inputs instead of promoting to float64; float32 results change at the ~1e-07 level, double-backward still uses the float64 formulation, and Torch CPU execution is unchanged (JAX does not yet gate on device and also uses float32 on CPU). Set `NVALCHEMIOPS_ELECTROSTATICS_LEGACY_FP32=1` to evaluate float32 inputs in float64 as before. Independently of this flag, float64 real-space pair evaluation now uses the native `erfc`, so float64 results can differ from 0.4.x at the ~1e-07 relative level.
+- Opt-in `grid_policy="adaptive"` selects pair-centric cell grids from geometry
+  and atom populations to reduce estimated search work in Torch and eager JAX
+  full-list CUDA calls. The model assumes approximately uniform occupancy;
+  performance depends on the workload. `"configured"` remains the default.
+- Eager JAX naive tile and cell-list queries reuse compiled inner calls.
+- Torch `naive_neighbor_list` checks the shape, dtype, and device of caller-provided output buffers and raises `ValueError` instead of writing past an undersized buffer.
+
+### Deprecated
+
+- `nvalchemiops.math.wp_erfc` is deprecated in favor of `wp_erfc_input_precision` or `wp_erfc_f32_fast`; it keeps its original behavior for existing callers.
+
+### Fixed
+
+- Fixed PyTorch bindings to execute Warp kernels on the active CUDA stream across all modules.
+- Corrected the uniform background neutralizing term in multipole Ewald and PME for charged systems.
+- Fixed PyTorch segmented operations to avoid retaining CUDA graph pool allocations during cached launches.
+- Corrected JAX `ewald_reciprocal_space` derivatives to include reciprocal cell gradient contributions.
+- Changed `neighbor_list` keyword argument type annotations from `dict` to `Any` in PyTorch and JAX.
+- Fixed PyTorch matrix-to-COO conversions for variable output edge counts under `torch.compile`.
+- Registered FIRE2 custom operators with PyTorch library dispatch to support compilation.
+- Fixed symbolic shape tracing for PyTorch electrostatics and multipole operations under `torch.compile`.
+- Prevented host synchronization during cell matrix inversion inside CUDA graph capture.
+- Corrected cluster-tile neighbor periodic image selection for skewed triclinic cells.
+- Pair-centric grid sizing accounts for estimated neighbor-loop work in dense
+  systems.
+- Targeted Torch cell-list calls refresh search radii when reusing workspaces,
+  preventing missed neighbors after a full-list adaptive call.
+- Loaded the benchmark dataset cache with `weights_only=True`.
+
 ## v0.4.1 - 2026-08-03
 
 ### Added

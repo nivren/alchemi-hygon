@@ -33,11 +33,14 @@ Design:
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
+from collections.abc import Callable
 
 import torch
 import warp as wp
 
+from nvalchemiops.interactions.electrostatics._pme_mesh import (
+    _DEFAULT_PME_SPLINE_ORDER,
+)
 from nvalchemiops.interactions.electrostatics.pme_multipole_kernels import (
     batch_multipole_pme_convolve_backward_launch,
     batch_multipole_pme_convolve_double_backward_launch,
@@ -53,6 +56,8 @@ from nvalchemiops.interactions.electrostatics.pme_multipole_kernels import (
     batch_multipole_pme_spread_backward_unified_launch,
     batch_multipole_pme_spread_launch,
     batch_multipole_pme_spread_unified_launch,
+    batch_pme_k_squared_backward_launch,
+    batch_pme_k_squared_launch,
     bspline_moduli_1d_launch,
     multipole_pme_convolve_backward_launch,
     multipole_pme_convolve_double_backward_launch,
@@ -91,8 +96,13 @@ from nvalchemiops.math.spline import (
     spline_gather,
     spline_gather_gradient,
 )
+from nvalchemiops.torch._warnings import _warn_compile_missing_argument_inference
 from nvalchemiops.torch._warp_op_helpers import (
     register_warp_op_chain,
+    scoped_torch_warp_stream,
+)
+from nvalchemiops.torch._warp_op_helpers import (
+    scoped_warp_stream as _scoped_warp_stream,
 )
 from nvalchemiops.torch.interactions.electrostatics._multipole_moments import (
     infer_l_max,
@@ -100,19 +110,6 @@ from nvalchemiops.torch.interactions.electrostatics._multipole_moments import (
 )
 from nvalchemiops.torch.math import FIELD_CONSTANT
 from nvalchemiops.torch.types import get_wp_dtype, get_wp_mat_dtype, get_wp_vec_dtype
-
-
-def _scoped_warp_stream(device: torch.device):
-    """Bind Warp's current stream to PyTorch's current CUDA stream.
-
-    Required for ``torch.cuda.graph`` capture so Warp kernel launches end
-    up on the stream being captured rather than Warp's default stream.
-    Same as the monopole branch's ``_pme_scoped_warp_stream``.
-    """
-    if device.type != "cuda":
-        return nullcontext()
-    torch_stream = torch.cuda.current_stream(device)
-    return wp.ScopedStream(wp.stream_from_torch(torch_stream))
 
 
 def _wp_from_torch(tensor: torch.Tensor, dtype):
@@ -132,6 +129,7 @@ def _wp_from_torch(tensor: torch.Tensor, dtype):
     "nvalchemiops::multipole_pme_bspline_moduli_1d",
     mutates_args=(),
 )
+@scoped_torch_warp_stream
 def _bspline_moduli_1d_op(miller: torch.Tensor, n: int, order: int) -> torch.Tensor:
     r"""``b[i] = sinc(miller[i] / n)^order`` via the Warp ``bspline_moduli_1d`` kernel.
 
@@ -685,6 +683,19 @@ def _batch_convolve_double_backward_fake(  # pragma: no cover
     )
 
 
+def _convolve_backward_args(grad_outputs, forward_inputs):
+    """Order the convolve backward args, materializing the cotangent under compile.
+
+    Inductor otherwise drops the Hermitian RFFT interior-frequency weighting
+    (``slice * 2`` scatter) that precedes this opaque complex consumer, giving
+    wrong position/cell gradients at ``l_max >= 1``.
+    """
+    grad_convolved = grad_outputs[0]
+    if torch.compiler.is_compiling():
+        grad_convolved = grad_convolved * 1.0
+    return (grad_convolved, *forward_inputs)
+
+
 _CONVOLVE_DBWD_SCHEMA = (
     "(Tensor? gg_mesh_fft, Tensor? gg_k_squared, Tensor? gg_volume, "
     "Tensor grad_convolved, Tensor mesh_fft, Tensor k_squared, "
@@ -703,6 +714,7 @@ register_warp_op_chain(
     # mesh_fft (0), k_squared (1), volume (7) — cell-grad.
     diff_input_positions=(0, 1, 7),
     n_forward_inputs=8,
+    backward_args=_convolve_backward_args,
     # create_graph (force-loss + stress-loss). Backward inputs:
     # grad_convolved=0, mesh_fft=1, k_squared=2, ..., volume=8. The double-back
     # covers grad_convolved (force-loss) AND the k_squared/volume cotangent
@@ -727,6 +739,7 @@ register_warp_op_chain(
     # cell-grad) through the convolve.
     diff_input_positions=(0, 1, 7),
     n_forward_inputs=8,
+    backward_args=_convolve_backward_args,
     # create_graph force-loss + stress-loss (batched).
     double_backward=_batch_multipole_pme_convolve_double_backward,
     double_backward_fake=_batch_convolve_double_backward_fake,
@@ -1192,7 +1205,6 @@ def _batch_multipole_pme_spread_forward(
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
 ) -> torch.Tensor:
     """Batched spread of (charges + dipoles) onto per-system meshes."""
@@ -1201,7 +1213,11 @@ def _batch_multipole_pme_spread_forward(
     wp_scalar = get_wp_dtype(input_dtype)
     wp_vec = get_wp_vec_dtype(input_dtype)
     wp_mat = get_wp_mat_dtype(input_dtype)
-    mesh = torch.zeros((B, mesh_nx, mesh_ny, mesh_nz), dtype=input_dtype, device=device)
+    mesh = torch.zeros(
+        (cell_inv_t.shape[0], mesh_nx, mesh_ny, mesh_nz),
+        dtype=input_dtype,
+        device=device,
+    )
     with _scoped_warp_stream(device):
         batch_multipole_pme_spread_launch(
             _wp_from_torch(positions.detach().contiguous(), dtype=wp_vec),
@@ -1227,11 +1243,10 @@ def _batch_multipole_pme_spread_backward(  # pragma: no cover
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Batched analytical backward of the spread."""
-    del mesh_nx, mesh_ny, mesh_nz, B
+    del mesh_nx, mesh_ny, mesh_nz
     device = positions.device
     input_dtype = positions.dtype
     wp_scalar = get_wp_dtype(input_dtype)
@@ -1260,12 +1275,12 @@ def _batch_multipole_pme_spread_backward(  # pragma: no cover
 
 
 def _batch_spread_forward_fake(positions, *_args):  # pragma: no cover
-    """Fake for batched spread — derive from mesh_nx/y/z and B kwargs."""
-    # positions=0, charges=1, dipoles=2, batch_idx=3, cell_inv_t=4,
-    # mesh_nx=5, mesh_ny=6, mesh_nz=7, B=8, spline_order=9.
-    mesh_nx, mesh_ny, mesh_nz, B = _args[4], _args[5], _args[6], _args[7]
+    """Fake for batched spread; derive its leading dimension from the cell."""
+    # charges=0, dipoles=1, batch_idx=2, cell_inv_t=3, mesh_nx/y/z=4:7.
+    cell_inv_t = _args[3]
+    mesh_nx, mesh_ny, mesh_nz = _args[4], _args[5], _args[6]
     return torch.zeros(
-        (B, mesh_nx, mesh_ny, mesh_nz),
+        (cell_inv_t.shape[0], mesh_nx, mesh_ny, mesh_nz),
         dtype=positions.dtype,
         device=positions.device,
     )
@@ -1278,7 +1293,7 @@ register_warp_op_chain(
     backward=_batch_multipole_pme_spread_backward,
     backward_return_arity=3,
     diff_input_positions=(0, 1, 2),
-    n_forward_inputs=10,
+    n_forward_inputs=9,
 )
 
 
@@ -1292,7 +1307,6 @@ def _batch_multipole_pme_spread_unified_forward(
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> torch.Tensor:
@@ -1302,7 +1316,11 @@ def _batch_multipole_pme_spread_unified_forward(
     wp_scalar = get_wp_dtype(input_dtype)
     wp_vec = get_wp_vec_dtype(input_dtype)
     wp_mat = get_wp_mat_dtype(input_dtype)
-    mesh = torch.zeros((B, mesh_nx, mesh_ny, mesh_nz), dtype=input_dtype, device=device)
+    mesh = torch.zeros(
+        (cell_inv_t.shape[0], mesh_nx, mesh_ny, mesh_nz),
+        dtype=input_dtype,
+        device=device,
+    )
     with _scoped_warp_stream(device):
         ok = batch_multipole_pme_spread_unified_launch(
             _wp_from_torch(positions.detach().contiguous(), dtype=wp_vec),
@@ -1336,7 +1354,6 @@ def _batch_multipole_pme_spread_unified_backward(  # pragma: no cover
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1353,7 +1370,7 @@ def _batch_multipole_pme_spread_unified_backward(  # pragma: no cover
     grad_charges = torch.zeros(n_atoms, dtype=input_dtype, device=device)
     grad_dipoles = torch.zeros((n_atoms, 3), dtype=input_dtype, device=device)
     grad_quadrupoles = torch.zeros((n_atoms, 3, 3), dtype=input_dtype, device=device)
-    grad_cell_inv_t = torch.zeros((B, 3, 3), dtype=input_dtype, device=device)
+    grad_cell_inv_t = torch.zeros_like(cell_inv_t)
     with _scoped_warp_stream(device):
         ok = batch_multipole_pme_spread_backward_unified_launch(
             _wp_from_torch(positions.contiguous(), dtype=wp_vec),
@@ -1388,13 +1405,13 @@ def _batch_multipole_pme_spread_unified_backward(  # pragma: no cover
 
 
 def _batch_spread_unified_forward_fake(positions, *_args):  # pragma: no cover
-    """Fake: output mesh shape ``(B, mesh_nx, mesh_ny, mesh_nz)``."""
-    # positions=0, charges=1, dipoles=2, quadrupoles=3, batch_idx=4,
-    # cell_inv_t=5, mesh_nx=6, mesh_ny=7, mesh_nz=8, B=9, spline_order=10,
-    # lmax=11.
-    mesh_nx, mesh_ny, mesh_nz, B = _args[5], _args[6], _args[7], _args[8]
+    """Fake: derive the output batch axis from ``cell_inv_t``."""
+    # charges=0, dipoles=1, quadrupoles=2, batch_idx=3, cell_inv_t=4,
+    # mesh_nx/y/z=5:8.
+    cell_inv_t = _args[4]
+    mesh_nx, mesh_ny, mesh_nz = _args[5], _args[6], _args[7]
     return torch.zeros(
-        (B, mesh_nx, mesh_ny, mesh_nz),
+        (cell_inv_t.shape[0], mesh_nx, mesh_ny, mesh_nz),
         dtype=positions.dtype,
         device=positions.device,
     )
@@ -1416,7 +1433,6 @@ def _batch_multipole_pme_spread_unified_double_backward(  # pragma: no cover
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1474,7 +1490,6 @@ def _batch_multipole_pme_spread_unified_double_backward(  # pragma: no cover
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         2,
     )
@@ -1493,7 +1508,6 @@ def _batch_multipole_pme_spread_unified_double_backward(  # pragma: no cover
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         2,
     )
@@ -1522,7 +1536,9 @@ def _batch_multipole_pme_spread_unified_double_backward(  # pragma: no cover
         ggpos_c = ggpos.contiguous()
         with _scoped_warp_stream(device):
             octu_mesh = torch.zeros(
-                (B, mesh_nx, mesh_ny, mesh_nz), dtype=dtype, device=device
+                (cell_inv_t.shape[0], mesh_nx, mesh_ny, mesh_nz),
+                dtype=dtype,
+                device=device,
             )
             batch_multipole_pme_octupole_spread_launch(
                 _wp_from_torch(positions.contiguous(), dtype=wp_vec),
@@ -1585,7 +1601,7 @@ _BATCH_SPREAD_DBWD_SCHEMA = (
     "Tensor? gg_quadrupoles, Tensor? gg_cell_inv_t, Tensor grad_mesh, "
     "Tensor positions, Tensor charges, Tensor dipoles, Tensor quadrupoles, "
     "Tensor batch_idx, Tensor cell_inv_t, int mesh_nx, int mesh_ny, "
-    "int mesh_nz, int B, int spline_order, int lmax) "
+    "int mesh_nz, int spline_order, int lmax) "
     "-> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 )
 
@@ -1598,16 +1614,16 @@ register_warp_op_chain(
     backward_return_arity=5,
     # positions, charges, dipoles, quadrupoles, cell_inv_t (batch stress).
     diff_input_positions=(0, 1, 2, 3, 5),
-    n_forward_inputs=12,
+    n_forward_inputs=11,
     batch_match=True,
     # batched create_graph force-loss. Backward inputs: grad_mesh=0,
     # positions=1, charges=2, dipoles=3, quadrupoles=4, batch_idx=5,
-    # cell_inv_t=6, mesh_nx=7, ... (13 total).
+    # cell_inv_t=6, mesh_nx=7, ... (12 total).
     double_backward=_batch_multipole_pme_spread_unified_double_backward,
     double_backward_fake=_batch_spread_unified_double_backward_fake,
     double_backward_schema=_BATCH_SPREAD_DBWD_SCHEMA,
     second_order_diff_positions=(0, 1, 2, 3, 4),
-    n_backward_inputs=13,
+    n_backward_inputs=12,
 )
 
 
@@ -1937,7 +1953,6 @@ def _batch_multipole_pme_gather_via_spread_t_forward(
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1959,7 +1974,6 @@ def _batch_multipole_pme_gather_via_spread_t_forward(
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         lmax,
     )
@@ -1990,7 +2004,6 @@ def _batch_multipole_pme_gather_via_spread_t_backward(  # pragma: no cover
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2006,7 +2019,6 @@ def _batch_multipole_pme_gather_via_spread_t_backward(  # pragma: no cover
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         lmax,
     )
@@ -2021,7 +2033,6 @@ def _batch_multipole_pme_gather_via_spread_t_backward(  # pragma: no cover
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         lmax,
     )
@@ -2049,7 +2060,6 @@ def _batch_multipole_pme_gather_via_spread_t_double_backward(  # pragma: no cove
     mesh_nx: int,
     mesh_ny: int,
     mesh_nz: int,
-    B: int,
     spline_order: int,
     lmax: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2068,7 +2078,6 @@ def _batch_multipole_pme_gather_via_spread_t_double_backward(  # pragma: no cove
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         lmax,
     )
@@ -2083,7 +2092,6 @@ def _batch_multipole_pme_gather_via_spread_t_double_backward(  # pragma: no cove
         mesh_nx,
         mesh_ny,
         mesh_nz,
-        B,
         spline_order,
         lmax,
     )
@@ -2104,7 +2112,6 @@ def _batch_multipole_pme_gather_via_spread_t_double_backward(  # pragma: no cove
             mesh_nx,
             mesh_ny,
             mesh_nz,
-            B,
             spline_order,
             lmax,
         )
@@ -2137,20 +2144,20 @@ def _batch_gather_via_spread_t_double_backward_fake(  # pragma: no cover
 
 _BATCH_GATHER_VST_FWD_SCHEMA = (
     "(Tensor phi_grid, Tensor p_frac, Tensor batch_idx, Tensor identity_cell, "
-    "int mesh_nx, int mesh_ny, int mesh_nz, int B, int spline_order, int lmax) "
+    "int mesh_nx, int mesh_ny, int mesh_nz, int spline_order, int lmax) "
     "-> (Tensor, Tensor, Tensor)"
 )
 
 _BATCH_GATHER_VST_BWD_SCHEMA = (
     "(Tensor cg_q, Tensor cg_d, Tensor cg_Q, Tensor phi_grid, Tensor p_frac, "
     "Tensor batch_idx, Tensor identity_cell, int mesh_nx, int mesh_ny, "
-    "int mesh_nz, int B, int spline_order, int lmax) -> (Tensor, Tensor)"
+    "int mesh_nz, int spline_order, int lmax) -> (Tensor, Tensor)"
 )
 
 _BATCH_GATHER_VST_DBWD_SCHEMA = (
     "(Tensor? gg_phi, Tensor? gg_p, Tensor cg_q, Tensor cg_d, Tensor cg_Q, "
     "Tensor phi_grid, Tensor p_frac, Tensor batch_idx, Tensor identity_cell, "
-    "int mesh_nx, int mesh_ny, int mesh_nz, int B, int spline_order, int lmax) "
+    "int mesh_nx, int mesh_ny, int mesh_nz, int spline_order, int lmax) "
     "-> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 )
 
@@ -2166,15 +2173,15 @@ register_warp_op_chain(
     backward_schema=_BATCH_GATHER_VST_BWD_SCHEMA,
     backward_return_arity=2,
     diff_input_positions=(0, 1),
-    n_forward_inputs=10,
+    n_forward_inputs=9,
     batch_match=True,
     # Backward inputs: cg_q=0, cg_d=1, cg_Q=2, phi_grid=3, p_frac=4,
-    # batch_idx=5, identity_cell=6, mesh_nx=7, ... (13 total).
+    # batch_idx=5, identity_cell=6, mesh_nx=7, ... (12 total).
     double_backward=_batch_multipole_pme_gather_via_spread_t_double_backward,
     double_backward_fake=_batch_gather_via_spread_t_double_backward_fake,
     double_backward_schema=_BATCH_GATHER_VST_DBWD_SCHEMA,
     second_order_diff_positions=(0, 1, 2, 3, 4),
-    n_backward_inputs=13,
+    n_backward_inputs=12,
     double_backward_return_arity=5,
 )
 
@@ -2348,7 +2355,7 @@ def multipole_pme_green_structure_factor(
     volume: torch.Tensor,
     *,
     mesh_dimensions: tuple[int, int, int],
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Green's function + structure factor for multipole PME.
 
@@ -2373,7 +2380,7 @@ def multipole_pme_green_structure_factor(
     mesh_dimensions : tuple[int, int, int]
         Full mesh dimensions ``(Nx, Ny, Nz)`` (note ``Nz``, not
         ``Nz_rfft``).
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline order. :math:`|C|^2 = (\mathrm{sinc}_x \, \mathrm{sinc}_y \, \mathrm{sinc}_z)^{2 \cdot \mathrm{spline\_order}}`.
 
     Returns
@@ -2506,6 +2513,7 @@ def _gather_potential_forward_fake(mesh, positions, *_args):  # pragma: no cover
     )
 
 
+@scoped_torch_warp_stream
 def _gather_grad_field(  # pragma: no cover
     positions: torch.Tensor,
     weight: torch.Tensor,
@@ -2556,6 +2564,7 @@ def _gather_grad_field(  # pragma: no cover
     return -force_buf
 
 
+@scoped_torch_warp_stream
 def _hessian_contract(  # pragma: no cover
     positions: torch.Tensor,
     direction: torch.Tensor,
@@ -2800,6 +2809,7 @@ def _batch_multipole_pme_gather_potential_backward(  # pragma: no cover
     return grad_mesh, -force_as_neg_grad_pos
 
 
+@scoped_torch_warp_stream
 def _batch_gather_grad_field(  # pragma: no cover
     positions: torch.Tensor,
     weight: torch.Tensor,
@@ -2847,6 +2857,7 @@ def _batch_gather_grad_field(  # pragma: no cover
     return -force_buf
 
 
+@scoped_torch_warp_stream
 def _batch_hessian_contract(  # pragma: no cover
     positions: torch.Tensor,
     direction: torch.Tensor,
@@ -2997,7 +3008,7 @@ def multipole_pme_gather_potential(
     positions: torch.Tensor,
     cell: torch.Tensor,
     *,
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -3024,7 +3035,7 @@ def multipole_pme_gather_potential(
         as ``mesh``.
     cell : torch.Tensor, shape ``(3, 3)``, ``(1, 3, 3)``, or ``(B, 3, 3)``
         Unit-cell matrix (rows are lattice vectors); ``(B, 3, 3)`` batched.
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline interpolation order ``p`` (cardinal B-spline).
     cell_inv_t : torch.Tensor, optional
         Pre-computed ``transpose(inv(cell))`` for MD steady-state. Shape
@@ -3184,6 +3195,7 @@ def _gather_field_forward_fake(mesh, positions, *_args):  # pragma: no cover
     )
 
 
+@scoped_torch_warp_stream
 def _quad_gradpos(  # pragma: no cover
     positions: torch.Tensor,
     quadrupoles: torch.Tensor,
@@ -3237,6 +3249,7 @@ def _quad_gradpos(  # pragma: no cover
     return grad_positions
 
 
+@scoped_torch_warp_stream
 def _quad_spread(  # pragma: no cover
     positions: torch.Tensor,
     quadrupoles: torch.Tensor,
@@ -3462,6 +3475,7 @@ def _batch_multipole_pme_gather_field_backward(  # pragma: no cover
     return grad_mesh, grad_positions
 
 
+@scoped_torch_warp_stream
 def _batch_quad_gradpos(  # pragma: no cover
     positions: torch.Tensor,
     quadrupoles: torch.Tensor,
@@ -3510,6 +3524,7 @@ def _batch_quad_gradpos(  # pragma: no cover
     return grad_positions
 
 
+@scoped_torch_warp_stream
 def _batch_quad_spread(  # pragma: no cover
     positions: torch.Tensor,
     quadrupoles: torch.Tensor,
@@ -3621,7 +3636,7 @@ def multipole_pme_gather_field(
     positions: torch.Tensor,
     cell: torch.Tensor,
     *,
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -3651,7 +3666,7 @@ def multipole_pme_gather_field(
         as ``mesh``.
     cell : torch.Tensor, shape ``(3, 3)``, ``(1, 3, 3)``, or ``(B, 3, 3)``
         Unit-cell matrix (rows are lattice vectors); ``(B, 3, 3)`` batched.
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline interpolation order ``p``.
     cell_inv_t : torch.Tensor, optional
         Pre-computed ``transpose(inv(cell))`` for MD steady-state. Shape
@@ -3840,7 +3855,7 @@ def multipole_pme_gather_hessian(
     positions: torch.Tensor,
     cell: torch.Tensor,
     *,
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""Gather the symmetric Cartesian Hessian :math:`\nabla^2_\text{cart} \phi(r_i)`.
@@ -3864,7 +3879,7 @@ def multipole_pme_gather_hessian(
         Cartesian atom positions, same dtype as ``mesh``.
     cell : torch.Tensor, shape ``(3, 3)`` or ``(1, 3, 3)``
         Unit-cell matrix (rows are lattice vectors).
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline interpolation order ``p``.
     cell_inv_t : torch.Tensor, optional
         Pre-computed ``transpose(inv(cell))`` for MD steady-state, shape
@@ -4269,6 +4284,126 @@ register_warp_op_chain(
 )
 
 
+def _multipole_background_coefficient(alpha: float) -> float:
+    r"""Return the positive Ewald-background coefficient excluding volume.
+
+    Parameters
+    ----------
+    alpha : float
+        Positive Ewald splitting parameter.
+
+    Returns
+    -------
+    float
+        :math:`F / (8 \alpha^2)`, where :math:`F` is ``FIELD_CONSTANT``. This
+        coefficient multiplies the charge product divided by cell volume.
+
+    Notes
+    -----
+    The uniform-background energy for a system with total charge :math:`Q` and
+    volume :math:`V` is :math:`F Q^2 / (8 \alpha^2 V)`. Callers subtract its
+    positive magnitude from a reciprocal-space sum whose zero mode is omitted.
+
+    See Also
+    --------
+    _multipole_background_energy_per_atom
+        Distributes the background correction over atoms.
+    multipole_pme_energy_corrections
+        Computes the collective PME self and background corrections.
+    """
+    return FIELD_CONSTANT / (8.0 * alpha**2)
+
+
+def _multipole_background_energy_per_atom(
+    charges: torch.Tensor,
+    alpha: float,
+    volume: torch.Tensor,
+    *,
+    batch_idx: torch.Tensor | None = None,
+    n_systems: int | None = None,
+    total_charge: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return the positive uniform-background correction per atom.
+
+    Parameters
+    ----------
+    charges : torch.Tensor
+        Per-atom charges with shape ``(N,)``. The values are converted to
+        ``float64`` before the correction is evaluated.
+    alpha : float
+        Positive Ewald splitting parameter.
+    volume : torch.Tensor
+        Cell volume in the same length units used for ``alpha``. For one
+        system, this is a scalar or one-element tensor. For batched input, it
+        is either shape ``(B,)`` or a scalar shared by all ``B`` systems.
+    batch_idx : torch.Tensor, optional
+        ``int32`` or ``int64`` system index for each atom, with shape ``(N,)``.
+        When omitted, all atoms form one system.
+    n_systems : int, optional
+        Number of packed systems. It is required for compile-safe batched
+        calls; eager calls infer it from ``batch_idx`` when omitted.
+    total_charge : torch.Tensor, optional
+        Per-system total charge ``Q_b``, shape ``(1,)`` or ``(B,)``. Supply it
+        when ``charges`` holds only part of the system (a distributed shard),
+        so ``Q_b`` is the global sum rather than the sum of the rows seen.
+        When omitted it is summed from ``charges``.
+        Keep it on the autograd graph, or ``dE/dq`` and the forces and stress of
+        a charged cell are wrong.
+
+    Returns
+    -------
+    torch.Tensor
+        Positive ``float64`` tensor with shape ``(N,)``. Atom ``i`` receives
+        ``FIELD_CONSTANT * q_i * Q_b / (8 * alpha**2 * V_b)``, where ``b`` is
+        its system, ``Q_b`` is that system's total charge, and ``V_b`` is its
+        cell volume.
+
+    Notes
+    -----
+    The reciprocal-space PME sum omits its zero mode. Callers subtract this
+    positive correction to match the direct-k Ewald convention for charged
+    cells. The correction depends only on monopole charges; dipoles and
+    quadrupoles do not contribute.
+
+    See Also
+    --------
+    multipole_pme_energy_corrections
+        Combines this background term with the per-atom self-energy terms.
+    """
+    charges_f64 = charges.to(torch.float64)
+    c_bg_no_v = _multipole_background_coefficient(alpha)
+    if batch_idx is None:
+        q_total = (
+            charges_f64.sum()
+            if total_charge is None
+            else total_charge.to(torch.float64).reshape(())
+        )
+        return c_bg_no_v * charges_f64 * q_total / volume.to(torch.float64).reshape(())
+
+    if total_charge is not None:
+        q_total = total_charge.to(torch.float64).reshape(-1)
+        n_systems = q_total.shape[0]
+    else:
+        if n_systems is None:
+            _warn_compile_missing_argument_inference(
+                missing="`n_systems`",
+                inference="inferring it from `batch_idx`",
+            )
+            n_systems = int(batch_idx.max().item()) + 1
+        q_total = torch.zeros(
+            n_systems, dtype=torch.float64, device=charges.device
+        ).scatter_add(0, batch_idx, charges_f64)
+    vol_per_system = volume.to(torch.float64).reshape(-1)
+    if vol_per_system.numel() == 1 and n_systems > 1:
+        vol_per_system = vol_per_system.expand(n_systems)
+    return (
+        c_bg_no_v
+        * charges_f64
+        * q_total.index_select(0, batch_idx)
+        / vol_per_system.index_select(0, batch_idx)
+    )
+
+
 def multipole_pme_energy_corrections(
     charges: torch.Tensor,
     dipoles: torch.Tensor | None,
@@ -4305,7 +4440,7 @@ def multipole_pme_energy_corrections(
 
     .. math::
 
-        E_\text{background} = \frac{F \pi}{2 \alpha^2 V}\, Q_\text{total}^2
+        E_\text{background} = \frac{F}{8 \alpha^2 V}\, Q_\text{total}^2
 
     For neutral systems (``Q_total = 0``) the background term vanishes;
     for non-neutral systems it is included via the standard
@@ -4346,13 +4481,17 @@ def multipole_pme_energy_corrections(
         where :math:`|Q_i|_F^2 = \sum_{\alpha\beta} Q_{i,\alpha\beta}^2` is
         the squared Frobenius norm; matches the direct-k
         ``_multipole_ewald_self_energy_per_atom`` convention.
+    n_systems : int, optional
+        Number of batched systems. When ``batch_idx`` is provided, pass this
+        explicitly when compiling; inference emits a ``FutureWarning`` and
+        will become an error in a future release.
 
     Returns
     -------
     correction : torch.Tensor
-        ``E_self - E_background`` per system (or scalar). Caller
-        SUBTRACTS this from the raw reciprocal energy: ``E_recip_corr
-        = E_recip_raw - correction``.
+        ``E_self + E_background`` per system (or scalar), where
+        ``E_background`` is the positive magnitude. The caller subtracts this
+        from the raw reciprocal energy.
     """
     if dipoles is not None and dipoles.shape != (charges.shape[0], 3):
         raise ValueError(
@@ -4371,7 +4510,7 @@ def multipole_pme_energy_corrections(
     c_self_q = _corr_scalar_array(F / (8.0 * pi32 * sigma_c), device)
     c_self_mu = _corr_scalar_array(F / (48.0 * pi32 * sigma_c**3), device)
     c_self_q2 = _corr_scalar_array(F / (320.0 * pi32 * sigma_c**5), device)
-    c_bg_no_v = _corr_scalar_array(F * math.pi / (2.0 * alpha**2), device)
+    c_bg_no_v = _corr_scalar_array(_multipole_background_coefficient(alpha), device)
 
     charges_f64 = charges.to(torch.float64)
     # Optional moments → zeros (bit-for-bit equal to the explicit-zero call)
@@ -4410,8 +4549,10 @@ def multipole_pme_energy_corrections(
 
     # Batched: per-system total charge + per-system volume (B,).
     if n_systems is None:
-        # Eager fallback only; the batched composite passes n_systems to
-        # avoid this device sync (a torch.compile graph break) on the hot path.
+        _warn_compile_missing_argument_inference(
+            missing="`n_systems`",
+            inference="inferring it from `batch_idx`",
+        )
         n_systems = int(batch_idx.max().item()) + 1
     total_charge = torch.zeros(n_systems, dtype=torch.float64, device=device)
     total_charge.scatter_add_(0, batch_idx, charges_f64)
@@ -4444,6 +4585,7 @@ def multipole_pme_energy_corrections_per_atom(
     batch_idx: torch.Tensor | None = None,
     quadrupoles: torch.Tensor | None = None,
     n_systems: int | None = None,
+    total_charge: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""Per-atom GTO-Ewald multipole self + background corrections.
 
@@ -4463,16 +4605,19 @@ def multipole_pme_energy_corrections_per_atom(
         \text{self}_i &= \frac{F q_i^2}{8\pi^{3/2}\sigma_c}
           + \frac{F |\mu_i|^2}{48\pi^{3/2}\sigma_c^3}
           + \frac{F |Q_i|_F^2}{320\pi^{3/2}\sigma_c^5}, \\
-        \text{bg}_i &= \frac{F\pi}{2\alpha^2 V}\, q_i\, Q_\text{total}, \\
-        \text{correction}_i &= \text{self}_i - \text{bg}_i.
+        \text{bg}_i &= \frac{F}{8\alpha^2 V}\, q_i\, Q_\text{total}, \\
+        \text{correction}_i &= \text{self}_i + \text{bg}_i.
 
     The background is split per atom as :math:`q_i \cdot Q_\text{total}` so the per-atom sum
-    recovers the collective :math:`(F\pi / 2\alpha^2 V) Q_\text{total}^2`. Pure-torch
+    recovers the collective :math:`(F / 8\alpha^2 V) Q_\text{total}^2`. Pure-torch
     elementwise (twice-differentiable for free) — matches the
     ``multipole_pme_corrections`` Warp op's reduced value/grads to machine eps.
 
-    Parameters mirror :func:`multipole_pme_energy_corrections`. Returns a
-    ``float64`` tensor of shape ``(N,)`` (single) or ``(N_total,)`` (batched).
+    Parameters mirror :func:`multipole_pme_energy_corrections`, plus
+    ``total_charge`` (``(1,)`` or ``(B,)``): the per-system total charge in the
+    background term, for callers whose ``charges`` hold only part of the system.
+    Returns a ``float64`` tensor of shape ``(N,)`` (single) or ``(N_total,)``
+    (batched).
     """
     if dipoles is not None and dipoles.shape != (charges.shape[0], 3):
         raise ValueError(
@@ -4486,7 +4631,6 @@ def multipole_pme_energy_corrections_per_atom(
     c_self_q = F / (8.0 * pi32 * sigma_c)
     c_self_mu = F / (48.0 * pi32 * sigma_c**3)
     c_self_q2 = F / (320.0 * pi32 * sigma_c**5)
-    c_bg_no_v = F * math.pi / (2.0 * alpha**2)
 
     charges_f64 = charges.to(torch.float64)
     self_e = c_self_q * charges_f64.square()
@@ -4497,24 +4641,14 @@ def multipole_pme_energy_corrections_per_atom(
             (-1, -2)
         )
 
-    # Background: per-atom share q_i · Q_total / V so Σ_i = Q_total² / V (× c_bg).
-    if batch_idx is None:
-        total_charge = charges_f64.sum()
-        inv_v = (c_bg_no_v / volume.to(torch.float64).reshape(())).reshape(())
-        bg = inv_v * charges_f64 * total_charge
-    else:
-        if n_systems is None:
-            n_systems = int(batch_idx.max().item()) + 1
-        total_charge = torch.zeros(
-            n_systems, dtype=torch.float64, device=charges.device
-        )
-        total_charge = total_charge.scatter_add(0, batch_idx, charges_f64)
-        vol_ps = volume.to(torch.float64).reshape(-1)
-        if vol_ps.numel() == 1 and n_systems > 1:
-            vol_ps = vol_ps.expand(n_systems)
-        per_atom_v = vol_ps.index_select(0, batch_idx)
-        per_atom_qtot = total_charge.index_select(0, batch_idx)
-        bg = c_bg_no_v * charges_f64 * per_atom_qtot / per_atom_v
+    bg = _multipole_background_energy_per_atom(
+        charges_f64,
+        alpha,
+        volume,
+        batch_idx=batch_idx,
+        n_systems=n_systems,
+        total_charge=total_charge,
+    )
 
     return self_e + bg
 
@@ -5304,6 +5438,151 @@ register_warp_op_chain(
 )
 
 
+def _batch_pme_k_squared_forward(
+    inv_cell_t: torch.Tensor,
+    miller_x: torch.Tensor,
+    miller_y: torch.Tensor,
+    miller_z: torch.Tensor,
+    nx: int,
+    ny: int,
+    nz_rfft: int,
+) -> torch.Tensor:
+    """Build all per-system ``k_squared`` grids in one Warp launch."""
+    device = inv_cell_t.device
+    dtype = inv_cell_t.dtype
+    wp_scalar = get_wp_dtype(dtype)
+    wp_mat = get_wp_mat_dtype(dtype)
+    k_squared = torch.empty(
+        (inv_cell_t.shape[0], nx, ny, nz_rfft), dtype=dtype, device=device
+    )
+    with _scoped_warp_stream(device):
+        batch_pme_k_squared_launch(
+            _wp_from_torch(miller_x.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(miller_y.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(miller_z.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(inv_cell_t.contiguous(), dtype=wp_mat),
+            _wp_from_torch(k_squared, dtype=wp_scalar),
+            wp_dtype=wp_scalar,
+            device=str(wp.device_from_torch(device)),
+        )
+    return k_squared
+
+
+def _batch_pme_k_squared_backward(  # pragma: no cover
+    grad_k_squared: torch.Tensor,
+    inv_cell_t: torch.Tensor,
+    miller_x: torch.Tensor,
+    miller_y: torch.Tensor,
+    miller_z: torch.Tensor,
+    nx: int,
+    ny: int,
+    nz_rfft: int,
+) -> torch.Tensor:
+    """Per-system cell adjoint of the batched ``k_squared`` operation."""
+    del nx, ny, nz_rfft
+    device = inv_cell_t.device
+    dtype = inv_cell_t.dtype
+    wp_scalar = get_wp_dtype(dtype)
+    wp_mat = get_wp_mat_dtype(dtype)
+    grad_M = torch.zeros_like(inv_cell_t)
+    with _scoped_warp_stream(device):
+        batch_pme_k_squared_backward_launch(
+            _wp_from_torch(miller_x.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(miller_y.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(miller_z.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(inv_cell_t.contiguous(), dtype=wp_mat),
+            _wp_from_torch(grad_k_squared.contiguous(), dtype=wp_scalar),
+            _wp_from_torch(grad_M, dtype=wp_scalar),
+            wp_dtype=wp_scalar,
+            device=str(wp.device_from_torch(device)),
+        )
+    return grad_M
+
+
+def _batch_pme_k_squared_forward_fake(
+    inv_cell_t, _mx, _my, _mz, nx, ny, nz_rfft
+):  # pragma: no cover
+    """Fake: per-system ``(B, nx, ny, nz_rfft)`` grid."""
+    return inv_cell_t.new_empty(
+        (inv_cell_t.shape[0], nx, ny, nz_rfft), dtype=inv_cell_t.dtype
+    )
+
+
+def _batch_pme_k_squared_double_backward(  # pragma: no cover
+    v_grad_m: torch.Tensor,
+    grad_k_squared: torch.Tensor,
+    inv_cell_t: torch.Tensor,
+    miller_x: torch.Tensor,
+    miller_y: torch.Tensor,
+    miller_z: torch.Tensor,
+    nx: int,
+    ny: int,
+    nz_rfft: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Closed-form second derivative of the batched ``k_squared`` op."""
+    const = 2.0 * (2.0 * math.pi) ** 2
+    M = inv_cell_t
+    v = v_grad_m
+    dtype = M.dtype
+    mx = miller_x.to(dtype).view(1, nx, 1, 1)
+    my = miller_y.to(dtype).view(1, 1, ny, 1)
+    mz = miller_z.to(dtype).view(1, 1, 1, nz_rfft)
+    m_axes = (mx, my, mz)
+    kred = [
+        M[:, c, 0, None, None, None] * mx
+        + M[:, c, 1, None, None, None] * my
+        + M[:, c, 2, None, None, None] * mz
+        for c in range(3)
+    ]
+    w = [
+        v[:, e, 0, None, None, None] * mx
+        + v[:, e, 1, None, None, None] * my
+        + v[:, e, 2, None, None, None] * mz
+        for e in range(3)
+    ]
+    grad_grad_k_squared = (
+        const * (kred[0] * w[0] + kred[1] * w[1] + kred[2] * w[2])
+    ).contiguous()
+    grad_m = torch.stack(
+        [
+            torch.stack(
+                [
+                    const * (grad_k_squared * w[e] * m_axes[f]).sum(dim=(1, 2, 3))
+                    for f in range(3)
+                ],
+                dim=-1,
+            )
+            for e in range(3)
+        ],
+        dim=-2,
+    )
+    return grad_grad_k_squared, grad_m.contiguous()
+
+
+def _batch_pme_k_squared_double_backward_fake(
+    _v_grad_m, grad_k_squared, inv_cell_t, *_args
+):  # pragma: no cover
+    """Fake for the cotangents of ``(grad_k_squared, inv_cell_t)``."""
+    return torch.empty_like(grad_k_squared), torch.empty_like(inv_cell_t)
+
+
+register_warp_op_chain(
+    name="nvalchemiops::multipole_pme_k_squared_batch",
+    forward=_batch_pme_k_squared_forward,
+    forward_fake=_batch_pme_k_squared_forward_fake,
+    backward=_batch_pme_k_squared_backward,
+    backward_return_arity=1,
+    diff_input_positions=(0,),
+    n_forward_inputs=7,
+    batch_match=True,
+    double_backward=_batch_pme_k_squared_double_backward,
+    double_backward_fake=_batch_pme_k_squared_double_backward_fake,
+    second_order_diff_positions=(0, 1),
+    n_backward_inputs=8,
+    double_backward_return_arity=2,
+)
+
+
 def _pme_fractionalize_forward(
     positions: torch.Tensor,
     cell_inv_t: torch.Tensor,
@@ -5550,10 +5829,13 @@ def _build_pme_k_grids(
     miller_z = torch.fft.rfftfreq(nz, d=1.0 / nz, device=device, dtype=dtype)
 
     cell_2d = cell if cell.dim() == 2 else cell.squeeze(0)
-    inv_cell_t = torch.linalg.inv_ex(cell_2d.T)[0].to(dtype).unsqueeze(0).contiguous()
+    # The kernel contracts k = M @ m, and for lattice vectors stored as rows the
+    # reciprocal vector is inv(cell) @ m, so M is inv(cell), not its transpose
+    # (the two only agree for a symmetric cell).
+    inv_cell = torch.linalg.inv_ex(cell_2d)[0].to(dtype).unsqueeze(0).contiguous()
 
     return torch.ops.nvalchemiops.multipole_pme_k_squared(
-        inv_cell_t,
+        inv_cell,
         miller_x,
         miller_y,
         miller_z,
@@ -5571,12 +5853,15 @@ def multipole_pme_reciprocal_space(
     sigma: float,
     alpha: float,
     mesh_dimensions: tuple[int, int, int],
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
     volume: torch.Tensor | None = None,
     moduli: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     k_squared: torch.Tensor | None = None,
+    total_charge: torch.Tensor | None = None,
+    source_weights: torch.Tensor | None = None,
+    reduce_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     r"""Compute the multipole-PME reciprocal-space energy.
 
@@ -5633,7 +5918,7 @@ def multipole_pme_reciprocal_space(
         Ewald splitting parameter (positive).
     mesh_dimensions : tuple[int, int, int]
         FFT mesh dimensions ``(Nx, Ny, Nz)`` — shared across batch.
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline interpolation order ``p``.
     cell_inv_t : torch.Tensor, optional
         Pre-computed ``transpose(inv(cell))`` for MD steady-state. Shape
@@ -5656,6 +5941,25 @@ def multipole_pme_reciprocal_space(
         (single-system) or ``(B, Nx, Ny, Nz_rfft)`` (batched). Cacheable
         across MD steps when the cell is fixed; when ``None`` it is built
         from ``cell`` and ``mesh_dimensions``.
+    total_charge : torch.Tensor or None, optional
+        Per-system total charge for the background correction, ``(1,)`` single
+        or ``(B,)`` batched. Supply it when the moments are one shard of a
+        distributed system; when ``None`` it is summed from the charges given.
+        Keep it on the autograd graph (the differentiable sum of the owned
+        charges), or ``dE/dq`` and the charged-cell forces and stress are wrong.
+    source_weights : torch.Tensor or None, optional
+        Per-atom weights ``(N,)`` applied to each atom's contribution to the
+        spread only (batched path). With ``reduce_partial`` this lets a caller
+        that holds part of a system, plus copies of atoms it does not own,
+        spread each atom once: weight owned atoms 1 and copies 0.
+    reduce_partial : callable or None, optional
+        Applied to the spread mesh ``(B, nx, ny, nz)`` before the FFT, to sum
+        partial meshes held by several callers (batched path).
+        Keep it on the autograd graph, for example with
+        ``torch.distributed.nn.functional.all_reduce``, so that forces, stress and
+        charge gradients stay correct. A detached sum, such as
+        ``torch.distributed.all_reduce``, gives the exact energy but wrong
+        gradients. A caller sums only the per-atom energies of the atoms it owns.
 
     Returns
     -------
@@ -5688,8 +5992,15 @@ def multipole_pme_reciprocal_space(
             moduli=moduli,
             k_squared=k_squared,
             quadrupoles=quadrupoles,
+            total_charge=total_charge,
+            source_weights=source_weights,
+            reduce_partial=reduce_partial,
         )
 
+    if source_weights is not None or reduce_partial is not None:
+        raise ValueError(
+            "source_weights and reduce_partial require the batched path (batch_idx)."
+        )
     cell_inv_t_resolved = _resolve_cell_inv_t(cell, cell_inv_t)
     cell_2d = cell if cell.dim() == 2 else cell.squeeze(0)
     if volume is None:
@@ -5819,6 +6130,7 @@ def multipole_pme_reciprocal_space(
         alpha,
         volume,
         quadrupoles=quadrupoles,
+        total_charge=total_charge,
     )
     return e_recip_per_atom - corrections
 
@@ -5839,7 +6151,7 @@ def multipole_particle_mesh_ewald(
     sigma: float,
     alpha: float | None = None,
     mesh_dimensions: tuple[int, int, int] | None = None,
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
     batch_idx: torch.Tensor | None = None,
     accuracy: float = 1e-6,
@@ -5847,6 +6159,9 @@ def multipole_particle_mesh_ewald(
     volume: torch.Tensor | None = None,
     moduli: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     k_squared: torch.Tensor | None = None,
+    total_charge: torch.Tensor | None = None,
+    source_weights: torch.Tensor | None = None,
+    reduce_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     r"""Total multipole PME energy (real + reciprocal − self − background).
 
@@ -5898,7 +6213,7 @@ def multipole_particle_mesh_ewald(
         FFT mesh dimensions — shared across batch. Auto-estimated from
         the same Kolafa-Perram balance when ``None``. Override this if
         you need to lock the mesh resolution (e.g. for kernel reuse).
-    spline_order : int, default 4
+    spline_order : int, default 5
         B-spline interpolation order ``p`` (used for both spread and gather).
     cell_inv_t : torch.Tensor, optional
         Pre-computed ``transpose(inv(cell))`` — shape ``(3, 3)`` /
@@ -5933,6 +6248,17 @@ def multipole_particle_mesh_ewald(
         across MD steps when the cell is fixed. When ``None`` it is built
         from ``cell`` and ``mesh_dimensions``.
 
+    total_charge : torch.Tensor or None, optional
+        Per-system total charge for the background correction; see
+        :func:`multipole_pme_reciprocal_space`. Keep it on the autograd graph.
+    source_weights, reduce_partial : optional
+        Spread weights and mesh reduction for callers holding part of a system;
+        see :func:`multipole_pme_reciprocal_space` (batched path only).
+        ``reduce_partial`` must stay on the autograd graph, for example
+        ``torch.distributed.nn.functional.all_reduce``, for correct forces, stress
+        and charge gradients. A caller sums only the per-atom energies of the
+        atoms it owns.
+
     Returns
     -------
     energy : torch.Tensor, ``float64``
@@ -5941,6 +6267,10 @@ def multipole_particle_mesh_ewald(
         ``torch.zeros(B).scatter_add(0, batch_idx, E)`` for per-system totals;
         forces/stress/charge-grads flow from ``grad(E.sum(), ...)``.
     """
+    if batch_idx is None and (source_weights is not None or reduce_partial is not None):
+        raise ValueError(
+            "source_weights and reduce_partial require the batched path (batch_idx)."
+        )
     if sigma <= 0.0:
         raise ValueError(f"sigma must be positive, got {sigma}")
 
@@ -5956,6 +6286,7 @@ def multipole_particle_mesh_ewald(
             batch_idx=batch_idx,
             accuracy=accuracy,
             cost_ratio=cost_ratio,
+            spline_order=spline_order,
         )
         if alpha is None:
             alpha_tensor = params.alpha
@@ -6003,9 +6334,9 @@ def multipole_particle_mesh_ewald(
                 "batch_idx must have shape (N_total,) matching positions[0]; "
                 f"got {tuple(batch_idx.shape)}"
             )
-        B = cell.shape[0]
-        sigmas = torch.full((B,), sigma, dtype=input_dtype, device=device)
-        alphas = torch.full((B,), alpha, dtype=input_dtype, device=device)
+        batch_shape = cell[:, 0, 0].to(dtype=input_dtype)
+        sigmas = torch.full_like(batch_shape, sigma)
+        alphas = torch.full_like(batch_shape, alpha)
 
         # Per-atom real-space ``(N_total,)``, cell-grad aware for all l_max.
         e_real = coulomb_scale * multipole_real_space_energy_with_stress(
@@ -6033,6 +6364,9 @@ def multipole_particle_mesh_ewald(
             volume=volume,
             moduli=moduli,
             k_squared=k_squared,
+            total_charge=total_charge,
+            source_weights=source_weights,
+            reduce_partial=reduce_partial,
         )
 
         return (e_real + e_recip_minus_corr).to(torch.float64)
@@ -6065,6 +6399,7 @@ def multipole_particle_mesh_ewald(
         volume=volume,
         moduli=moduli,
         k_squared=k_squared,
+        total_charge=total_charge,
     )
 
     return (e_real + e_recip_minus_corr).to(torch.float64)
@@ -6078,45 +6413,25 @@ def multipole_particle_mesh_ewald(
 def _build_batch_pme_k_grids(
     cells: torch.Tensor, mesh_dimensions: tuple[int, int, int], dtype: torch.dtype
 ) -> torch.Tensor:
-    """Per-system ``k_squared`` rfft grid for the batched multipole-PME pipeline.
-
-    ``cells`` is ``(B, 3, 3)``; returns ``k_squared`` shaped
-    ``(B, nx, ny, nz_rfft)``, autograd-aware through ``cells`` (per-system
-    stress). Reuses the cell-differentiable single-system
-    ``multipole_pme_k_squared`` custom_op per system and stacks — B is the
-    (small) number of systems, so the Python loop is cheap relative to the
-    spread/FFT cost and gives exact batched cell-grad without a separate
-    batched k_squared backward kernel.
-    """
+    """Build the batched ``k_squared`` rfft grid with one differentiable op."""
     nx, ny, nz = mesh_dimensions
     device = cells.device
-    B = cells.shape[0]
 
     miller_x = torch.fft.fftfreq(nx, d=1.0 / nx, device=device, dtype=dtype)
     miller_y = torch.fft.fftfreq(ny, d=1.0 / ny, device=device, dtype=dtype)
     miller_z = torch.fft.rfftfreq(nz, d=1.0 / nz, device=device, dtype=dtype)
     nz_rfft = nz // 2 + 1
-
-    per_system = []
-    for b in range(B):
-        inv_cell_t = (
-            torch.linalg.inv_ex(cells[b].transpose(-1, -2))[0]
-            .to(dtype)
-            .unsqueeze(0)
-            .contiguous()
-        )
-        per_system.append(
-            torch.ops.nvalchemiops.multipole_pme_k_squared(
-                inv_cell_t,
-                miller_x,
-                miller_y,
-                miller_z,
-                nx,
-                ny,
-                nz_rfft,
-            )
-        )
-    return torch.stack(per_system, dim=0)  # (B, nx, ny, nz_rfft)
+    # k = inv(cell) @ m for row-stored lattice vectors; see _build_pme_k_grids.
+    inv_cell = torch.linalg.inv_ex(cells)[0].to(dtype).contiguous()
+    return torch.ops.nvalchemiops.multipole_pme_k_squared_batch(
+        inv_cell,
+        miller_x,
+        miller_y,
+        miller_z,
+        nx,
+        ny,
+        nz_rfft,
+    )
 
 
 def _batch_multipole_pme_reciprocal_space_impl(
@@ -6129,12 +6444,15 @@ def _batch_multipole_pme_reciprocal_space_impl(
     sigma: float,
     alpha: float,
     mesh_dimensions: tuple[int, int, int],
-    spline_order: int = 4,
+    spline_order: int = _DEFAULT_PME_SPLINE_ORDER,
     cell_inv_t: torch.Tensor | None = None,
     volumes: torch.Tensor | None = None,
     moduli: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     k_squared: torch.Tensor | None = None,
     quadrupoles: torch.Tensor | None = None,
+    total_charge: torch.Tensor | None = None,
+    source_weights: torch.Tensor | None = None,
+    reduce_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     r"""Batched body of :func:`multipole_pme_reciprocal_space`.
 
@@ -6206,20 +6524,30 @@ def _batch_multipole_pme_reciprocal_space_impl(
         .unsqueeze(0)
         .expand(B, 3, 3)
     )
+    # ``source_weights`` scales each atom's contribution to the spread only (the
+    # gather and corrections below still use every atom); ``reduce_partial``
+    # combines the resulting mesh with the other holders of the system.
+    q_src, df_src, qf_src = charges, df_frac, qf_frac
+    if source_weights is not None:
+        w = source_weights.to(positions.dtype)
+        q_src = charges * w
+        df_src = df_frac * w[:, None]
+        qf_src = qf_frac * w[:, None, None]
     rho_grid = torch.ops.nvalchemiops.multipole_pme_spread_unified_batch(
         p_frac,
-        charges,
-        df_frac,
-        qf_frac,
+        q_src,
+        df_src,
+        qf_src,
         batch_idx,
         identity_cell,
         nx,
         ny,
         nz,
-        B,
         spline_order,
         lmax,
     )  # (B, nx, ny, nz)
+    if reduce_partial is not None:
+        rho_grid = reduce_partial(rho_grid)
 
     # Step 2: forward FFT along spatial dims. ``.contiguous()`` so torch.compile
     # plans the convolve custom op's output contiguously (matching the real op);
@@ -6229,9 +6557,9 @@ def _batch_multipole_pme_reciprocal_space_impl(
     # Step 3: per-system k-grid + shared B-spline modulus LUTs.
     dtype = positions.dtype
     k_squared = _resolve_batch_pme_k_squared(cell, mesh_dimensions, dtype, k_squared)
-    alpha_t = torch.full((B,), alpha, dtype=dtype, device=positions.device)
-    sigma_t = torch.full((B,), sigma, dtype=dtype, device=positions.device)
     volumes_t = volumes.to(dtype)
+    alpha_t = torch.full_like(volumes_t, alpha)
+    sigma_t = torch.full_like(volumes_t, sigma)
     moduli_x, moduli_y, moduli_z = _resolve_pme_moduli(
         mesh_dimensions, spline_order, dtype, positions.device, moduli
     )
@@ -6262,7 +6590,7 @@ def _batch_multipole_pme_reciprocal_space_impl(
     # double-backward (force-loss + stress-loss).
     coulomb_scale = FIELD_CONSTANT / (4.0 * math.pi)
     g_q, g_d, g_Q = torch.ops.nvalchemiops.multipole_pme_gather_via_spread_t_batch(
-        phi_grid, p_frac, batch_idx, identity_cell, nx, ny, nz, B, spline_order, lmax
+        phi_grid, p_frac, batch_idx, identity_cell, nx, ny, nz, spline_order, lmax
     )
     e_per_atom = charges * g_q + (df_frac * g_d).sum(-1) + (qf_frac * g_Q).sum((-1, -2))
     # Per-atom reciprocal energy ``(N_total,)``; the caller owns the reduction
@@ -6279,5 +6607,6 @@ def _batch_multipole_pme_reciprocal_space_impl(
         batch_idx=batch_idx,
         quadrupoles=quadrupoles,
         n_systems=B,
+        total_charge=total_charge,
     )
     return e_recip_per_atom - corrections

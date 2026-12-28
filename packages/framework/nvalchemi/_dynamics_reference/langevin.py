@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Warp-free Torch reference for fixed-cell BAOAB Langevin dynamics."""
 
@@ -108,6 +120,7 @@ def langevin_half_step(
     friction: torch.Tensor,
     random_seed: int,
     batch_idx: torch.Tensor,
+    step_offset: torch.Tensor | None = None,
 ) -> None:
     """Apply the BAOAB ``B-A-O-A`` half-step in-place.
 
@@ -136,6 +149,8 @@ def langevin_half_step(
         position = positions + half_dt * velocity
         c1 = torch.exp(-friction_atom * dt_atom)
         c2 = torch.sqrt(kT_atom * (1.0 - c1.square()) / mass)
+        if step_offset is not None:
+            random_seed += int(step_offset.item())
         velocity = c1 * velocity + c2 * _noise_like(velocity, random_seed)
         position = position + half_dt * velocity
         positions.copy_(position)
@@ -153,6 +168,7 @@ def _langevin_half_step_fake(
     friction: torch.Tensor,
     random_seed: int,
     batch_idx: torch.Tensor,
+    step_offset: torch.Tensor | None = None,
 ) -> None:
     del (
         positions,

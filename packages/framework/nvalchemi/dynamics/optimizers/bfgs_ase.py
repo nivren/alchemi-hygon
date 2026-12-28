@@ -79,6 +79,7 @@ class ASECompatibleBFGS(BaseDynamics):
         use refill_check explicitly. Inter-rank stages are unsupported.
     """
 
+    _requires_inference_geometry = True
     __needs_keys__ = {"forces"}
     __provides_keys__ = {"positions"}
 
@@ -337,11 +338,11 @@ class ASECompatibleBFGS(BaseDynamics):
     def _prime(self, batch: Batch) -> None:
         """Evaluate current forces through the existing compute hook boundary."""
         if self._force_stamp != self._stamp(batch):
-            self._call_hooks(DynamicsStage.BEFORE_COMPUTE, batch)
-            self.compute(batch)
-            self._call_hooks(DynamicsStage.AFTER_COMPUTE, batch)
+            self._ensure_admission_initialized(batch)
+            self._prime_forces(batch, self.active_graph_mask(batch, self.exit_status))
+            self._forces_primed = True
 
-    def compute(self, batch: Batch) -> Any:
+    def compute(self, batch: Batch, active_graph_mask: torch.Tensor | None = None) -> Any:
         """Delegate to BaseDynamics and mark forces fresh before observer hooks."""
         frozen = []
         if self._batch_data is not None:
@@ -355,7 +356,7 @@ class ASECompatibleBFGS(BaseDynamics):
                     if self._batch_data.variable:
                         fields["stress"] = batch.stress[i].clone()
                     frozen.append((i, a, b, fields))
-        outputs = super().compute(batch)
+        outputs = super().compute(batch, active_graph_mask)
         for i, a, b, fields in frozen:
             batch.forces[a:b].copy_(fields.pop("forces"))
             for name, value in fields.items():

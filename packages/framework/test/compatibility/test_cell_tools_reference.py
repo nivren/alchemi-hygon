@@ -1,4 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Existing alignment API, lazy legacy bridge and declarative executor ABI."""
 
 import subprocess
@@ -33,7 +46,7 @@ import sys, torch
 from nvalchemi.dynamics._ops.cell_align import align_cell
 h = torch.eye(3, dtype=torch.float64)[None]
 r = torch.ones(2,3,dtype=torch.float64)
-assert align_cell(r,h,backend='torch_reference') is None
+torch.testing.assert_close(align_cell(r,h,backend='torch_reference'), h)
 assert 'warp' not in sys.modules
 assert hasattr(torch.ops.nvalchemi, 'align_cell')
 """
@@ -59,7 +72,8 @@ def test_pre_resolved_selection_not_resolved_twice(monkeypatch):
     monkeypatch.setattr(
         module, "resolve_backend", lambda *a, **k: pytest.fail("resolved twice")
     )
-    assert align_cell(r, h, selection=selected) is None
+    rotation = align_cell(r, h, selection=selected)
+    torch.testing.assert_close(rotation @ rotation.mT, torch.eye(3, dtype=h.dtype)[None])
     torch.testing.assert_close(r @ torch.linalg.inv(h[0]), frac)
 
 

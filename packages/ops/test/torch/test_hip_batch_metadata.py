@@ -1,5 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Batch metadata exact integer oracle before native query integration."""
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 import pytest
 import torch
 
@@ -63,3 +75,20 @@ def test_metadata_against_per_system_oracle(case, dtype, device, monkeypatch):
     tol = 2e-12 if dtype == torch.float64 else 2e-6
     torch.testing.assert_close(actual[3], expected[3], rtol=tol, atol=tol)
     assert actual[3].is_contiguous()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_inverse_preserves_runtime_error(monkeypatch, batch):
+    error = RuntimeError("HIP allocation failed")
+
+    def fail_inv(cell):
+        raise error
+
+    monkeypatch.setattr(torch.linalg, "inv", fail_inv)
+    cell = torch.eye(3)
+    with pytest.raises(RuntimeError) as caught:
+        if batch:
+            hip._current_cell_metadata(cell[None], 2.0)
+        else:
+            _grid_spec(cell, 2.0, max_nbins=8192, min_cells_per_dimension=1)
+    assert caught.value is error

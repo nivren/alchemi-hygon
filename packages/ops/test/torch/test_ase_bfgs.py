@@ -461,6 +461,11 @@ def test_import_and_execution_without_warp_ase_framework():
     code = """
 import sys
 import torch
+# The candidate package probes optional availability via find_spec.
+# Simulate an absent Warp distribution, but still forbid importing it.
+import importlib.util
+spec = importlib.util.find_spec
+importlib.util.find_spec = lambda name, *a, **k: None if name == "warp" else spec(name, *a, **k)
 class Block:
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] in {'warp', 'ase', 'nvalchemi'}:

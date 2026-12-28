@@ -31,6 +31,7 @@ from nvalchemiops.jax.neighbors.cell_list import (
     query_cell_list,
 )
 from nvalchemiops.jax.neighbors.naive import naive_neighbor_list
+from nvalchemiops.neighbors.cell_list import compute_batch_pair_centric_n_outer
 
 from .conftest import requires_gpu, requires_vesin
 
@@ -39,11 +40,11 @@ pytestmark = requires_gpu
 cell_list_module = import_module("nvalchemiops.jax.neighbors.cell_list")
 
 
-def _pair_shift_set(neighbor_matrix, num_neighbors, shifts):
+def _pair_shift_multiset(neighbor_matrix, num_neighbors, shifts):
     nm = np.asarray(neighbor_matrix)
     nn = np.asarray(num_neighbors)
     nms = np.asarray(shifts)
-    return {
+    return sorted(
         (
             row,
             int(nm[row, slot]),
@@ -51,7 +52,12 @@ def _pair_shift_set(neighbor_matrix, num_neighbors, shifts):
         )
         for row in range(nm.shape[0])
         for slot in range(int(nn[row]))
-    }
+    )
+
+
+def _pair_shift_set(neighbor_matrix, num_neighbors, shifts):
+    """Return unique pair/shift tuples for legacy set-based assertions."""
+    return set(_pair_shift_multiset(neighbor_matrix, num_neighbors, shifts))
 
 
 class TestCellList:
@@ -97,6 +103,37 @@ class TestCellList:
         assert shifts.shape[2] == 3
         # Each atom should have at least some neighbors
         assert jnp.sum(num_neighbors) > 0
+
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+    def test_managed_atom_centric_grid_matches_naive_triclinic(self, dtype):
+        """Managed atom-centric grids recover exact JAX pairs and shifts."""
+        rng = np.random.default_rng(79)
+        cell = jnp.asarray(
+            [[[-7.0, 0.2, 0.1], [0.6, 8.0, 0.3], [-0.2, 0.7, 9.0]]],
+            dtype=dtype,
+        )
+        positions = jnp.asarray(rng.random((23, 3)), dtype=dtype) @ cell[0]
+        pbc = jnp.asarray([[True, False, True]])
+
+        nm, nn, shifts = cell_list(
+            positions,
+            cutoff=2.2,
+            cell=cell,
+            pbc=pbc,
+            max_neighbors=96,
+            strategy="atom_centric",
+        )
+        naive_nm, naive_nn, naive_shifts = naive_neighbor_list(
+            positions,
+            cutoff=2.2,
+            cell=cell,
+            pbc=pbc,
+            max_neighbors=96,
+        )
+
+        assert _pair_shift_multiset(nm, nn, shifts) == _pair_shift_multiset(
+            naive_nm, naive_nn, naive_shifts
+        )
 
     def test_topology_only_grad_pbc_is_zero(self):
         """Topology-only cell-list outputs do not differentiate Warp FFI."""
@@ -334,10 +371,44 @@ class TestCellListJIT:
     def test_jit_with_pbc_precomputed_sizing(self):
         """PBC cell list should work under JIT when sizing is concrete."""
         positions = jnp.array(
-            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]],
             dtype=jnp.float32,
         )
         cell = jnp.array([[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]])
+        pbc = jnp.array([[True, True, True]])
+        neighbor_search_radius = jnp.ones(3, dtype=jnp.int32)
+
+        @jax.jit
+        def jitted_cell_list(positions, cell, pbc):
+            neighbor_matrix, num_neighbors, shifts = cell_list(
+                positions + jnp.array([[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
+                cutoff=1.0,
+                cell=cell,
+                pbc=pbc,
+                max_total_cells=8,
+                neighbor_search_radius=neighbor_search_radius,
+            )
+            return neighbor_matrix, num_neighbors, shifts, num_neighbors.sum()
+
+        neighbor_matrix, num_neighbors, shifts, total = jitted_cell_list(
+            positions, cell, pbc
+        )
+        total.block_until_ready()
+
+        np.testing.assert_array_equal(np.asarray(total), 2)
+        np.testing.assert_array_equal(np.asarray(num_neighbors), [1, 1])
+        np.testing.assert_array_equal(np.asarray(neighbor_matrix[:, 0]), [1, 0])
+        np.testing.assert_array_equal(
+            np.asarray(shifts[:, 0]), np.zeros((2, 3), dtype=np.int32)
+        )
+
+    def test_jit_fixed_capacity_coo(self):
+        """The one-shot cell-list API returns fixed COO recovery metadata."""
+        positions = jnp.array(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            dtype=jnp.float32,
+        )
+        cell = jnp.eye(3, dtype=jnp.float32)[jnp.newaxis, :, :] * 10.0
         pbc = jnp.array([[True, True, True]])
         neighbor_search_radius = jnp.ones(3, dtype=jnp.int32)
 
@@ -348,16 +419,30 @@ class TestCellListJIT:
                 cutoff=1.0,
                 cell=cell,
                 pbc=pbc,
+                max_neighbors=4,
                 max_total_cells=8,
                 neighbor_search_radius=neighbor_search_radius,
+                return_neighbor_list=True,
+                coo_capacity=4,
+                strategy="atom_centric",
             )
 
-        neighbor_matrix, num_neighbors, shifts = jitted_cell_list(positions, cell, pbc)
+        neighbor_list, neighbor_ptr, shifts, counts, metadata_valid = jitted_cell_list(
+            positions,
+            cell,
+            pbc,
+        )
 
-        assert neighbor_matrix.shape[0] == 2
-        assert num_neighbors.shape == (2,)
-        assert shifts.shape[0] == 2
-        assert shifts.shape[2] == 3
+        assert neighbor_list.shape == (2, 4)
+        assert neighbor_ptr.shape == (3,)
+        assert shifts.shape == (4, 3)
+        assert int(neighbor_ptr[-1]) == 2
+        np.testing.assert_array_equal(counts, jnp.ones(2, dtype=jnp.int32))
+        assert bool(metadata_valid)
+        assert {
+            tuple(int(value) for value in pair)
+            for pair in np.asarray(neighbor_list[:, :2]).T
+        } == {(0, 1), (1, 0)}
 
     def test_jit_auto_falls_back_when_pair_centric_sizing_is_traced(self):
         """``strategy='auto'`` must not expose pair-centric host reads to JIT."""
@@ -389,8 +474,8 @@ class TestCellListJIT:
         assert num_neighbors.shape == (num_atoms,)
         assert shifts.shape == (num_atoms, max_neighbors, 3)
 
-    def test_jit_explicit_pair_centric_still_requires_concrete_sizing(self):
-        """Explicit pair-centric keeps the concrete launch-sizing contract."""
+    def test_jit_explicit_pair_centric_with_static_launch_matches_atom_centric(self):
+        """Static launch sizing makes explicit pair-centric JIT-compatible."""
         num_atoms = 200
         box_size = 15.0
         key = jax.random.PRNGKey(43)
@@ -399,6 +484,17 @@ class TestCellListJIT:
         )
         cell = jnp.eye(3, dtype=jnp.float32)[jnp.newaxis, :, :] * box_size
         pbc = jnp.array([[True, True, True]])
+        max_total_cells, _, neighbor_search_radius = estimate_cell_list_sizes(
+            positions,
+            cell * 1.5,
+            6.0,
+            pbc,
+        )
+        launch_radius = tuple(int(value) for value in neighbor_search_radius)
+        pair_centric_n_outer = compute_batch_pair_centric_n_outer(
+            launch_radius,
+            False,
+        )
 
         @jax.jit
         def jitted_cell_list(positions, cell, pbc):
@@ -408,12 +504,70 @@ class TestCellListJIT:
                 cell=cell * 1.5,
                 pbc=pbc,
                 max_neighbors=128,
-                max_total_cells=16,
+                max_total_cells=max_total_cells,
+                neighbor_search_radius=neighbor_search_radius,
                 strategy="pair_centric",
+                pair_centric_n_outer=pair_centric_n_outer,
             )
 
-        with pytest.raises(ValueError, match="needs a concrete neighbor_search_radius"):
-            jitted_cell_list(positions, cell, pbc)
+        pair_result = jitted_cell_list(positions, cell, pbc)
+        atom_result = cell_list(
+            positions,
+            cutoff=6.0,
+            cell=cell * 1.5,
+            pbc=pbc,
+            max_neighbors=128,
+            max_total_cells=max_total_cells,
+            neighbor_search_radius=neighbor_search_radius,
+            strategy="atom_centric",
+        )
+
+        assert _pair_shift_set(*pair_result) == _pair_shift_set(*atom_result)
+
+    def test_jit_pair_centric_stale_launch_metadata_reports_overflow(self):
+        """Live radius changes invalidate a compiled pair-centric launch safely."""
+        num_atoms = 64
+        box_size = 15.0
+        positions = (
+            jax.random.uniform(
+                jax.random.PRNGKey(44),
+                (num_atoms, 3),
+                dtype=jnp.float32,
+            )
+            * box_size
+        )
+        cell = jnp.eye(3, dtype=jnp.float32)[jnp.newaxis, :, :] * box_size
+        pbc = jnp.array([[True, True, True]])
+        max_total_cells, _, neighbor_search_radius = estimate_cell_list_sizes(
+            positions,
+            cell,
+            6.0,
+            pbc,
+        )
+        launch_radius = tuple(int(value) for value in neighbor_search_radius)
+        pair_centric_n_outer = compute_batch_pair_centric_n_outer(
+            launch_radius,
+            False,
+        )
+        stale_radius = neighbor_search_radius.at[0].add(1)
+
+        @jax.jit
+        def jitted_cell_list(positions, neighbor_search_radius):
+            return cell_list(
+                positions,
+                cutoff=6.0,
+                cell=cell,
+                pbc=pbc,
+                max_neighbors=32,
+                max_total_cells=max_total_cells,
+                neighbor_search_radius=neighbor_search_radius,
+                strategy="pair_centric",
+                pair_centric_n_outer=pair_centric_n_outer,
+            )
+
+        _, num_neighbors, _ = jitted_cell_list(positions, stale_radius)
+
+        np.testing.assert_array_equal(np.asarray(num_neighbors), np.full(num_atoms, 33))
 
 
 class TestEstimateCellListSizes:
@@ -545,8 +699,8 @@ class TestEstimateCellListSizes:
             naive_nm, naive_nn, naive_shifts
         )
 
-    def test_estimate_adaptive_promotion_doubles_three_to_six(self):
-        """JAX estimates and Warp construction promote a natural three to six."""
+    def test_estimate_adaptive_promotion_retains_doubling(self):
+        """JAX estimates and Warp construction retain the doubling minimum rule."""
         positions = jnp.array([[0.0, 0.0, 0.0]], dtype=jnp.float32)
         cell = jnp.diag(jnp.array([3.9, 10.9, 10.9], dtype=jnp.float32)).reshape(
             1, 3, 3
@@ -670,9 +824,9 @@ class TestEstimateCellListSizes:
             strategy="atom_centric",
         )
 
-        assert _pair_shift_set(warp_nm, warp_nn, warp_shifts) == _pair_shift_set(
-            default_nm, default_nn, default_shifts
-        )
+        assert _pair_shift_multiset(
+            warp_nm, warp_nn, warp_shifts
+        ) == _pair_shift_multiset(default_nm, default_nn, default_shifts)
 
 
 def _vesin_brute_force(positions_np, cell_np, pbc_np, cutoff):
@@ -1052,6 +1206,33 @@ class TestCellListAtomCentricDirect:
 
 class TestCellListGraphMode:
     """Graph-mode coverage for JAX cell-list bindings."""
+
+    def test_top_level_warp_fixed_coo_returns_recovery_metadata(self):
+        """The fused Warp path reports raw fixed-COO counts as valid metadata."""
+        positions = jnp.array(
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            dtype=jnp.float32,
+        )
+        cell = jnp.eye(3, dtype=jnp.float32)[jnp.newaxis, :, :] * 10.0
+        pbc = jnp.array([[True, True, True]])
+        neighbor_list, neighbor_ptr, shifts, counts, metadata_valid = cell_list(
+            positions,
+            cutoff=1.0,
+            cell=cell,
+            pbc=pbc,
+            max_neighbors=4,
+            max_total_cells=8,
+            neighbor_search_radius=jnp.ones(3, dtype=jnp.int32),
+            return_neighbor_list=True,
+            coo_capacity=4,
+            graph_mode="warp",
+        )
+
+        assert neighbor_list.shape == (2, 4)
+        assert neighbor_ptr.shape == (3,)
+        assert shifts.shape == (4, 3)
+        np.testing.assert_array_equal(counts, jnp.ones(2, dtype=jnp.int32))
+        assert bool(metadata_valid)
 
     def test_top_level_static_max_requires_explicit_radius(self):
         """Fused warp graph mode needs explicit radius with static capacity."""

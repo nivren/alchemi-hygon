@@ -186,7 +186,7 @@ def test_lj_reference_supports_full_periodic_batch_with_shifts():
     )
 
 
-def test_reference_model_builds_neighbor_hook_without_eager_dynamics_import():
+def test_reference_model_builds_neighbor_hook_with_upstream_stage():
     model = LennardJonesModelWrapper(1.0, 1.0, 2.0, backend="torch_reference")
 
     hooks = model.make_neighbor_hooks()
@@ -194,7 +194,9 @@ def test_reference_model_builds_neighbor_hook_without_eager_dynamics_import():
     assert len(hooks) == 1
     assert hooks[0].backend == "torch_reference"
     assert hooks[0].stage.name == "BEFORE_COMPUTE"
-    assert "nvalchemi.dynamics" not in sys.modules
+    from nvalchemi.dynamics.base import DynamicsStage
+
+    assert hooks[0].stage is DynamicsStage.BEFORE_COMPUTE
     assert "warp" not in sys.modules
 
 
@@ -264,8 +266,22 @@ def test_lj_reference_ignores_pairs_kept_only_by_neighbor_skin():
         backend="torch_reference",
         skin=0.5,
     )
-    NeighborListHook.__call__.__wrapped__(hook, HookContext(batch=batch), None)
+    hook(HookContext(batch=batch), None)
     model = LennardJonesModelWrapper(1.0, 1.0, 2.0, backend="torch_reference")
     output = model(batch)
     assert torch.allclose(output["energy"], torch.zeros(1, 1, dtype=torch.float64))
     assert torch.allclose(output["forces"], torch.zeros(2, 3, dtype=torch.float64))
+
+
+def test_lj_no_grad_and_neighbor_backend_alias():
+    model = LennardJonesModelWrapper(1.0, 1.0, 2.0, backend="torch_reference")
+    with pytest.raises(ValueError, match="must agree"):
+        model.make_neighbor_hooks(backend="hip", neighbor_backend="torch_reference")
+    batch = _batch()
+    (hook,) = model.make_neighbor_hooks(neighbor_backend="torch_reference")
+    with torch.no_grad():
+        hook(HookContext(batch=batch), hook.stage)
+        out = model(batch)
+    assert not batch.positions.requires_grad
+    assert out["forces"].isfinite().all()
+    assert torch.allclose(out["forces"].sum(dim=0), batch.positions.new_zeros(3))

@@ -34,6 +34,12 @@ from __future__ import annotations
 
 import torch
 import torch.library
+
+from nvalchemi.dynamics._ops._bridge import (
+    _scalar_type,
+    _vec_type,
+    _warp_launch_scope,
+)
 from nvalchemiops.backend import BackendSelection
 from nvalchemiops.executor import execute_selected
 
@@ -75,22 +81,20 @@ def _vv_position_update_warp(
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        velocity_verlet_position_update as _vv_pos_update,
-    )
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+    from nvalchemiops.dynamics.integrators import velocity_verlet_position_update as _vv_pos_update
 
     dtype = positions.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
-    _vv_pos_update(
-        wp.from_torch(positions, dtype=vec_t),
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    with _warp_launch_scope(positions.device):
+        _vv_pos_update(
+            wp.from_torch(positions, dtype=vec_t),
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+        )
 
 
 @_vv_position_update_warp.register_fake
@@ -128,21 +132,19 @@ def _vv_velocity_finalize_warp(
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
     import warp as wp
-    from nvalchemiops.dynamics.integrators import (
-        velocity_verlet_velocity_finalize as _vv_vel_finalize,
-    )
-    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+    from nvalchemiops.dynamics.integrators import velocity_verlet_velocity_finalize as _vv_vel_finalize
 
     dtype = velocities.dtype
     vec_t = _vec_type(dtype)
     scl_t = _scalar_type(dtype)
-    _vv_vel_finalize(
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces_new, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    with _warp_launch_scope(velocities.device):
+        _vv_vel_finalize(
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces_new, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+        )
 
 
 @_vv_velocity_finalize_warp.register_fake

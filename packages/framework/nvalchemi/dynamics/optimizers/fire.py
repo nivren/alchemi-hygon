@@ -19,6 +19,13 @@ FIRE (Fast Inertial Relaxation Engine) drives atomic positions toward a
 local energy minimum using a modified molecular dynamics trajectory with
 adaptive timestep and velocity-mixing.
 
+.. warning::
+    Deprecated.  Both optimizers in this module are deprecated.  Use
+    :class:`~nvalchemi.dynamics.optimizers.FIRE2` /
+    :class:`~nvalchemi.dynamics.optimizers.FIRE2VariableCell` or
+    :class:`~nvalchemi.dynamics.optimizers.LBFGS` /
+    :class:`~nvalchemi.dynamics.optimizers.LBFGSVariableCell` instead.
+
 * ``FIRE``            — fixed-cell coordinate optimizer.
 * ``FIREVariableCell`` — variable-cell optimizer using NPH-like cell
   propagation at zero target pressure combined with FIRE velocity
@@ -44,7 +51,8 @@ The step is split around the force (and stress) evaluation:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import warnings
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from nvalchemiops.backend import BackendSelection
@@ -77,6 +85,11 @@ class FIRE(BaseDynamics):
 
     Drives atomic coordinates to a local energy minimum using the Fast
     Inertial Relaxation Engine algorithm (Bitzek et al., 2006).
+
+    .. warning::
+        Deprecated.  Use :class:`~nvalchemi.dynamics.optimizers.FIRE2` or
+        :class:`~nvalchemi.dynamics.optimizers.LBFGS` instead.
+        Constructing this optimizer emits a :class:`DeprecationWarning`.
 
     Parameters
     ----------
@@ -125,6 +138,8 @@ class FIRE(BaseDynamics):
 
     __needs_keys__: set[str] = {"forces"}
     __provides_keys__: set[str] = {"positions", "velocities"}
+    samples_equilibrium: ClassVar[bool] = False
+    """A relaxation descends to a minimum rather than sampling an ensemble."""
     # Under DomainParallel the FIRE velocity mixing is driven by global per-system
     # power/norm reductions (v·f, v·v, f·f) over ALL atoms; the coordinator
     # globalizes them so every rank mixes against the same scalars.
@@ -149,6 +164,11 @@ class FIRE(BaseDynamics):
         backend: str | None = None,
         **kwargs: Any,
     ) -> None:
+        warnings.warn(
+            "FIRE is deprecated; use FIRE2 or LBFGS instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(
             model=model,
             n_steps=n_steps,
@@ -156,6 +176,11 @@ class FIRE(BaseDynamics):
             convergence_hook=convergence_hook,
             **kwargs,
         )
+        if self.by_group:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support by_group=True; "
+                "optimizer state is indexed by graph."
+            )
         self._dt_init = dt
         self._dt_max_init = dt_max
         self._dt_min_init = dt_min
@@ -307,6 +332,11 @@ class FIREVariableCell(BaseDynamics):
     simulation cell.  Cell forces are derived from the model's stress
     tensor via ``stress_to_cell_force``.
 
+    .. warning::
+        Deprecated.  Use :class:`~nvalchemi.dynamics.optimizers.FIRE2VariableCell` or
+        :class:`~nvalchemi.dynamics.optimizers.LBFGSVariableCell` instead.
+        Constructing this optimizer emits a :class:`DeprecationWarning`.
+
     Integration order (symmetric around force/stress evaluation):
 
     * ``pre_update``:  v half-kick → r full-step → cell full-step.
@@ -356,6 +386,8 @@ class FIREVariableCell(BaseDynamics):
 
     __needs_keys__: set[str] = {"forces", "stress"}
     __provides_keys__: set[str] = {"positions", "velocities", "cell"}
+    samples_equilibrium: ClassVar[bool] = False
+    """A relaxation descends to a minimum rather than sampling an ensemble."""
     # FIRE mixing over the atomic DOFs needs global v·f / v·v / f·f (coordinator
     # globalizes them). The cell propagation is replicated on every rank (stress
     # is already global from the consolidated forward), so ``cell_velocity`` is
@@ -381,6 +413,12 @@ class FIREVariableCell(BaseDynamics):
         backend: str | None = None,
         **kwargs: Any,
     ) -> None:
+        warnings.warn(
+            "FIREVariableCell is deprecated; use FIRE2VariableCell or "
+            "LBFGSVariableCell instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(
             model=model,
             n_steps=n_steps,
@@ -388,6 +426,11 @@ class FIREVariableCell(BaseDynamics):
             convergence_hook=convergence_hook,
             **kwargs,
         )
+        if self.by_group:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support by_group=True; "
+                "optimizer state is indexed by graph."
+            )
         self._dt_init = dt
         self._dt_max_init = dt_max
         self._dt_min_init = dt_min

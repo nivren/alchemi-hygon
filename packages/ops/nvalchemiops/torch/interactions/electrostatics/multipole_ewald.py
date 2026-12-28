@@ -43,6 +43,7 @@ Public autograd.Function classes
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -83,6 +84,7 @@ from nvalchemiops.interactions.electrostatics.multipole_ewald_kernels import (
 )
 from nvalchemiops.torch._warp_op_helpers import (
     register_warp_op_chain,
+    scoped_torch_warp_stream,
 )
 from nvalchemiops.torch.interactions.electrostatics._multipole_moments import (
     split_multipole_moments,
@@ -115,6 +117,7 @@ class MultipoleRealSpaceMonopoleBackwardFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         grad_energies: torch.Tensor,
@@ -201,6 +204,7 @@ class MultipoleRealSpaceMonopoleBackwardFunction(torch.autograd.Function):
         return grad_positions, grad_charges
 
     @staticmethod
+    @scoped_torch_warp_stream
     def backward(
         ctx, gg_positions: torch.Tensor, gg_charges: torch.Tensor
     ):  # pragma: no cover
@@ -303,6 +307,7 @@ class MultipoleRealSpaceMonopoleFusedScalarFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -534,6 +539,7 @@ class MultipoleRealSpaceMonopoleFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -655,6 +661,7 @@ class MultipoleRealSpaceBackwardFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         grad_energies: torch.Tensor,
@@ -752,6 +759,7 @@ class MultipoleRealSpaceBackwardFunction(torch.autograd.Function):
         return grad_positions, grad_charges, grad_dipoles
 
     @staticmethod
+    @scoped_torch_warp_stream
     def backward(  # pragma: no cover
         ctx,
         gg_positions: torch.Tensor,
@@ -870,6 +878,7 @@ class MultipoleRealSpaceDipoleFusedScalarFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -1114,6 +1123,7 @@ class MultipoleRealSpaceFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -1240,6 +1250,7 @@ class MultipoleRealSpaceFunction(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+@scoped_torch_warp_stream
 def _real_space_dipole_forward(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -1291,6 +1302,7 @@ def _real_space_dipole_forward_fake(  # pragma: no cover
     return positions.new_empty((positions.shape[0],), dtype=torch.float64)
 
 
+@scoped_torch_warp_stream
 def _real_space_dipole_backward(  # pragma: no cover
     grad_energies: torch.Tensor,
     positions: torch.Tensor,
@@ -1334,6 +1346,7 @@ def _real_space_dipole_backward(  # pragma: no cover
     return grad_positions, grad_charges, grad_dipoles
 
 
+@scoped_torch_warp_stream
 def _real_space_dipole_double_backward(  # pragma: no cover
     gg_positions: torch.Tensor,
     gg_charges: torch.Tensor,
@@ -1407,6 +1420,7 @@ register_warp_op_chain(
 # compile-friendliness rationale; routed from ``multipole_real_space_energy``.
 
 
+@scoped_torch_warp_stream
 def _real_space_monopole_forward(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -1455,6 +1469,7 @@ def _real_space_monopole_forward_fake(  # pragma: no cover
     return positions.new_empty((positions.shape[0],), dtype=torch.float64)
 
 
+@scoped_torch_warp_stream
 def _real_space_monopole_backward(  # pragma: no cover
     grad_energies: torch.Tensor,
     positions: torch.Tensor,
@@ -1494,6 +1509,7 @@ def _real_space_monopole_backward(  # pragma: no cover
     return grad_positions, grad_charges
 
 
+@scoped_torch_warp_stream
 def _real_space_monopole_double_backward(  # pragma: no cover
     gg_positions: torch.Tensor,
     gg_charges: torch.Tensor,
@@ -1560,6 +1576,7 @@ register_warp_op_chain(
 @torch.library.custom_op(
     "nvalchemiops::multipole_real_space_dipole_cell_grad", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _rs_dipole_cell_grad_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -1628,6 +1645,7 @@ def _rs_dipole_cell_grad_setup(ctx, inputs, output):  # pragma: no cover
     ctx.half_neighbor_list = half_neighbor_list
 
 
+@scoped_torch_warp_stream
 def _rs_dipole_cell_grad_backward(ctx, g_cell):  # pragma: no cover
     r"""Gradient :math:`\partial/\partial\{\text{positions, charges, dipoles, cell}\}` of :math:`\langle g\_\text{cell},\, dE/d\text{cell}\rangle` (l=1)."""
     (
@@ -1700,6 +1718,7 @@ torch.library.register_autograd(
 @torch.library.custom_op(
     "nvalchemiops::multipole_real_space_dipole_fused", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _rs_dipole_fused_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -1901,7 +1920,6 @@ class _AttachRealSpaceCellGradLmax1(torch.autograd.Function):
         neighbor_ptr,
         unit_shifts,
         batch_idx,
-        num_systems,
         l_max,
         half_neighbor_list,
     ):
@@ -1923,7 +1941,6 @@ class _AttachRealSpaceCellGradLmax1(torch.autograd.Function):
             neighbor_ptr,
             unit_shifts,
             batch_idx,
-            num_systems,
             l_max,
             half_neighbor_list,
         ) = inputs
@@ -1940,8 +1957,6 @@ class _AttachRealSpaceCellGradLmax1(torch.autograd.Function):
             batch_idx if batch_idx is not None else cell.new_zeros(0),
         )
         ctx.has_batch = batch_idx is not None
-        ctx.num_systems = num_systems
-        ctx.num_atoms = output.shape[0]
         ctx.l_max = l_max
         ctx.half_neighbor_list = half_neighbor_list
 
@@ -1963,11 +1978,14 @@ class _AttachRealSpaceCellGradLmax1(torch.autograd.Function):
         grad_cell = None
         if ctx.needs_input_grad[1]:
             batch_idx = batch_idx_saved if ctx.has_batch else None
+            # Sizes come from the saved tensors, not ctx: an int() of a symbolic
+            # size made in the caller does not belong to the traced Function graph.
+            num_systems = cell.shape[0] if (ctx.has_batch and cell.dim() == 3) else 1
             grad_system, _ = _energy_cotangents(
                 grad_energy,
                 batch_idx,
-                ctx.num_atoms,
-                ctx.num_systems,
+                positions.shape[0],
+                num_systems,
                 "atom",
             )
             if ctx.has_batch:
@@ -2029,7 +2047,6 @@ class _AttachRealSpaceCellGradLmax1(torch.autograd.Function):
         return (
             grad_energy,
             grad_cell,
-            None,
             None,
             None,
             None,
@@ -2130,9 +2147,6 @@ def multipole_real_space_energy_with_stress(
     if l_max == 2:
         # l=2 already differentiates cell through its per-atom-weighted cell-grad op.
         return per_atom
-    num_systems = (
-        int(cell.shape[0]) if (batch_idx is not None and cell.dim() == 3) else 1
-    )
     dipoles_in = (
         dipoles_cart
         if dipoles_cart is not None
@@ -2152,7 +2166,6 @@ def multipole_real_space_energy_with_stress(
         neighbor_ptr,
         unit_shifts,
         batch_idx,
-        num_systems,
         l_max,
         half_neighbor_list,
     )
@@ -2161,6 +2174,7 @@ def multipole_real_space_energy_with_stress(
 @torch.library.custom_op(
     "nvalchemiops::multipole_real_space_monopole_cell_grad", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _rs_monopole_cell_grad_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -2218,6 +2232,7 @@ def _rs_monopole_cell_grad_setup(ctx, inputs, output):  # pragma: no cover
     ctx.half_neighbor_list = half_neighbor_list
 
 
+@scoped_torch_warp_stream
 def _rs_monopole_cell_grad_backward(ctx, g_cell):  # pragma: no cover
     r"""Gradient :math:`\partial/\partial\{\text{positions, charges, cell}\}` of :math:`\langle g\_\text{cell},\, dE/d\text{cell}\rangle` (stress-loss).
 
@@ -2289,6 +2304,7 @@ torch.library.register_autograd(
 @torch.library.custom_op(
     "nvalchemiops::multipole_real_space_monopole_fused", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _rs_monopole_fused_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -2599,6 +2615,7 @@ class BatchMultipoleRealSpaceMonopoleBackwardFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         grad_energies: torch.Tensor,
@@ -2690,6 +2707,7 @@ class BatchMultipoleRealSpaceMonopoleBackwardFunction(torch.autograd.Function):
         return grad_positions, grad_charges
 
     @staticmethod
+    @scoped_torch_warp_stream
     def backward(
         ctx, gg_positions: torch.Tensor, gg_charges: torch.Tensor
     ):  # pragma: no cover
@@ -2791,6 +2809,7 @@ class BatchMultipoleRealSpaceMonopoleFusedScalarFunction(torch.autograd.Function
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -3027,6 +3046,7 @@ class BatchMultipoleRealSpaceMonopoleFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -3153,6 +3173,7 @@ class BatchMultipoleRealSpaceMonopoleFunction(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_monopole_forward(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -3194,6 +3215,7 @@ def _batch_real_space_forward_fake(positions, *args):  # pragma: no cover
     return positions.new_empty((positions.shape[0],), dtype=torch.float64)
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_monopole_backward(  # pragma: no cover
     grad_energies: torch.Tensor,
     positions: torch.Tensor,
@@ -3235,6 +3257,7 @@ def _batch_real_space_monopole_backward(  # pragma: no cover
     return grad_positions, grad_charges
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_monopole_double_backward(  # pragma: no cover
     gg_positions: torch.Tensor,
     gg_charges: torch.Tensor,
@@ -3296,6 +3319,7 @@ register_warp_op_chain(
 )
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_dipole_forward(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -3334,6 +3358,7 @@ def _batch_real_space_dipole_forward(
     return energies
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_dipole_backward(  # pragma: no cover
     grad_energies: torch.Tensor,
     positions: torch.Tensor,
@@ -3379,6 +3404,7 @@ def _batch_real_space_dipole_backward(  # pragma: no cover
     return grad_positions, grad_charges, grad_dipoles
 
 
+@scoped_torch_warp_stream
 def _batch_real_space_dipole_double_backward(  # pragma: no cover
     gg_positions: torch.Tensor,
     gg_charges: torch.Tensor,
@@ -3456,6 +3482,7 @@ register_warp_op_chain(
 @torch.library.custom_op(
     "nvalchemiops::batch_multipole_real_space_dipole_cell_grad", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _batch_rs_dipole_cell_grad_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -3540,6 +3567,7 @@ def _batch_rs_dipole_cell_grad_setup(ctx, inputs, output):  # pragma: no cover
     ctx.half_neighbor_list = half_neighbor_list
 
 
+@scoped_torch_warp_stream
 def _batch_rs_dipole_cell_grad_backward(ctx, g_cell):  # pragma: no cover
     r"""Batched gradient :math:`\partial/\partial\{\text{positions, charges, dipoles, cells}\}` of :math:`\langle g\_\text{cell},\, dE/d\text{cell}\rangle`."""
     (
@@ -3616,6 +3644,7 @@ torch.library.register_autograd(
 @torch.library.custom_op(
     "nvalchemiops::batch_multipole_real_space_dipole_fused", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _batch_rs_dipole_fused_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -3804,6 +3833,7 @@ torch.library.register_autograd(
 @torch.library.custom_op(
     "nvalchemiops::batch_multipole_real_space_monopole_cell_grad", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _batch_rs_monopole_cell_grad_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -3872,6 +3902,7 @@ def _batch_rs_monopole_cell_grad_setup(ctx, inputs, output):  # pragma: no cover
     ctx.half_neighbor_list = half_neighbor_list
 
 
+@scoped_torch_warp_stream
 def _batch_rs_monopole_cell_grad_backward(ctx, g_cell):  # pragma: no cover
     r"""Batched gradient :math:`\partial/\partial\{\text{positions, charges, cells}\}` of :math:`\langle g\_\text{cell},\, dE/d\text{cell}\rangle`."""
     (
@@ -3942,6 +3973,7 @@ torch.library.register_autograd(
 @torch.library.custom_op(
     "nvalchemiops::batch_multipole_real_space_monopole_fused", mutates_args=()
 )
+@scoped_torch_warp_stream
 def _batch_rs_monopole_fused_op(
     positions: torch.Tensor,
     charges: torch.Tensor,
@@ -4244,6 +4276,7 @@ class BatchMultipoleRealSpaceBackwardFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         grad_energies: torch.Tensor,
@@ -4346,6 +4379,7 @@ class BatchMultipoleRealSpaceBackwardFunction(torch.autograd.Function):
         return grad_positions, grad_charges, grad_dipoles
 
     @staticmethod
+    @scoped_torch_warp_stream
     def backward(  # pragma: no cover
         ctx,
         gg_positions: torch.Tensor,
@@ -4447,6 +4481,7 @@ class BatchMultipoleRealSpaceDipoleFusedScalarFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -4710,6 +4745,7 @@ class BatchMultipoleRealSpaceFunction(torch.autograd.Function):
     """
 
     @staticmethod
+    @scoped_torch_warp_stream
     def forward(
         ctx,
         positions: torch.Tensor,
@@ -4897,6 +4933,76 @@ def _multipole_ewald_self_energy_per_atom(
     )
 
 
+def _multipole_ewald_background_energy_per_atom(
+    source_feats: torch.Tensor,
+    alpha: float,
+    volume: torch.Tensor,
+    *,
+    batch_idx: torch.Tensor | None = None,
+    n_systems: int | None = None,
+    total_charge: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return the positive per-atom uniform-background correction.
+
+    Parameters
+    ----------
+    source_feats : torch.Tensor
+        Per-atom monopole or multipole features with shape ``(N, C)``. The
+        monopole charge is read from ``source_feats[..., 0]``.
+    alpha : float
+        Positive Ewald splitting parameter.
+    volume : torch.Tensor
+        Cell volume in the same length units used for ``alpha``. For one
+        system, this is a scalar or one-element tensor. For batched input, it
+        is either shape ``(B,)`` or a scalar shared by all ``B`` systems.
+    batch_idx : torch.Tensor, optional
+        ``int32`` or ``int64`` system index for each atom, with shape ``(N,)``.
+        When omitted, all atoms form one system.
+    n_systems : int, optional
+        Number of packed systems. It is required for compile-safe batched
+        calls; eager calls infer it from ``batch_idx`` when omitted.
+    total_charge : torch.Tensor, optional
+        Per-system total charge, ``(1,)`` or ``(B,)``, for callers whose
+        ``source_feats`` hold only part of the system. Summed from the
+        monopole channel when omitted. Keep it on the autograd graph, or
+        ``dE/dq`` is wrong.
+
+    Returns
+    -------
+    torch.Tensor
+        Positive ``float64`` tensor with shape ``(N,)``. Atom ``i`` receives
+        ``FIELD_CONSTANT * q_i * Q_b / (8 * alpha**2 * V_b)``, where ``q_i``
+        is its monopole charge and ``Q_b`` and ``V_b`` are its system charge
+        and volume.
+
+    Notes
+    -----
+    This delegates to ``_multipole_background_energy_per_atom`` after
+    extracting the monopole channel. The split Ewald caller subtracts the
+    correction because the reciprocal sum omits the zero mode. Dipole and
+    quadrupole channels do not contribute.
+
+    See Also
+    --------
+    _multipole_background_energy_per_atom
+        PME implementation that evaluates the monopole correction.
+    multipole_ewald_summation
+        Full Ewald energy that subtracts this per-atom correction.
+    """
+    from nvalchemiops.torch.interactions.electrostatics.pme_multipole import (
+        _multipole_background_energy_per_atom,
+    )
+
+    return _multipole_background_energy_per_atom(
+        source_feats[..., 0],
+        alpha,
+        volume,
+        batch_idx=batch_idx,
+        n_systems=n_systems,
+        total_charge=total_charge,
+    )
+
+
 def multipole_ewald_summation(
     positions: torch.Tensor,
     multipole_moments: torch.Tensor,
@@ -4913,10 +5019,14 @@ def multipole_ewald_summation(
     cost_ratio: float = 1.0,
     half_neighbor_list: bool = False,
     cache: MultipoleSCFCache | None = None,
+    miller_indices: torch.Tensor | None = None,
+    total_charge: torch.Tensor | None = None,
+    source_weights: torch.Tensor | None = None,
+    reduce_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     r"""Full GTO-Ewald multipole electrostatic total energy.
 
-    Composes the three canonical Ewald pieces:
+    Composes the four canonical Ewald pieces:
 
     * **real-space**: GTO-Ewald-damped pair sum on a CSR neighbor list, via
       :func:`multipole_real_space_energy` or its batched analog, using
@@ -4930,6 +5040,9 @@ def multipole_ewald_summation(
     * **self-energy correction**: the analytical per-atom term from
       :func:`_multipole_ewald_self_energy_per_atom`, subtracted to remove the
       :math:`i=j`, :math:`n=0` image that the reciprocal sum includes.
+    * **background correction**: the positive per-atom uniform-background
+      magnitude :math:`F q_i Q/(8\alpha^2 V)`, subtracted for non-neutral
+      systems so the split sum matches the direct-k zero-mode convention.
 
     The total is mathematically identical to
     :func:`multipole_electrostatic_energy` (direct k-space) for any
@@ -4968,7 +5081,7 @@ def multipole_ewald_summation(
         Maximum :math:`|k|` for the reciprocal sum. Auto-estimated from the
         Kolafa-Perram balance when ``None`` (single mode); batched mode always
         builds its own k-grid per system. Unnecessary when a ``cache`` is
-        supplied (the cache already encodes the k-grid).
+        supplied; cannot be combined with ``miller_indices``.
     batch_idx : torch.Tensor, optional
         :math:`(N_\text{total},)` int32. ``None`` selects single-system mode.
     accuracy : float, default 1e-6
@@ -4997,6 +5110,20 @@ def multipole_ewald_summation(
         the reciprocal term — pass ``cache=None`` for stress / cell-gradient
         training. Forces (``grad(E, positions)``) are unaffected.
 
+    total_charge : torch.Tensor, optional
+        Per-system total charge for the background correction, ``(1,)`` single
+        or ``(B,)`` batched. Supply it when the moments are one shard of a
+        distributed system; summed from ``multipole_moments`` when omitted.
+        Keep it on the autograd graph (the differentiable sum of the owned
+        charges), or ``dE/dq`` and the charged-cell forces and stress are wrong.
+    source_weights, reduce_partial : optional
+        Structure-factor weights and reduction for callers holding part of a
+        system; see :func:`multipole_scf_step_energy` (batched path only).
+        ``reduce_partial`` must stay on the autograd graph, for example
+        ``torch.distributed.nn.functional.all_reduce``, for correct forces, stress
+        and charge gradients. A caller sums only the per-atom energies of the
+        atoms it owns.
+
     Returns
     -------
     torch.Tensor
@@ -5009,11 +5136,17 @@ def multipole_ewald_summation(
     """
     if sigma <= 0.0:
         raise ValueError(f"sigma must be positive, got {sigma}")
+    if batch_idx is None and (source_weights is not None or reduce_partial is not None):
+        raise ValueError(
+            "source_weights and reduce_partial require the batched path (batch_idx)."
+        )
 
     # A prebuilt reciprocal cache already encodes alpha + the k-grid, so the
     # estimator is unnecessary: take alpha from the cache when not given and
     # skip the Kolafa-Perram balance entirely (the cache supplies k_cutoff
     # implicitly). See the cache= note in the docstring for the stress caveat.
+    if miller_indices is not None and k_cutoff is not None:
+        raise ValueError("miller_indices cannot be combined with k_cutoff")
     if cache is not None and alpha is None:
         alpha = float(cache.alpha)
 
@@ -5021,7 +5154,9 @@ def multipole_ewald_summation(
     # balance if either is missing. We only run the estimator once per
     # call (single-system mode); batched callers that want per-system
     # parameters should pass them in explicitly.
-    if cache is None and (alpha is None or k_cutoff is None):
+    if cache is None and (
+        alpha is None or (k_cutoff is None and miller_indices is None)
+    ):
         from nvalchemiops.torch.interactions.electrostatics.parameters import (
             estimate_multipole_ewald_parameters,
         )
@@ -5052,7 +5187,7 @@ def multipole_ewald_summation(
                         "each system separately."
                     )
                 alpha = alpha_min
-        if k_cutoff is None:
+        if k_cutoff is None and miller_indices is None:
             kcut_tensor = params.reciprocal_space_cutoff
             k_cutoff = float(kcut_tensor.max().item())
 
@@ -5074,6 +5209,19 @@ def multipole_ewald_summation(
         if l_max >= 1
         else multipole_moments[:, :1].contiguous()
     )
+    volume = (
+        cache.volume
+        if cache is not None
+        else torch.abs(torch.det(cell.to(torch.float64)))
+    )
+    atom_background = _multipole_ewald_background_energy_per_atom(
+        source_feats,
+        alpha,
+        volume,
+        batch_idx=batch_idx,
+        n_systems=cell.shape[0] if is_batch else None,
+        total_charge=total_charge,
+    )
 
     # l_max=2 path: full Ewald total = real-space + direct-k reciprocal − self.
     if l_max == 2:
@@ -5092,7 +5240,7 @@ def multipole_ewald_summation(
                 raise ValueError(
                     f"batched mode requires cell shape (B, 3, 3); got {tuple(cell.shape)}"
                 )
-            if cache is None and k_cutoff is None:
+            if cache is None and k_cutoff is None and miller_indices is None:
                 raise ValueError(
                     "batched mode requires k_cutoff (batched reciprocal "
                     "builds its own k-grid per system) unless a prebuilt "
@@ -5124,7 +5272,10 @@ def multipole_ewald_summation(
                 sigma=sigma,
                 alpha=alpha,
                 k_cutoff=k_cutoff,
+                miller_indices=miller_indices,
                 cache=cache,
+                source_weights=source_weights,
+                reduce_partial=reduce_partial,
             )
             atom_self = _multipole_ewald_self_energy_per_atom(
                 source_feats,
@@ -5132,7 +5283,9 @@ def multipole_ewald_summation(
                 alpha,
                 quadrupoles=quadrupoles,
             )
-            return (e_real_atom + e_recip_atom - atom_self).to(torch.float64)
+            return (e_real_atom + e_recip_atom - atom_self - atom_background).to(
+                torch.float64
+            )
 
         if cell.ndim == 3:
             cell_l2 = cell
@@ -5160,6 +5313,7 @@ def multipole_ewald_summation(
             sigma=sigma,
             alpha=alpha,
             k_cutoff=k_cutoff,
+            miller_indices=miller_indices,
             cache=cache,
         )
         e_self = _multipole_ewald_self_energy_per_atom(
@@ -5169,7 +5323,7 @@ def multipole_ewald_summation(
             quadrupoles=quadrupoles,
         )
         # Per-atom (N,); caller owns the reduction.
-        return (e_real + e_recip - e_self).to(torch.float64)
+        return (e_real + e_recip - e_self - atom_background).to(torch.float64)
 
     # Delayed imports avoid a circular module graph.
     from nvalchemiops.torch.interactions.electrostatics.multipole_electrostatics import (
@@ -5190,7 +5344,7 @@ def multipole_ewald_summation(
         sigmas = torch.full((B,), sigma, dtype=input_dtype, device=device)
         alphas = torch.full((B,), alpha, dtype=input_dtype, device=device)
 
-        if cache is None and k_cutoff is None:
+        if cache is None and k_cutoff is None and miller_indices is None:
             raise ValueError(
                 "batched mode requires k_cutoff (batched reciprocal "
                 "builds its own k-grid per system) unless a prebuilt cache= "
@@ -5216,10 +5370,13 @@ def multipole_ewald_summation(
             sigma=sigma,
             alpha=alpha,
             k_cutoff=k_cutoff,
+            miller_indices=miller_indices,
             cache=cache,
+            source_weights=source_weights,
+            reduce_partial=reduce_partial,
         )
         atom_self = _multipole_ewald_self_energy_per_atom(source_feats, sigma, alpha)
-        return (e_real + e_recip - atom_self).to(torch.float64)
+        return (e_real + e_recip - atom_self - atom_background).to(torch.float64)
 
     sigma_t = torch.tensor([sigma], dtype=input_dtype, device=device)
     alpha_t = torch.tensor([alpha], dtype=input_dtype, device=device)
@@ -5242,7 +5399,8 @@ def multipole_ewald_summation(
         sigma=sigma,
         alpha=alpha,
         k_cutoff=k_cutoff,
+        miller_indices=miller_indices,
         cache=cache,
     )
     e_self = _multipole_ewald_self_energy_per_atom(source_feats, sigma, alpha)
-    return (e_real + e_recip - e_self).to(torch.float64)
+    return (e_real + e_recip - e_self - atom_background).to(torch.float64)

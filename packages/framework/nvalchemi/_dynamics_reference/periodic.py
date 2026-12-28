@@ -1,4 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Warp-free periodic coordinate wrapping for the reference backend."""
 
 from __future__ import annotations
@@ -21,8 +34,7 @@ def wrap_positions_into_cell(
 
     ``cell`` stores lattice vectors as rows.  Fractional coordinates are
     therefore computed as ``positions @ inv(cell)`` for the cell selected by
-    each atom's ``batch_idx``.  Non-periodic dimensions retain their original
-    Cartesian coordinates.
+    each atom's ``batch_idx``.  Only periodic lattice vectors contribute to the shift.
     """
     if positions.ndim != 2 or positions.shape[-1] != 3:
         raise ValueError("positions must have shape [N, 3]")
@@ -47,19 +59,13 @@ def wrap_positions_into_cell(
 
     if positions.shape[0] == 0:
         return None
-    selected_cell = cell.index_select(0, idx)
-    # For row-vector coordinates, solve cell.T @ frac.T = pos.T.
-    fractional = torch.linalg.solve(
-        selected_cell.transpose(-2, -1), positions.unsqueeze(-1)
-    ).squeeze(-1)
-    wrapped_fractional = torch.remainder(fractional, 1.0)
-    wrapped = torch.bmm(wrapped_fractional.unsqueeze(1), selected_cell).squeeze(1)
-    # The public helper defines non-periodic *Cartesian* dimensions as a
-    # no-op.  Restore them after converting back from fractional coordinates;
-    # retaining a fractional component would change a skewed cell's Cartesian
-    # coordinate through the off-diagonal lattice vectors.
-    per_atom_pbc = pbc.index_select(0, idx)
-    wrapped = torch.where(per_atom_pbc, wrapped, positions)
+    if cell.dtype != positions.dtype or pbc.dtype != torch.bool:
+        raise TypeError("cell must match positions dtype and pbc must be bool")
+    inv, info = torch.linalg.inv_ex(cell)
+    frac = torch.bmm(positions[:, None, :], inv[idx]).squeeze(1)
+    valid = (info == 0)[idx, None] & torch.isfinite(frac).all(-1, keepdim=True)
+    shifts = torch.where(valid & pbc[idx], frac.floor(), 0)
+    wrapped = positions - torch.bmm(shifts[:, None, :], cell[idx]).squeeze(1)
     with torch.no_grad():
         positions.copy_(wrapped)
     return None

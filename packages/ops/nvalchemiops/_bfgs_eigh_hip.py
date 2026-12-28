@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 alchemi-hygon contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Private BFGS-local, forward-only FP64 rocSOLVER eigensystem adapter."""
 
 from __future__ import annotations
@@ -19,15 +31,21 @@ _EXTENSION: ModuleType | None = None
 _LOCK = threading.Lock()
 
 
+_QUALIFIED_SOLVERS = {
+    ("2.9.0+das.opt1.dtk2604", "6.3.26093"): "3.20.0.80bb870c",
+    ("2.13.0+das.opt1.dtk2610", "7.2.26365"): "3.20.0.0a4420f8",
+}
+
+
+def _runtime_key():
+    return getattr(torch.version, "__hcu_version__", None), torch.version.hip
+
+
 def _check_runtime() -> None:
-    """Admit only the build whose library-internal device path was traced."""
-    if (
-        getattr(torch.version, "__hcu_version__", None) != "2.9.0+das.opt1.dtk2604"
-        or torch.version.hip != "6.3.26093"
-    ):
+    """Keep the framework, HIP runtime and rocSOLVER builds paired."""
+    if _runtime_key() not in _QUALIFIED_SOLVERS:
         raise BackendUnavailableError(
-            "HIP BFGS eigh requires the verified HCU Torch 2.9.0+das.opt1.dtk2604 "
-            "and HIP 6.3.26093 build; other builds require eigensolver requalification"
+            f"HIP BFGS eigh requires requalification for {_runtime_key()}"
         )
 
 
@@ -48,9 +66,10 @@ def _load_extension() -> ModuleType:
                 extra_ldflags=("-lrocsolver", "-lrocblas"),
             )
             version = extension.rocsolver_version()
-            if version != "3.20.0.80bb870c":
+            expected = _QUALIFIED_SOLVERS.get(_runtime_key())
+            if version != expected:
                 raise BackendUnavailableError(
-                    f"HIP BFGS eigh requires verified rocSOLVER 3.20.0.80bb870c, got {version}"
+                    f"HIP BFGS eigh requires verified rocSOLVER {expected}, got {version}"
                 )
             _EXTENSION = extension
     return _EXTENSION
@@ -86,6 +105,8 @@ def _rocsolver_eigh(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Solve and check GPU info before returning independent device outputs."""
     _validate(a, UPLO, max_sweeps)
+    if torch.cuda.get_device_properties(a.device).gcnArchName.split(":")[0] != "gfx936":
+        raise BackendUnavailableError("HIP BFGS eigh requires a qualified gfx936 device")
     selected = torch.tril(a) if UPLO == "L" else torch.triu(a)
     if not bool(torch.isfinite(selected).all()):
         raise BFGSNumericalError(

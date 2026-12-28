@@ -1,5 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Current-cell snapshot oracle and real-HIP regression (no mocked kernels)."""
 
 from __future__ import annotations
@@ -203,7 +215,7 @@ def test_hip_dispatch_coo_matches_reference_snapshots_and_empty(dtype, nondefaul
                 return Counter(tuple(row) for row in torch.cat((values[0].T, values[2]), 1).cpu().tolist())
             assert signature(result) == signature(expected), name
             torch.testing.assert_close(row_ptr, expected[1])
-            assert row_ptr.dtype == torch.int64
+            assert row_ptr.dtype == torch.int32  # Ops 0.6 neighbor_utils.neighbor_ptr
             assert edges.shape == (2, int(row_ptr[-1]))
             assert shifts.shape == (edges.shape[1], 3)
             assert edges.dtype == shifts.dtype == torch.int32
@@ -215,3 +227,36 @@ def test_hip_dispatch_coo_matches_reference_snapshots_and_empty(dtype, nondefaul
                 with pytest.raises(NeighborOverflowError, match="capacity overflow"):
                     dispatch_neighbor_list(r, 2.4, **kwargs, max_neighbors=2, backend="hip")
     stream.synchronize()
+
+
+@requires_hip
+def test_explicit_hip_empty_and_axis_masks():
+    from nvalchemiops.dispatch import dispatch_neighbor_list
+
+    x = torch.empty(0, 3, device="cuda")
+    opts = dict(backend="hip", cell=torch.eye(3, device="cuda"),
+                pbc=torch.ones(3, dtype=torch.bool, device="cuda"))
+    matrix, counts, shifts = dispatch_neighbor_list(x, 0.5, **opts)
+    assert matrix.shape == (0, 0) and counts.shape == (0,) and shifts.shape == (0, 0, 3)
+    x = x.new_tensor([[0.125, 0., 0.], [0.875, 0., 0.]])
+    for axis in range(3):
+        opts["pbc"][axis] = False
+        result = dispatch_neighbor_list(x, 0.5, **opts)
+        assert result[1].tolist() == [0, 0]
+        opts["pbc"][axis] = True
+        x = x.roll(1, dims=1)
+        assert dispatch_neighbor_list(x, 0.5, **opts)[1].tolist() == [1, 1]
+
+
+@requires_hip
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_native_topology_torch_vectors_follow_ops_06(dtype):
+    x = torch.tensor([[0.125, 0., 0.], [1.875, 0., 0.]], device="cuda", dtype=dtype)
+    h = torch.eye(3, device=x.device, dtype=dtype) * 2
+    matrix, counts, shifts, distances, vectors = hip._build_snapshot(
+        x, 0.5, cell=h, pbc=torch.ones(3, device=x.device, dtype=torch.bool),
+        return_distances=True, return_vectors=True)
+    assert counts.tolist() == [1, 1]
+    expected = x[matrix[:, 0].long()] - x + shifts[:, 0].to(dtype) @ h
+    torch.testing.assert_close(vectors[:, 0], expected)
+    torch.testing.assert_close(distances[:, 0], expected.norm(dim=-1))

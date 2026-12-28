@@ -1,5 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Torch reference operators for the first HCU backend slice.
 
 The functions in this module are intentionally independent of the
@@ -14,6 +26,24 @@ from __future__ import annotations
 import math
 
 import torch
+
+
+class _PairDistance(torch.autograd.Function):
+    """Ops 0.6 _autograd.py convention, keeping the exact forward norm."""
+
+    @staticmethod
+    def forward(ctx, vectors):
+        distances = vectors.norm(dim=-1)
+        # Save the output itself so double backward also differentiates its norm.
+        ctx.save_for_backward(vectors, distances)
+        return distances
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        vectors, distances = ctx.saved_tensors
+        eps = 1e-12 if vectors.dtype == torch.float64 else 1e-6
+        direction = vectors / distances.clamp_min(eps).unsqueeze(-1)
+        return grad_output.unsqueeze(-1) * direction
 
 
 class NeighborOverflowError(RuntimeError):
@@ -50,8 +80,10 @@ def _normalize_periodic_geometry(
         raise ValueError(
             f"pbc must have shape (3,) or ({num_systems}, 3), got {tuple(pbc.shape)}"
         )
-    cells = cells.to(device=device, dtype=dtype)
-    periodic = periodic.to(device=device, dtype=torch.bool)
+    if cells.device != device or periodic.device != device:
+        raise ValueError("cell, pbc and positions must share a device")
+    if cells.dtype != dtype or periodic.dtype != torch.bool:
+        raise TypeError("cell must match positions dtype and pbc must be bool")
     if not torch.isfinite(cells).all():
         raise ValueError("cell must contain finite values")
     return cells, periodic
@@ -67,7 +99,7 @@ def _periodic_neighbor_pairs(
     """Enumerate periodic neighbors and return flat device tensors.
 
     The shift convention matches the upstream matrix contract:
-    ``r_ij = r_i - r_j - shift @ cell``.  This reference implementation is
+    ``r_ij = r_j - r_i + shift @ cell``.  This reference implementation is
     intentionally eager and small-input oriented.  Each system is vectorized
     over atom pairs and image shifts, and the result remains a flat set of
     device tensors so the caller can assemble the matrix without a Python
@@ -85,12 +117,11 @@ def _periodic_neighbor_pairs(
     distance_parts: list[torch.Tensor] = []
     vector_parts: list[torch.Tensor] = []
     cutoff_sq = cutoff * cutoff
-    # ``ptr`` lives on the target device.  Read it once for the unavoidable
-    # per-system Python loop instead of synchronizing once per boundary.
-    ptr_cpu = ptr.detach().cpu().tolist()
     for system in range(ptr.numel() - 1):
-        start = int(ptr_cpu[system])
-        end = int(ptr_cpu[system + 1])
+        start = int(ptr[system].item())
+        end = int(ptr[system + 1].item())
+        if start == end:
+            continue
         cell_s = cells[system]
         pbc_s = pbc[system]
         try:
@@ -103,35 +134,21 @@ def _periodic_neighbor_pairs(
         local_positions = positions[start:end]
         delta = local_positions[:, None, :] - local_positions[None, :, :]
         fractional_delta = delta @ inv_cell
-        bounds_cpu = bounds.detach().cpu().tolist()
-        ranges: list[range] = []
-        for dim in range(3):
-            if bool(pbc_s[dim]):
-                # Use one range covering every pair.  For each pair the old
-                # loop used floor(fractional_delta) +/- bound; taking the
-                # extrema preserves that candidate set without per-pair .item().
-                lower = math.floor(float(fractional_delta[..., dim].amin().item()))
-                upper = math.floor(float(fractional_delta[..., dim].amax().item()))
-                lower -= int(bounds_cpu[dim]) + 1
-                upper += int(bounds_cpu[dim]) + 1
-                ranges.append(range(lower, upper + 1))
-            else:
-                ranges.append(range(0, 1))
-
-        shifts = [
-            (sx, sy, sz)
-            for sx in ranges[0]
-            for sy in ranges[1]
-            for sz in ranges[2]
-        ]
-        shift_values = torch.tensor(
-            shifts, dtype=torch.int32, device=positions.device
+        # Allocate only the periodic axes. Include unwrapped coordinates
+        # when bounding images, and keep the shift grid on the input device.
+        limits = torch.where(
+            pbc_s, bounds + 1 + fractional_delta.abs().amax((0, 1)).ceil().long(), 0
         )
+        axes = []
+        for limit in limits.unbind():
+            radius = int(limit.item())
+            axes.append(torch.arange(-radius, radius + 1, device=positions.device, dtype=torch.int32))
+        shift_values = torch.cartesian_prod(*axes)
         shift_vectors = shift_values.to(dtype=positions.dtype) @ cell_s
-        vectors = delta[:, :, None, :] - shift_vectors[None, None, :, :]
+        vectors = -delta[:, :, None, :] + shift_vectors[None, None, :, :]
         distance_sq = vectors.square().sum(dim=-1)
         active = distance_sq < cutoff_sq
-        zero_shift = shifts.index((0, 0, 0))
+        zero_shift = shift_values.shape[0] // 2
         diagonal = torch.arange(end - start, device=positions.device)
         active[diagonal, diagonal, zero_shift] = False
         if torch.any(active & (distance_sq == 0)):
@@ -183,10 +200,6 @@ def _neighbor_list_periodic(
     return_distances: bool,
     return_vectors: bool,
 ) -> tuple[torch.Tensor, ...]:
-    if return_neighbor_list and (return_distances or return_vectors):
-        raise NotImplementedError(
-            "Torch reference periodic COO pair geometry is not implemented yet"
-        )
     ptr = _prepare_batch_ptr(positions, batch_idx, batch_ptr)
     cells, periodic = _normalize_periodic_geometry(
         cell,
@@ -195,7 +208,7 @@ def _neighbor_list_periodic(
         device=positions.device,
         dtype=positions.dtype,
     )
-    row_ids, col_ids, pair_shifts, pair_distance_sq, pair_vectors = (
+    row_ids, col_ids, pair_shifts, _pair_distance_sq, pair_vectors = (
         _periodic_neighbor_pairs(positions, ptr, cutoff, cells, periodic)
     )
     counts = torch.bincount(row_ids, minlength=positions.shape[0]).to(torch.int32)
@@ -233,7 +246,7 @@ def _neighbor_list_periodic(
         matrix[row_ids, ranks] = col_ids.to(torch.int32)
         shifts[row_ids, ranks] = pair_shifts
         if distances is not None:
-            distances[row_ids, ranks] = pair_distance_sq.sqrt()
+            distances[row_ids, ranks] = _PairDistance.apply(pair_vectors)
         if vectors is not None:
             vectors[row_ids, ranks] = pair_vectors
 
@@ -247,9 +260,13 @@ def _neighbor_list_periodic(
         row_ids = torch.repeat_interleave(row_ids, counts.to(torch.long))
         edges = torch.stack((row_ids, matrix[active].to(torch.int32)), dim=0)
         ptr_out = torch.cat(
-            [torch.zeros(1, dtype=torch.int32, device=positions.device), counts.cumsum(0)]
+            [torch.zeros(1, dtype=torch.int32, device=positions.device), counts.cumsum(0, dtype=torch.int32)]
         )
         output: list[torch.Tensor] = [edges, ptr_out, shifts[active]]
+        if distances is not None:
+            output.append(distances[active])
+        if vectors is not None:
+            output.append(vectors[active])
         return tuple(output)
 
     output = [matrix, counts, shifts]
@@ -273,6 +290,12 @@ def _prepare_batch_ptr(
     batch_ptr: torch.Tensor | None,
 ) -> torch.Tensor:
     n_atoms = positions.shape[0]
+    for index in (batch_idx, batch_ptr):
+        if index is not None:
+            if index.device != positions.device:
+                raise ValueError("batch indices and positions must share a device")
+            if index.dtype not in (torch.int32, torch.int64):
+                raise TypeError("batch indices must be int32 or int64")
     if batch_ptr is not None:
         if batch_ptr.ndim != 1 or batch_ptr.numel() < 1:
             raise ValueError("batch_ptr must be a non-empty one-dimensional tensor")
@@ -331,8 +354,10 @@ def neighbor_list(
     buffers fail explicitly.
     """
     _validate_positions(positions)
-    if cutoff <= 0:
-        raise ValueError("cutoff must be positive")
+    if not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError("cutoff must be positive and finite")
+    if max_neighbors is not None and max_neighbors < 0:
+        raise ValueError("max_neighbors must be non-negative")
     if target_indices is not None:
         raise NotImplementedError("Torch reference neighbor_list does not support target_indices yet")
     if kwargs:
@@ -365,10 +390,7 @@ def neighbor_list(
 
     ptr = _prepare_batch_ptr(positions, batch_idx, batch_ptr)
     if max_neighbors is None:
-        max_neighbors = max(
-            (int(ptr[i + 1].item()) - int(ptr[i].item()) - 1 for i in range(ptr.numel() - 1)),
-            default=0,
-        )
+        max_neighbors = max(0, int(ptr.diff().max()) - 1) if ptr.numel() > 1 else 0
     if max_neighbors < 0:
         raise ValueError("max_neighbors must be non-negative")
     if fill_value < n_atoms:
@@ -404,7 +426,7 @@ def neighbor_list(
         # ascending within the row.  All pair discovery and output writes stay
         # on the tensor device; only batch-system boundaries remain eager.
         vectors_local = (
-            local_positions[:, None, :] - local_positions[None, :, :]
+            local_positions[None, :, :] - local_positions[:, None, :]
         )
         distance_sq = vectors_local.square().sum(dim=-1)
         active = distance_sq < cutoff_sq
@@ -444,24 +466,25 @@ def neighbor_list(
         global_rows = local_rows + start
         matrix[global_rows, ranks] = (local_columns + start).to(torch.int32)
         if distances is not None:
-            distances[global_rows, ranks] = distance_sq[local_rows, local_columns].sqrt()
+            distances[global_rows, ranks] = _PairDistance.apply(vectors_local[local_rows, local_columns])
         if vectors is not None:
             vectors[global_rows, ranks] = vectors_local[local_rows, local_columns]
 
     if return_neighbor_list:
         row_ids = torch.arange(n_atoms, device=positions.device, dtype=torch.int32)
         row_ids = torch.repeat_interleave(row_ids, counts.to(torch.long))
-        col_ids = matrix[matrix != int(fill_value)].to(torch.int32)
+        active = torch.arange(matrix.shape[1], device=positions.device)[None, :] < counts[:, None]
+        col_ids = matrix[active].to(torch.int32)
         # Matrix rows are filled contiguously, so boolean flattening preserves order.
         neighbor_list = torch.stack((row_ids, col_ids), dim=0)
         neighbor_ptr = torch.cat(
-            [torch.zeros(1, device=positions.device, dtype=torch.int32), counts.cumsum(0)]
+            [torch.zeros(1, device=positions.device, dtype=torch.int32), counts.cumsum(0, dtype=torch.int32)]
         )
         output: list[torch.Tensor] = [neighbor_list, neighbor_ptr]
         if distances is not None:
-            output.append(distances[matrix != int(fill_value)])
+            output.append(distances[active])
         if vectors is not None:
-            output.append(vectors[matrix != int(fill_value)])
+            output.append(vectors[active])
         return tuple(output)
 
     output = [matrix, counts]
@@ -496,18 +519,38 @@ def lj_energy_forces(
     and virial/stress remain outside this slice.
     """
     _validate_positions(positions)
+    for value in (
+        neighbor_matrix,
+        num_neighbors,
+        cell,
+        batch_idx,
+        neighbor_matrix_shifts,
+    ):
+        if value is not None and value.device != positions.device:
+            raise ValueError("all LJ inputs must share the positions device")
+    if batch_idx is not None and batch_idx.dtype not in (torch.int32, torch.int64):
+        raise TypeError("batch_idx must have an integer dtype")
     if not positions.requires_grad:
         raise ValueError("positions must require gradients for Torch reference forces")
     if neighbor_matrix.ndim != 2 or num_neighbors.shape != (positions.shape[0],):
         raise ValueError("neighbor_matrix and num_neighbors have incompatible shapes")
-    if neighbor_matrix.shape[0] != positions.shape[0] or num_neighbors.dtype != torch.int32:
-        raise ValueError("neighbor_matrix must have N rows and num_neighbors must be int32")
+    if (
+        neighbor_matrix.shape[0] != positions.shape[0]
+        or num_neighbors.dtype != torch.int32
+    ):
+        raise ValueError(
+            "neighbor_matrix must have N rows and num_neighbors must be int32"
+        )
     if neighbor_matrix.dtype not in (torch.int32, torch.int64):
         raise TypeError("neighbor_matrix must have an integer dtype")
-    if torch.any(num_neighbors < 0) or torch.any(num_neighbors > neighbor_matrix.shape[1]):
+    if torch.any(num_neighbors < 0) or torch.any(
+        num_neighbors > neighbor_matrix.shape[1]
+    ):
         raise ValueError("num_neighbors must lie within the neighbor matrix capacity")
     if cutoff <= 0 or epsilon < 0 or sigma <= 0:
-        raise ValueError("cutoff must be positive, epsilon non-negative, sigma positive")
+        raise ValueError(
+            "cutoff must be positive, epsilon non-negative, sigma positive"
+        )
     if switch_width != 0.0:
         raise NotImplementedError("Torch reference LJ switching is not implemented yet")
     if half_list and neighbor_matrix_shifts is not None:
@@ -517,7 +560,9 @@ def lj_energy_forces(
     if fill_value is None:
         fill_value = positions.shape[0]
     if fill_value < positions.shape[0]:
-        raise ValueError("fill_value must be >= num atoms so it cannot collide with an index")
+        raise ValueError(
+            "fill_value must be >= num atoms so it cannot collide with an index"
+        )
 
     cells: torch.Tensor | None = None
     atom_systems: torch.Tensor | None = None
@@ -534,7 +579,8 @@ def lj_energy_forces(
             raise ValueError(
                 f"cell must have shape (3, 3) or (B, 3, 3), got {tuple(cell.shape)}"
             )
-        cells = cells.to(dtype=positions.dtype, device=positions.device)
+        if cells.dtype != positions.dtype:
+            raise ValueError("cell and positions must have identical dtype")
         if not torch.isfinite(cells).all():
             raise ValueError("cell must contain finite values")
         try:
@@ -543,7 +589,9 @@ def lj_energy_forces(
             raise ValueError("periodic cell must be invertible") from exc
         if batch_idx is None:
             if cells.shape[0] != 1:
-                raise ValueError("batch_idx is required when cell has more than one system")
+                raise ValueError(
+                    "batch_idx is required when cell has more than one system"
+                )
             atom_systems = torch.zeros(
                 positions.shape[0], dtype=torch.long, device=positions.device
             )
@@ -564,51 +612,35 @@ def lj_energy_forces(
             raise ValueError("neighbor_matrix_shifts must have shape (N, K, 3)")
         if neighbor_matrix_shifts.dtype not in (torch.int32, torch.int64):
             raise TypeError("neighbor_matrix_shifts must have an integer dtype")
-        neighbor_matrix_shifts = neighbor_matrix_shifts.to(
-            device=positions.device, dtype=torch.int32
-        )
         if cells is None and torch.any(neighbor_matrix_shifts != 0):
             raise ValueError("cell is required when neighbor_matrix_shifts are nonzero")
 
-    atomic_energies = positions.new_zeros((positions.shape[0],))
-    total_energy = positions.sum() * 0.0
-    weight = 1.0 if half_list else 0.5
-    for i in range(positions.shape[0]):
-        count = int(num_neighbors[i].item())
-        if count == 0:
-            continue
-        neighbors = neighbor_matrix[i, :count].to(torch.long)
-        if torch.any(neighbors < 0) or torch.any(neighbors >= positions.shape[0]):
-            raise ValueError("neighbor_matrix contains an invalid active index")
-        rij = positions[i].unsqueeze(0) - positions.index_select(0, neighbors)
-        if atom_systems is not None:
-            if torch.any(atom_systems.index_select(0, neighbors) != atom_systems[i]):
-                raise ValueError("active neighbor pairs must remain within one system")
-        if neighbor_matrix_shifts is not None:
-            if cells is None:
-                raise AssertionError("validated nonzero shifts require a periodic cell")
-            shifts = neighbor_matrix_shifts[i, :count].to(dtype=positions.dtype)
-            rij = rij - shifts @ cells[atom_systems[i]]
-        distance = torch.linalg.vector_norm(rij, dim=1)
-        active = distance < cutoff
-        if torch.any(distance[active] < 1e-5):
-            raise ValueError("active neighbor distances must be at least 1e-5")
-        if not torch.any(active):
-            continue
-        active_neighbors = neighbors[active]
-        active_distance = distance[active]
-        sr = sigma / active_distance
-        pair_energy = 4.0 * epsilon * (sr.pow(12) - sr.pow(6))
-        total_energy = total_energy + weight * pair_energy.sum()
-        # Upstream assigns half of each pair energy to every endpoint.  In a
-        # full list each endpoint appears in its own row (weight=1/2); in a
-        # half list the reverse endpoint is added explicitly below.
-        atomic_energies[i] = atomic_energies[i] + (0.5 * pair_energy).sum()
-        if half_list:
-            atomic_energies.index_add_(0, active_neighbors, 0.5 * pair_energy)
-
-    (gradient,) = torch.autograd.grad(total_energy, positions, create_graph=True)
-    return atomic_energies, -gradient
-
-
-__all__ = ["NeighborOverflowError", "lj_energy_forces", "neighbor_list"]
+    valid = (
+        torch.arange(neighbor_matrix.shape[1], device=positions.device)
+        < num_neighbors[:, None]
+    )
+    center, slot = valid.nonzero(as_tuple=True)
+    neighbor = neighbor_matrix[center, slot].long()
+    if torch.any((neighbor < 0) | (neighbor >= positions.shape[0])):
+        raise ValueError("neighbor_matrix contains an invalid active index")
+    if batch_idx is not None and torch.any(batch_idx[center] != batch_idx[neighbor]):
+        raise ValueError("active neighbor pairs must remain within one system")
+    delta = positions[center] - positions[neighbor]
+    if neighbor_matrix_shifts is not None and cells is not None:
+        shifts = neighbor_matrix_shifts[center, slot].to(positions.dtype)
+        delta = delta - torch.bmm(shifts[:, None], cells[atom_systems[center]]).squeeze(
+            1
+        )
+    distance = torch.linalg.vector_norm(delta, dim=1)
+    if torch.any(distance < 1e-5):
+        raise ValueError("active neighbor distances must be at least 1e-5")
+    active = distance < cutoff
+    sr = sigma / distance[active]
+    half_energy = 2.0 * epsilon * (sr.pow(12) - sr.pow(6))
+    atomic = positions.new_zeros(positions.shape[0]).index_add(
+        0, center[active], half_energy
+    )
+    if half_list:
+        atomic = atomic.index_add(0, neighbor[active], half_energy)
+    (gradient,) = torch.autograd.grad(atomic.sum(), positions, create_graph=True)
+    return atomic, -gradient

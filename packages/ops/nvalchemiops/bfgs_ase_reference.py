@@ -15,16 +15,30 @@
 
 """Device-local dense BFGS executor, independently matching ASE 3.29 mathematics.
 
-Inputs are validated by nvalchemiops.bfgs_ase before executor invocation. All
-tensor arithmetic remains on their device/current Torch stream. Scalar guards
+Inputs are validated by nvalchemiops.bfgs_ase before executor invocation. HIP Torch may use host LAPACK internally. Scalar guards
 synchronize when required; there is no NumPy, ASE, Warp or CPU tensor fallback.
 """
 
 from collections.abc import Callable, Sequence
 
+import warnings
+
 import torch
 
 from nvalchemiops.bfgs_ase import ASEBFGSState, ASEBFGSStep, BFGSNumericalError
+
+
+def _reference_eigh(matrix: torch.Tensor, UPLO: str = "L"):
+    if matrix.is_cuda and torch.version.hip:
+        warnings.warn(
+            "ASE BFGS torch_reference on HIP uses torch.linalg.eigh, which may "
+            "synchronize and run host LAPACK. Use an explicit HIP eigensolver "
+            "on supported configurations to avoid host LAPACK.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return torch.linalg.eigh(matrix, UPLO=UPLO)
+
 
 __all__ = ["bfgs_ase_prepare_state", "bfgs_ase_step", "bfgs_ase_batch_step"]
 
@@ -50,7 +64,7 @@ def bfgs_ase_batch_step(
     """
     from nvalchemiops.bfgs_ase_batch_reference import _step_batch_with_eigh
 
-    return _step_batch_with_eigh(positions, forces, states, torch.linalg.eigh)
+    return _step_batch_with_eigh(positions, forces, states, _reference_eigh)
 
 
 def bfgs_ase_prepare_state(
@@ -119,7 +133,7 @@ def bfgs_ase_step(
     positions: torch.Tensor, forces: torch.Tensor, state: ASEBFGSState
 ) -> ASEBFGSStep:
     """Use the permanent Torch eigensolver reference with shared ASE math."""
-    return _step_with_eigh(positions, forces, state, torch.linalg.eigh)
+    return _step_with_eigh(positions, forces, state, _reference_eigh)
 
 
 def _step_with_eigh(

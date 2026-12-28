@@ -46,7 +46,10 @@ from nvalchemiops.jax.neighbors._registration import (
     _cluster_tile_matrix_registration,
     _GraphRegistration,
 )
+from nvalchemiops.jax.neighbors._status import _build_cluster_status_tail
+from nvalchemiops.jax.neighbors.batch_naive import _compute_cell_inverse
 from nvalchemiops.jax.neighbors.neighbor_utils import (
+    _validate_dual_cutoff_order,
     coo_pack_pair_geometry,
     get_neighbor_list_from_neighbor_matrix,
 )
@@ -67,6 +70,7 @@ from nvalchemiops.neighbors.cluster_tile import (
 )
 from nvalchemiops.neighbors.neighbor_utils import (
     NeighborOverflowError,
+    TileBufferOverflow,
     estimate_max_neighbors,
 )
 
@@ -84,43 +88,95 @@ __all__ = [
 # =============================================================================
 # Sizing + allocation helpers (pure JAX, no Warp launches)
 # =============================================================================
+_CONCRETE_VALUE_ERRORS = (
+    jax.errors.ConcretizationTypeError,
+    jax.errors.TracerArrayConversionError,
+    TypeError,
+)
+
+
+def _host_array_or_none(value) -> np.ndarray | None:
+    """Return a host array when ``value`` is concrete."""
+    try:
+        return np.asarray(value)
+    except _CONCRETE_VALUE_ERRORS:
+        return None
+
+
 def _concrete_cell_volume(cell) -> float | None:
     """Return ``abs(det(cell))`` if ``cell`` is concrete, else ``None``.
 
     Under ``jit``/``grad`` the cell may be a tracer; ``np.asarray`` raises and
-    we return ``None`` so the caller falls back to a trace-safe static size.
+    we return ``None`` so the caller can require an explicit static size.
     """
-    try:
-        arr = np.asarray(cell)
-    except Exception:
+    arr = _host_array_or_none(cell)
+    if arr is None:
         return None
     try:
         arr = arr.reshape(-1, 3, 3)[0] if arr.ndim == 3 else arr.reshape(3, 3)
         return float(abs(np.linalg.det(arr)))
-    except Exception:
+    except (TypeError, ValueError, np.linalg.LinAlgError):
         return None
 
 
 def _tile_buffer_max_tiles_per_group(positions, total_atoms: int, cutoff, cell) -> int:
-    """``max_tiles_per_group`` for the JAX tile buffer.
+    """Choose ``max_tiles_per_group`` for a JAX compact tile buffer.
 
-    The tile-buffer size must be a *static* Python int (it's an array shape).
-    When ``positions`` and ``cell`` are concrete (eager, or ``grad`` w.r.t.
-    positions where the cell is a closure constant) we density-size from the
-    geometry so dense/high-cutoff systems don't silently overflow.  When either
-    is traced (e.g. ``grad`` w.r.t. cell, or ``jit`` of the whole call) the
-    volume is unavailable, so fall back to ``ngroup`` -> capacity ``ngroup**2``,
-    the upper-triangular maximum, which can *never* overflow (at the cost of
-    more memory for very large traced systems).
+    ``max_tiles_per_group`` determines an array shape and must therefore be a
+    static Python integer. Concrete eager inputs use the geometry estimator.
+    When an input is traced, runtime geometry is unavailable and the caller
+    must provide the value explicitly.
     """
+    if (
+        isinstance(positions, jax.core.Tracer)
+        or isinstance(cutoff, jax.core.Tracer)
+        or isinstance(cell, jax.core.Tracer)
+    ):
+        raise ValueError(
+            "max_tiles_per_group must be provided as a positive static Python "
+            "integer when a cluster-tile call is transformed or compiled by JAX"
+        )
     ngroup = (int(total_atoms) + TILE_GROUP_SIZE - 1) // TILE_GROUP_SIZE
     if ngroup <= 1:
         return 1
-    cutoff_concrete = not isinstance(cutoff, jax.core.Tracer)
     vol = _concrete_cell_volume(cell)
-    if isinstance(positions, jax.core.Tracer) or vol is None or not cutoff_concrete:
-        return ngroup  # trace-safe upper-triangular cap (capacity ngroup**2)
+    if vol is None:
+        raise ValueError(
+            "max_tiles_per_group must be provided as a positive static Python "
+            "integer when a cluster-tile call is transformed or compiled by JAX"
+        )
     return _estimate_max_tiles_per_group(int(total_atoms), float(cutoff), vol)
+
+
+def _check_eager_tile_buffer_capacity(
+    num_tiles: jax.Array,
+    tile_row_group: jax.Array,
+) -> None:
+    """Raise if a concrete cluster-tile build exceeded its output buffer."""
+    if isinstance(num_tiles, jax.core.Tracer):
+        return
+    discovered = int(num_tiles[0])
+    capacity = int(tile_row_group.shape[0])
+    if discovered > capacity:
+        raise TileBufferOverflow(capacity, discovered)
+
+
+def _cluster_tile_scratch_sizes(total_atoms: int) -> tuple[int, int, int]:
+    """Return allocation sizes that do not depend on tile-buffer capacity."""
+    if total_atoms < 0:
+        raise ValueError(f"total_atoms must be >= 0; got {total_atoms}")
+    n_padded = (
+        (total_atoms + TILE_GROUP_SIZE - 1) // TILE_GROUP_SIZE
+    ) * TILE_GROUP_SIZE
+    if n_padded == 0:
+        n_padded = TILE_GROUP_SIZE
+    ngroup = n_padded // TILE_GROUP_SIZE
+    ngroup_padded = (
+        (ngroup + TILE_GROUP_SIZE - 1) // TILE_GROUP_SIZE
+    ) * TILE_GROUP_SIZE
+    if ngroup_padded == ngroup:
+        ngroup_padded = ngroup + TILE_GROUP_SIZE
+    return n_padded, ngroup, ngroup_padded
 
 
 def estimate_cluster_tile_list_sizes(
@@ -136,32 +192,23 @@ def estimate_cluster_tile_list_sizes(
     total_atoms : int
         Real atom count.  Any ``total_atoms >= 0`` is accepted.
     max_tiles_per_group : int, default 256
-        Upper bound on neighbor groups per row_group.
+        Sets the capacity of the tile-pair buffer shared by all row groups. The
+        allocated group count is ``ngroup = max(1, ceil(total_atoms / 32))``.
+        The capacity is ``ngroup * min(ngroup, max_tiles_per_group)`` entries.
 
     Returns
     -------
     n_padded : int
-        Padded atom count = ``ceil(total_atoms / TILE_GROUP_SIZE) * TILE_GROUP_SIZE``.
+        Padded atom count. This is at least ``TILE_GROUP_SIZE``; nonempty inputs
+        are rounded up to a multiple of ``TILE_GROUP_SIZE``.
     ngroup : int
         ``n_padded // TILE_GROUP_SIZE``.
     ngroup_padded : int
         Group-array pad length, multiple of TILE_GROUP_SIZE.
     max_tiles : int
-        Upper bound on the tile-pair list size.
+        Allocated tile-pair list capacity.
     """
-    if total_atoms < 0:
-        raise ValueError(f"total_atoms must be >= 0; got {total_atoms}")
-    n_padded = (
-        (total_atoms + TILE_GROUP_SIZE - 1) // TILE_GROUP_SIZE
-    ) * TILE_GROUP_SIZE
-    if n_padded == 0:
-        n_padded = TILE_GROUP_SIZE
-    ngroup = n_padded // TILE_GROUP_SIZE
-    ngroup_padded = (
-        (ngroup + TILE_GROUP_SIZE - 1) // TILE_GROUP_SIZE
-    ) * TILE_GROUP_SIZE
-    if ngroup_padded == ngroup:
-        ngroup_padded = ngroup + TILE_GROUP_SIZE
+    n_padded, ngroup, ngroup_padded = _cluster_tile_scratch_sizes(total_atoms)
     max_tiles = ngroup * min(ngroup, max_tiles_per_group)
     return n_padded, ngroup, ngroup_padded, max_tiles
 
@@ -181,9 +228,11 @@ def allocate_cluster_tile_list(
         Floating-point dtype for position and bounding-box arrays.
         Defaults to ``jnp.float32``.
     max_tiles_per_group : int, optional
-        Upper bound on neighbor groups per row_group; controls the
-        ``tile_row_group`` / ``tile_col_group`` buffer capacity.
-        Defaults to 256.
+        Capacity factor for the intermediate tile-pair buffer. For ``g`` row
+        groups, the buffer holds ``g * min(g, max_tiles_per_group)`` tile pairs.
+        Increasing the value up to ``g`` uses more memory and accommodates more
+        candidate tile pairs. Defaults to 256. See
+        :ref:`cluster-tile-buffer-capacity` for sizing details.
 
     Returns
     -------
@@ -261,7 +310,7 @@ def _compute_morton_codes(
 
 
 # =============================================================================
-# jax_callable wrappers (Warp launchers behind GraphMode.WARP callbacks)
+# jax_callable wrappers (Warp launchers behind JaxCallableGraphMode.WARP callbacks)
 # =============================================================================
 def _build_cluster_tile_list_callback(
     sorted_pos_x: wp.array(dtype=wp.float32),
@@ -269,6 +318,11 @@ def _build_cluster_tile_list_callback(
     sorted_pos_z: wp.array(dtype=wp.float32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     group_ctr_x: wp.array(dtype=wp.float32),
     group_ctr_y: wp.array(dtype=wp.float32),
     group_ctr_z: wp.array(dtype=wp.float32),
@@ -279,6 +333,7 @@ def _build_cluster_tile_list_callback(
     tile_row_group: wp.array(dtype=wp.int32),
     tile_col_group: wp.array(dtype=wp.int32),
     cutoff: wp.float32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for the SS tile bbox + tile-pair enumeration."""
     _warp_build_cluster_tile_list(
@@ -299,6 +354,12 @@ def _build_cluster_tile_list_callback(
         group_ext_x_buffer=group_ext_x,
         group_ext_y_buffer=group_ext_y,
         group_ext_z_buffer=group_ext_z,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
     )
 
 
@@ -308,6 +369,11 @@ def _build_cluster_tile_list_selective_callback(
     sorted_pos_z: wp.array(dtype=wp.float32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     group_ctr_x: wp.array(dtype=wp.float32),
     group_ctr_y: wp.array(dtype=wp.float32),
     group_ctr_z: wp.array(dtype=wp.float32),
@@ -319,6 +385,7 @@ def _build_cluster_tile_list_selective_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     rebuild_flags: wp.array(dtype=wp.bool),
     cutoff: wp.float32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for selective SS tile enumeration."""
     _warp_build_cluster_tile_list(
@@ -340,6 +407,12 @@ def _build_cluster_tile_list_selective_callback(
         group_ext_y_buffer=group_ext_y,
         group_ext_z_buffer=group_ext_z,
         rebuild_flags=rebuild_flags,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
     )
 
 
@@ -353,11 +426,17 @@ def _query_cluster_tile_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
     num_neighbors: wp.array(dtype=wp.int32),
     neighbor_matrix_shifts: wp.array(dtype=wp.int32, ndim=3),
     cutoff: wp.float32,
     natom: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for the tile-pair -> matrix conversion kernel.
 
@@ -375,6 +454,12 @@ def _query_cluster_tile_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         natom=int(natom),
         neighbor_matrix=neighbor_matrix,
@@ -395,12 +480,18 @@ def _query_cluster_tile_selective_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     rebuild_flags: wp.array(dtype=wp.bool),
     neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
     num_neighbors: wp.array(dtype=wp.int32),
     neighbor_matrix_shifts: wp.array(dtype=wp.int32, ndim=3),
     cutoff: wp.float32,
     natom: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for selective tile-pair -> matrix conversion."""
     _warp_query_cluster_tile(
@@ -413,6 +504,12 @@ def _query_cluster_tile_selective_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         natom=int(natom),
         neighbor_matrix=neighbor_matrix,
@@ -434,6 +531,11 @@ def _query_cluster_tile_dual_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
     num_neighbors: wp.array(dtype=wp.int32),
     neighbor_matrix_shifts: wp.array(dtype=wp.int32, ndim=3),
@@ -443,6 +545,7 @@ def _query_cluster_tile_dual_callback(
     cutoff: wp.float32,
     cutoff2: wp.float32,
     natom: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for dual-cutoff tile-pair -> matrix conversion."""
     _warp_query_cluster_tile(
@@ -455,6 +558,12 @@ def _query_cluster_tile_dual_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         cutoff2=float(cutoff2),
         natom=int(natom),
@@ -479,6 +588,11 @@ def _query_cluster_tile_dual_selective_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     rebuild_flags: wp.array(dtype=wp.bool),
     neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
     num_neighbors: wp.array(dtype=wp.int32),
@@ -489,6 +603,7 @@ def _query_cluster_tile_dual_selective_callback(
     cutoff: wp.float32,
     cutoff2: wp.float32,
     natom: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for selective dual-cutoff matrix conversion."""
     _warp_query_cluster_tile(
@@ -501,6 +616,12 @@ def _query_cluster_tile_dual_selective_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         cutoff2=float(cutoff2),
         natom=int(natom),
@@ -526,6 +647,11 @@ def _query_cluster_tile_pair_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
     num_neighbors: wp.array(dtype=wp.int32),
     neighbor_matrix_shifts: wp.array(dtype=wp.int32, ndim=3),
@@ -533,6 +659,7 @@ def _query_cluster_tile_pair_callback(
     neighbor_distances: wp.array(dtype=wp.float32, ndim=2),
     cutoff: wp.float32,
     natom: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for the pair-output tile-pair -> matrix kernel.
 
@@ -559,6 +686,12 @@ def _query_cluster_tile_pair_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         natom=int(natom),
         neighbor_matrix=neighbor_matrix,
@@ -583,12 +716,18 @@ def _query_cluster_tile_coo_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     pair_counter: wp.array(dtype=wp.int32),
     coo_list: wp.array(dtype=wp.int32, ndim=2),
     coo_shifts: wp.array(dtype=wp.int32, ndim=2),
     cutoff: wp.float32,
     natom: wp.int32,
     max_pairs: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for the tile-pair -> flat COO conversion kernel.
 
@@ -606,6 +745,12 @@ def _query_cluster_tile_coo_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         natom=int(natom),
         max_pairs=int(max_pairs),
@@ -627,6 +772,11 @@ def _query_cluster_tile_coo_segmented_callback(
     tile_col_group: wp.array(dtype=wp.int32),
     cell: wp.array(dtype=wp.mat33f),
     inv_cell: wp.array(dtype=wp.mat33f),
+    qr_values: wp.array(dtype=wp.float32, ndim=2),
+    axis_aligned: wp.array(dtype=wp.bool),
+    fractional_rounding_certified: wp.array(dtype=wp.bool),
+    qr_height_certified: wp.array(dtype=wp.bool),
+    bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
     rebuild_flags: wp.array(dtype=wp.bool),
     pair_counter: wp.array(dtype=wp.int32),
     pair_offsets: wp.array(dtype=wp.int32),
@@ -636,6 +786,7 @@ def _query_cluster_tile_coo_segmented_callback(
     cutoff: wp.float32,
     natom: wp.int32,
     max_pairs: wp.int32,
+    fixed_cell: wp.bool,
 ) -> None:
     """jax_callable callback for fixed-segment selective COO conversion."""
     _warp_query_cluster_tile_coo(
@@ -648,6 +799,12 @@ def _query_cluster_tile_coo_segmented_callback(
         tile_col_group=tile_col_group,
         cell=cell,
         inv_cell=inv_cell,
+        fixed_cell=bool(fixed_cell),
+        qr=qr_values,
+        axis_aligned=axis_aligned,
+        fractional_rounding_certified=fractional_rounding_certified,
+        qr_height_certified=qr_height_certified,
+        bbox_cutoff_bounds=bbox_cutoff_bounds,
         cutoff=float(cutoff),
         natom=int(natom),
         max_pairs=int(max_pairs),
@@ -662,62 +819,88 @@ def _query_cluster_tile_coo_segmented_callback(
     )
 
 
-_CLUSTER_TILE_BUILDS: dict[str, _GraphRegistration] = {
-    "full": _cluster_tile_build_registration(
-        _build_cluster_tile_list_callback,
-        batched=False,
-        segmented=False,
-        selective=False,
-    ),
-    "selective": _cluster_tile_build_registration(
-        _build_cluster_tile_list_selective_callback,
-        batched=False,
-        segmented=False,
-        selective=True,
-    ),
-}
+def _cluster_tile_build_registrations(
+    *, fixed_cell: bool = False
+) -> dict[str, _GraphRegistration]:
+    """Register dynamic or fixed-cell cluster-tile build variants."""
+    return {
+        "full": _cluster_tile_build_registration(
+            _build_cluster_tile_list_callback,
+            batched=False,
+            segmented=False,
+            selective=False,
+            fixed_cell=fixed_cell,
+        ),
+        "selective": _cluster_tile_build_registration(
+            _build_cluster_tile_list_selective_callback,
+            batched=False,
+            segmented=False,
+            selective=True,
+            fixed_cell=fixed_cell,
+        ),
+    }
 
-_CLUSTER_TILE_QUERIES: dict[str, _GraphRegistration] = {
-    "matrix": _cluster_tile_matrix_registration(
-        _query_cluster_tile_callback,
-        batched=False,
-    ),
-    "matrix_selective": _cluster_tile_matrix_registration(
-        _query_cluster_tile_selective_callback,
-        batched=False,
-        selective=True,
-    ),
-    "matrix_dual": _cluster_tile_matrix_registration(
-        _query_cluster_tile_dual_callback,
-        batched=False,
-        dual_cutoff=True,
-    ),
-    "matrix_dual_selective": _cluster_tile_matrix_registration(
-        _query_cluster_tile_dual_selective_callback,
-        batched=False,
-        selective=True,
-        dual_cutoff=True,
-    ),
-    "matrix_geometry": _cluster_tile_matrix_registration(
-        _query_cluster_tile_pair_callback,
-        batched=False,
-        geometry=True,
-    ),
-    "coo": _cluster_tile_coo_registration(
-        _query_cluster_tile_coo_callback,
-        batched=False,
-    ),
-    "coo_segmented": _cluster_tile_coo_registration(
-        _query_cluster_tile_coo_segmented_callback,
-        batched=False,
-        coo_segmented=True,
-        selective=True,
-    ),
-}
+
+def _cluster_tile_query_registrations(
+    *, fixed_cell: bool = False
+) -> dict[str, _GraphRegistration]:
+    """Register dynamic or fixed-cell cluster-tile query variants."""
+    return {
+        "matrix": _cluster_tile_matrix_registration(
+            _query_cluster_tile_callback,
+            batched=False,
+            fixed_cell=fixed_cell,
+        ),
+        "matrix_selective": _cluster_tile_matrix_registration(
+            _query_cluster_tile_selective_callback,
+            batched=False,
+            selective=True,
+            fixed_cell=fixed_cell,
+        ),
+        "matrix_dual": _cluster_tile_matrix_registration(
+            _query_cluster_tile_dual_callback,
+            batched=False,
+            dual_cutoff=True,
+            fixed_cell=fixed_cell,
+        ),
+        "matrix_dual_selective": _cluster_tile_matrix_registration(
+            _query_cluster_tile_dual_selective_callback,
+            batched=False,
+            selective=True,
+            dual_cutoff=True,
+            fixed_cell=fixed_cell,
+        ),
+        "matrix_geometry": _cluster_tile_matrix_registration(
+            _query_cluster_tile_pair_callback,
+            batched=False,
+            geometry=True,
+            fixed_cell=fixed_cell,
+        ),
+        "coo": _cluster_tile_coo_registration(
+            _query_cluster_tile_coo_callback,
+            batched=False,
+            fixed_cell=fixed_cell,
+        ),
+        "coo_segmented": _cluster_tile_coo_registration(
+            _query_cluster_tile_coo_segmented_callback,
+            batched=False,
+            coo_segmented=True,
+            selective=True,
+            fixed_cell=fixed_cell,
+        ),
+    }
+
+
+_CLUSTER_TILE_BUILDS = _cluster_tile_build_registrations()
+_FIXED_CLUSTER_TILE_BUILDS = _cluster_tile_build_registrations(fixed_cell=True)
+_CLUSTER_TILE_QUERIES = _cluster_tile_query_registrations()
+_FIXED_CLUSTER_TILE_QUERIES = _cluster_tile_query_registrations(fixed_cell=True)
 
 
 @functools.cache
-def _get_jax_cluster_tile_pair_fn_registration(pair_fn) -> _GraphRegistration:
+def _get_jax_cluster_tile_pair_fn_registration(
+    pair_fn, *, fixed_cell: bool = False
+) -> _GraphRegistration:
     """Build (and cache) a graph registration that closes over ``pair_fn``."""
 
     def _callback(
@@ -730,6 +913,11 @@ def _get_jax_cluster_tile_pair_fn_registration(pair_fn) -> _GraphRegistration:
         tile_col_group: wp.array(dtype=wp.int32),
         cell: wp.array(dtype=wp.mat33f),
         inv_cell: wp.array(dtype=wp.mat33f),
+        qr_values: wp.array(dtype=wp.float32, ndim=2),
+        axis_aligned: wp.array(dtype=wp.bool),
+        fractional_rounding_certified: wp.array(dtype=wp.bool),
+        qr_height_certified: wp.array(dtype=wp.bool),
+        bbox_cutoff_bounds: wp.array(dtype=wp.float32, ndim=2),
         neighbor_matrix: wp.array(dtype=wp.int32, ndim=2),
         num_neighbors: wp.array(dtype=wp.int32),
         neighbor_matrix_shifts: wp.array(dtype=wp.int32, ndim=3),
@@ -740,6 +928,7 @@ def _get_jax_cluster_tile_pair_fn_registration(pair_fn) -> _GraphRegistration:
         pair_forces: wp.array(dtype=wp.vec3f, ndim=2),
         cutoff: wp.float32,
         natom: wp.int32,
+        fixed_cell: wp.bool,
     ) -> None:
         _warp_query_cluster_tile(
             sorted_atom_index=sorted_atom_index,
@@ -751,6 +940,12 @@ def _get_jax_cluster_tile_pair_fn_registration(pair_fn) -> _GraphRegistration:
             tile_col_group=tile_col_group,
             cell=cell,
             inv_cell=inv_cell,
+            fixed_cell=bool(fixed_cell),
+            qr=qr_values,
+            axis_aligned=axis_aligned,
+            fractional_rounding_certified=fractional_rounding_certified,
+            qr_height_certified=qr_height_certified,
+            bbox_cutoff_bounds=bbox_cutoff_bounds,
             cutoff=float(cutoff),
             natom=int(natom),
             neighbor_matrix=neighbor_matrix,
@@ -773,6 +968,7 @@ def _get_jax_cluster_tile_pair_fn_registration(pair_fn) -> _GraphRegistration:
         batched=False,
         geometry=True,
         pair_fn=pair_fn,
+        fixed_cell=fixed_cell,
     )
 
 
@@ -788,10 +984,27 @@ def _normalize_cell(cell: jax.Array, dtype: jnp.dtype) -> jax.Array:
     return cell.astype(dtype)
 
 
+def _fixed_cluster_geometry_args(
+    geometry: tuple[jax.Array | None, ...] | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, bool]:
+    """Return the cluster cache arrays and static reuse flag for a launch."""
+    if geometry is None:
+        return (
+            jnp.empty((0, 15), dtype=jnp.float32),
+            jnp.empty((0,), dtype=jnp.bool_),
+            jnp.empty((0,), dtype=jnp.bool_),
+            jnp.empty((0,), dtype=jnp.bool_),
+            jnp.empty((0, 3), dtype=jnp.float32),
+            False,
+        )
+    return (*geometry[5:10], True)
+
+
 def _morton_sort_and_gather(
     positions: jax.Array,
     cell: jax.Array,
     n_padded: int,
+    inv_cell: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Pad positions to ``n_padded``, compute Morton codes, argsort, gather SoA.
 
@@ -799,7 +1012,9 @@ def _morton_sort_and_gather(
     sorted_pos_z)``.
     """
     N = positions.shape[0]
-    inv_cell = jnp.linalg.inv(cell[0])
+    if inv_cell is None:
+        inv_cell = _compute_cell_inverse(cell[:1], jnp.empty_like(cell[:1]))
+    inv_cell = inv_cell[0]
     if N < n_padded:
         # Pad with the last real atom (any in-cell point works).
         pad = jnp.broadcast_to(
@@ -821,15 +1036,17 @@ def _morton_sort_and_gather(
     )
 
 
-def build_cluster_tile_list(
+def _build_cluster_tile_list_bounded(
     positions: jax.Array,
     cutoff: float,
     cell: jax.Array,
     *,
+    max_tiles_per_group: int | None = None,
     rebuild_flags: jax.Array | None = None,
     num_tiles: jax.Array | None = None,
     tile_row_group: jax.Array | None = None,
     tile_col_group: jax.Array | None = None,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -860,13 +1077,24 @@ def build_cluster_tile_list(
         Cutoff distance for the bbox filter.
     cell : jax.Array, shape (3, 3) or (1, 3, 3), dtype=float32
         Unit cell matrix (orthorhombic or triclinic).
+    max_tiles_per_group : int, optional
+        Capacity factor for an internally allocated intermediate tile-pair
+        buffer. For ``g`` row groups, the buffer holds
+        ``g * min(g, max_tiles_per_group)`` tile pairs. Increasing the value up
+        to ``g`` uses more memory and accommodates more candidate tile pairs.
+        Eager calls estimate the value when allocation is needed and the value
+        is ``None``. Transformed or compiled calls that allocate either tile
+        index array require a positive static Python integer. Complete
+        caller-owned tile arrays determine the actual capacity and do not
+        require this value. See
+        :ref:`cluster-tile-buffer-capacity` for sizing details.
     rebuild_flags : jax.Array, shape (1,), dtype=bool, optional
         Selective-rebuild flag. When set, only tiles for flagged systems/atoms
         are rebuilt via the selective Warp callback.  On the first call,
         ``num_tiles``, ``tile_row_group``, and ``tile_col_group`` may be
         omitted and are allocated as zeros; on subsequent selective calls
-        pass the tile state returned by the prior build or selective one-shot
-        wrapper.
+        pass the tile state returned by the prior build or combined build/query
+        call.
     num_tiles : jax.Array, shape (1,), dtype=int32, optional
         Previous global tile-count buffer reused across selective rebuilds.
         Allocated as zeros on the first selective call when omitted.
@@ -885,6 +1113,13 @@ def build_cluster_tile_list(
         group_ext_y, group_ext_z, num_tiles, tile_row_group,
         tile_col_group)``.
 
+    Raises
+    ------
+    TileBufferOverflow
+        In eager execution, if the build requires more tile pairs than fit in
+        ``tile_row_group``. Caller-owned arrays determine the actual capacity;
+        ``max_tiles_per_group`` does not resize them.
+
     Notes
     -----
     Float32 only.  The cluster-pair tile kernels currently only support
@@ -894,19 +1129,53 @@ def build_cluster_tile_list(
         raise TypeError(
             "positions must be float32 (cluster_tile kernels are float32 only)"
         )
+    if max_tiles_per_group is not None and (
+        not isinstance(max_tiles_per_group, int)
+        or isinstance(max_tiles_per_group, bool)
+        or max_tiles_per_group <= 0
+    ):
+        raise ValueError("max_tiles_per_group must be a positive integer")
+    if isinstance(cutoff, jax.core.Tracer):
+        raise ValueError(
+            "cutoff must be a concrete Python value when cluster_tile is used "
+            "under jax.jit; close over cutoff before tracing"
+        )
     N = positions.shape[0]
-    # Geometry-size the tile buffer so dense/high-cutoff systems don't silently
-    # overflow; trace-safe ``ngroup**2`` fallback when positions/cell are tracers.
-    max_tiles_per_group = _tile_buffer_max_tiles_per_group(positions, N, cutoff, cell)
-    n_padded, ngroup, ngroup_padded, max_tiles = estimate_cluster_tile_list_sizes(
-        N, max_tiles_per_group=max_tiles_per_group
-    )
+    allocates_tile_storage = tile_row_group is None or tile_col_group is None
+    if allocates_tile_storage:
+        # Concrete eager calls use the geometry estimator. A transformed call
+        # must supply the factor when it determines an array shape.
+        if max_tiles_per_group is None:
+            max_tiles_per_group = _tile_buffer_max_tiles_per_group(
+                positions, N, cutoff, cell
+            )
+        else:
+            max_tiles_per_group = int(max_tiles_per_group)
+        n_padded, ngroup, ngroup_padded, max_tiles = estimate_cluster_tile_list_sizes(
+            N,
+            max_tiles_per_group=max_tiles_per_group,
+        )
+    else:
+        n_padded, ngroup, ngroup_padded = _cluster_tile_scratch_sizes(N)
+        max_tiles = 0
 
     cell_n = _normalize_cell(cell, jnp.float32)
-    inv_cell_n = jnp.linalg.inv(cell_n[0])[jnp.newaxis, :, :]
+    inv_cell_n = (
+        _compute_cell_inverse(cell_n, jnp.empty_like(cell_n))
+        if _fixed_cell_geometry is None
+        else _fixed_cell_geometry[0]
+    )
 
     sorted_atom_index, morton_codes, sorted_pos_x, sorted_pos_y, sorted_pos_z = (
-        _morton_sort_and_gather(positions, cell_n, n_padded)
+        _morton_sort_and_gather(positions, cell_n, n_padded, inv_cell_n)
+    )
+    qr, axis, fractional, height, bbox, fixed = _fixed_cluster_geometry_args(
+        _fixed_cell_geometry
+    )
+    build_registrations = (
+        _FIXED_CLUSTER_TILE_BUILDS
+        if _fixed_cell_geometry is not None
+        else _CLUSTER_TILE_BUILDS
     )
 
     # Allocate the bbox + tile output buffers.
@@ -924,7 +1193,7 @@ def build_cluster_tile_list(
         tile_col_group = jnp.zeros(max_tiles, dtype=jnp.int32)
 
     if rebuild_flags is None:
-        build_registration = _CLUSTER_TILE_BUILDS["full"]
+        build_registration = build_registrations["full"]
         build_registration.preload(device_source=sorted_pos_x)
         (
             group_ctr_x,
@@ -942,6 +1211,11 @@ def build_cluster_tile_list(
             sorted_pos_z,
             cell_n,
             inv_cell_n,
+            qr,
+            axis,
+            fractional,
+            height,
+            bbox,
             group_ctr_x,
             group_ctr_y,
             group_ctr_z,
@@ -952,9 +1226,10 @@ def build_cluster_tile_list(
             tile_row_group,
             tile_col_group,
             float(cutoff),
+            fixed,
         )
     else:
-        build_registration = _CLUSTER_TILE_BUILDS["selective"]
+        build_registration = build_registrations["selective"]
         build_registration.preload(device_source=sorted_pos_x)
         rf = rebuild_flags.flatten()[:1].astype(jnp.bool_)
         (
@@ -973,6 +1248,11 @@ def build_cluster_tile_list(
             sorted_pos_z,
             cell_n,
             inv_cell_n,
+            qr,
+            axis,
+            fractional,
+            height,
+            bbox,
             group_ctr_x,
             group_ctr_y,
             group_ctr_z,
@@ -984,6 +1264,7 @@ def build_cluster_tile_list(
             tile_col_group,
             rf,
             float(cutoff),
+            fixed,
         )
 
     del ngroup  # implicit in group_*_x.shape[0]
@@ -1003,6 +1284,86 @@ def build_cluster_tile_list(
         tile_row_group,
         tile_col_group,
     )
+
+
+def build_cluster_tile_list(
+    positions: jax.Array,
+    cutoff: float,
+    cell: jax.Array,
+    *,
+    max_tiles_per_group: int | None = None,
+    rebuild_flags: jax.Array | None = None,
+    num_tiles: jax.Array | None = None,
+    tile_row_group: jax.Array | None = None,
+    tile_col_group: jax.Array | None = None,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
+) -> tuple[jax.Array, ...]:
+    """Build a cluster tile list with the eager overflow contract.
+
+    Parameters
+    ----------
+    positions : jax.Array, shape (N, 3), dtype=float32
+        Atomic coordinates. Non-32-aligned atom counts are padded internally.
+    cutoff : float
+        Tile bounding-box cutoff.
+    cell : jax.Array, shape (3, 3) or (1, 3, 3), dtype=float32
+        Periodic cell matrix.
+    max_tiles_per_group : int, optional
+        Capacity factor for internally allocated tile storage. With ``g`` row
+        groups, capacity is ``g * min(g, max_tiles_per_group)``. Eager calls
+        estimate an omitted value. A transformed call that allocates either
+        tile-index array requires a positive static Python integer. Complete
+        caller-owned row and column arrays determine capacity directly and do
+        not require this argument.
+    rebuild_flags : jax.Array, shape (1,), dtype=bool, optional
+        Selective rebuild flag. On the first true call the tile buffers below
+        may be omitted and are zero-initialized. Reuse the returned buffers on
+        later calls; a false flag preserves them.
+    num_tiles : jax.Array, shape (1,), dtype=int32, optional
+        Previous or caller-owned active tile count.
+    tile_row_group, tile_col_group : jax.Array, shape (max_tiles,), dtype=int32, optional
+        Previous or caller-owned tile-index storage. Supplying only one array
+        is treated as partial storage, so allocation of the missing array still
+        requires a static ``max_tiles_per_group`` under transformation.
+
+    Returns
+    -------
+    tuple of jax.Array
+        ``(sorted_atom_index, morton_codes, sorted_pos_x, sorted_pos_y,
+        sorted_pos_z, group_ctr_x, group_ctr_y, group_ctr_z, group_ext_x,
+        group_ext_y, group_ext_z, num_tiles, tile_row_group,
+        tile_col_group)``. Pass this state to :func:`query_cluster_tile`.
+
+    Raises
+    ------
+    TileBufferOverflow
+        If an eager build discovers more tile pairs than the supplied buffer.
+
+    Notes
+    -----
+    Cluster-tile construction is float32-only. Eager execution raises when the
+    required tile count exceeds physical storage. A transformed call cannot
+    raise that data-dependent exception from inside the device computation;
+    inspect ``num_tiles`` after leaving the transformed region before querying.
+    Writes remain bounded by the supplied arrays.
+
+    See Also
+    --------
+    query_cluster_tile : Convert the tile list to a dense neighbor matrix.
+    """
+    result = _build_cluster_tile_list_bounded(
+        positions,
+        cutoff,
+        cell,
+        max_tiles_per_group=max_tiles_per_group,
+        rebuild_flags=rebuild_flags,
+        num_tiles=num_tiles,
+        tile_row_group=tile_row_group,
+        tile_col_group=tile_col_group,
+        _fixed_cell_geometry=_fixed_cell_geometry,
+    )
+    _check_eager_tile_buffer_capacity(result[-3], result[-2])
+    return result
 
 
 def query_cluster_tile(
@@ -1035,6 +1396,7 @@ def query_cluster_tile(
     neighbor_distances: jax.Array | None = None,
     pair_energies: jax.Array | None = None,
     pair_forces: jax.Array | None = None,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Convert the tile pair list to dense neighbor-matrix form.
 
@@ -1079,7 +1441,8 @@ def query_cluster_tile(
         Sentinel value written into unused neighbor slots.  Defaults to
         ``natom``.
     cutoff2 : float, optional
-        Second cutoff for dual-matrix output.  Requires
+        Second cutoff for dual-matrix output. Must be greater than or equal to
+        ``cutoff``. Requires
         ``neighbor_matrix2`` / ``num_neighbors2`` /
         ``neighbor_matrix_shifts2`` output buffers.
     neighbor_matrix : jax.Array, shape (natom, max_neighbors), dtype=int32, optional
@@ -1095,7 +1458,8 @@ def query_cluster_tile(
     neighbor_matrix_shifts2 : jax.Array, shape (natom, max_neighbors, 3), dtype=int32, optional
         Second shift buffer for dual-cutoff mode.
     rebuild_flags : jax.Array, shape (1,), dtype=bool, optional
-        When set, requires all ``previous_*`` buffers. For an empty system a
+        When set, requires the corresponding caller-owned topology and tile
+        state buffers. For an empty system a
         false flag preserves the previous active counts and tile state, while
         a true flag clears the active pair and tile counts without rewriting
         fixed-capacity topology storage.
@@ -1144,6 +1508,8 @@ def query_cluster_tile(
     has_pair_outputs = (
         bool(return_vectors) or bool(return_distances) or (pair_fn is not None)
     )
+    if cutoff2 is not None:
+        _validate_dual_cutoff_order(cutoff, cutoff2, cutoff1_name="cutoff")
     dual_cutoff = cutoff2 is not None
     selective = rebuild_flags is not None
     if (dual_cutoff or selective) and has_pair_outputs:
@@ -1152,23 +1518,38 @@ def query_cluster_tile(
             "features in this pass and cannot be combined with "
             "return_distances or return_vectors.",
         )
+    query_registrations = (
+        _FIXED_CLUSTER_TILE_QUERIES
+        if _fixed_cell_geometry is not None
+        else _CLUSTER_TILE_QUERIES
+    )
     if pair_fn is not None:
-        query_registration = _get_jax_cluster_tile_pair_fn_registration(pair_fn)
+        query_registration = _get_jax_cluster_tile_pair_fn_registration(
+            pair_fn, fixed_cell=_fixed_cell_geometry is not None
+        )
     elif has_pair_outputs:
-        query_registration = _CLUSTER_TILE_QUERIES["matrix_geometry"]
+        query_registration = query_registrations["matrix_geometry"]
     elif dual_cutoff and selective:
-        query_registration = _CLUSTER_TILE_QUERIES["matrix_dual_selective"]
+        query_registration = query_registrations["matrix_dual_selective"]
     elif dual_cutoff:
-        query_registration = _CLUSTER_TILE_QUERIES["matrix_dual"]
+        query_registration = query_registrations["matrix_dual"]
     elif selective:
-        query_registration = _CLUSTER_TILE_QUERIES["matrix_selective"]
+        query_registration = query_registrations["matrix_selective"]
     else:
-        query_registration = _CLUSTER_TILE_QUERIES["matrix"]
+        query_registration = query_registrations["matrix"]
     query_registration.preload(device_source=sorted_pos_x)
     if fill_value is None:
         fill_value = natom
     cell_n = _normalize_cell(cell, jnp.float32)
-    inv_cell_n = jnp.linalg.inv(cell_n[0])[jnp.newaxis, :, :]
+    inv_cell_n = (
+        _compute_cell_inverse(cell_n, jnp.empty_like(cell_n))
+        if _fixed_cell_geometry is None
+        else _fixed_cell_geometry[0]
+    )
+    qr, axis, fractional, height, bbox, fixed = _fixed_cluster_geometry_args(
+        _fixed_cell_geometry
+    )
+    geometry_args = (qr, axis, fractional, height, bbox)
 
     if neighbor_matrix is None:
         neighbor_matrix = jnp.zeros((natom, max_neighbors), dtype=jnp.int32)
@@ -1242,6 +1623,7 @@ def query_cluster_tile(
                 tile_col_group,
                 cell_n,
                 inv_cell_n,
+                *geometry_args,
                 neighbor_matrix,
                 num_neighbors,
                 neighbor_matrix_shifts,
@@ -1252,6 +1634,7 @@ def query_cluster_tile(
                 pair_forces,
                 float(cutoff),
                 int(natom),
+                fixed,
             )
             col_idx = jnp.arange(max_neighbors, dtype=jnp.int32)[jnp.newaxis, :]
             active = col_idx < num_neighbors[:, jnp.newaxis]
@@ -1281,6 +1664,7 @@ def query_cluster_tile(
             tile_col_group,
             cell_n,
             inv_cell_n,
+            *geometry_args,
             neighbor_matrix,
             num_neighbors,
             neighbor_matrix_shifts,
@@ -1288,6 +1672,7 @@ def query_cluster_tile(
             neighbor_distances,
             float(cutoff),
             int(natom),
+            fixed,
         )
         col_idx = jnp.arange(max_neighbors, dtype=jnp.int32)[jnp.newaxis, :]
         active = col_idx < num_neighbors[:, jnp.newaxis]
@@ -1318,6 +1703,7 @@ def query_cluster_tile(
             tile_col_group,
             cell_n,
             inv_cell_n,
+            *geometry_args,
             rf,
             neighbor_matrix,
             num_neighbors,
@@ -1328,6 +1714,7 @@ def query_cluster_tile(
             float(cutoff),
             float(cutoff2),
             int(natom),
+            fixed,
         )
     elif dual_cutoff:
         (
@@ -1347,6 +1734,7 @@ def query_cluster_tile(
             tile_col_group,
             cell_n,
             inv_cell_n,
+            *geometry_args,
             neighbor_matrix,
             num_neighbors,
             neighbor_matrix_shifts,
@@ -1356,6 +1744,7 @@ def query_cluster_tile(
             float(cutoff),
             float(cutoff2),
             int(natom),
+            fixed,
         )
     elif selective:
         neighbor_matrix, num_neighbors, neighbor_matrix_shifts = (
@@ -1369,12 +1758,14 @@ def query_cluster_tile(
                 tile_col_group,
                 cell_n,
                 inv_cell_n,
+                *geometry_args,
                 rf,
                 neighbor_matrix,
                 num_neighbors,
                 neighbor_matrix_shifts,
                 float(cutoff),
                 int(natom),
+                fixed,
             )
         )
     else:
@@ -1389,11 +1780,13 @@ def query_cluster_tile(
                 tile_col_group,
                 cell_n,
                 inv_cell_n,
+                *geometry_args,
                 neighbor_matrix,
                 num_neighbors,
                 neighbor_matrix_shifts,
                 float(cutoff),
                 int(natom),
+                fixed,
             )
         )
 
@@ -1500,6 +1893,8 @@ def query_cluster_tile_coo(
     pair_counts: jax.Array | None = None,
     neighbor_list: jax.Array | None = None,
     neighbor_list_shifts: jax.Array | None = None,
+    _return_pair_counter: bool = False,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Convert the tile pair list to flat COO form.
 
@@ -1581,11 +1976,24 @@ def query_cluster_tile_coo(
             neighbor_list_shifts=neighbor_list_shifts,
             max_pairs=max_pairs,
         )
-    coo_registration = _CLUSTER_TILE_QUERIES["coo_segmented" if segmented else "coo"]
+    query_registrations = (
+        _FIXED_CLUSTER_TILE_QUERIES
+        if _fixed_cell_geometry is not None
+        else _CLUSTER_TILE_QUERIES
+    )
+    coo_registration = query_registrations["coo_segmented" if segmented else "coo"]
     coo_registration.preload(device_source=sorted_pos_x)
 
     cell_n = _normalize_cell(cell, jnp.float32)
-    inv_cell_n = jnp.linalg.inv(cell_n[0])[jnp.newaxis, :, :]
+    inv_cell_n = (
+        _compute_cell_inverse(cell_n, jnp.empty_like(cell_n))
+        if _fixed_cell_geometry is None
+        else _fixed_cell_geometry[0]
+    )
+    qr, axis, fractional, height, bbox, fixed = _fixed_cluster_geometry_args(
+        _fixed_cell_geometry
+    )
+    geometry_args = (qr, axis, fractional, height, bbox)
 
     pair_counter = jnp.zeros(1, dtype=jnp.int32)
     if segmented:
@@ -1612,6 +2020,7 @@ def query_cluster_tile_coo(
             tile_col_group,
             cell_n,
             inv_cell_n,
+            *geometry_args,
             rf,
             pair_counter,
             pair_offsets.astype(jnp.int32),
@@ -1621,14 +2030,15 @@ def query_cluster_tile_coo(
             float(cutoff),
             int(natom),
             physical_capacity,
+            fixed,
         )
         pair_counts = _normalize_single_segment_coo_count(
             pair_offsets=pair_offsets,
             pair_counts=pair_counts,
             physical_capacity=physical_capacity,
         )
-        del pair_counter
-        return coo_list.T, pair_offsets, pair_counts, coo_shifts
+        result = (coo_list.T, pair_offsets, pair_counts, coo_shifts)
+        return (*result, pair_counter) if _return_pair_counter else result
 
     coo_list = jnp.zeros((max_pairs, 2), dtype=jnp.int32)
     coo_shifts = jnp.zeros((max_pairs, 3), dtype=jnp.int32)
@@ -1642,15 +2052,22 @@ def query_cluster_tile_coo(
         tile_col_group,
         cell_n,
         inv_cell_n,
+        *geometry_args,
         pair_counter,
         coo_list,
         coo_shifts,
         float(cutoff),
         int(natom),
         int(max_pairs),
+        fixed,
     )
 
+    if _return_pair_counter:
+        # Retain the device counter for prepared callers without a host read.
+        return coo_list.T, pair_counter, coo_shifts, pair_counter
     npairs = int(pair_counter[0])
+    if npairs > max_pairs:
+        raise NeighborOverflowError(int(max_pairs), npairs)
     coo_list_trim = coo_list[:npairs]
     coo_shifts_trim = coo_shifts[:npairs]
     neighbor_list = coo_list_trim.T
@@ -1671,8 +2088,11 @@ def _cluster_tile_pair_outputs_forward(
     cutoff: float,
     max_neighbors: int,
     fill_value: int,
+    max_tiles_per_group: int | None,
+    bounded: bool = False,
     pair_fn=None,
     pair_params: jax.Array | None = None,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
 ) -> _NeighborForwardOutput:
     """Forward closure for the cluster_tile autograd path.
 
@@ -1701,14 +2121,26 @@ def _cluster_tile_pair_outputs_forward(
         num_tiles,
         tile_row_group,
         tile_col_group,
-    ) = build_cluster_tile_list(positions, cutoff, cell)
-
+    ) = (_build_cluster_tile_list_bounded if bounded else build_cluster_tile_list)(
+        positions,
+        cutoff,
+        cell,
+        max_tiles_per_group=max_tiles_per_group,
+        _fixed_cell_geometry=_fixed_cell_geometry,
+    )
+    # The bounded builder records the raw required count, which may exceed the
+    # physical tile arrays.  Query only the safely stored prefix; the caller
+    # separately consumes the raw count as its private status diagnostic.
+    stored_num_tiles = jnp.minimum(
+        num_tiles,
+        jnp.asarray([tile_row_group.shape[0]], dtype=num_tiles.dtype),
+    )
     out = query_cluster_tile(
         sorted_atom_index,
         sorted_pos_x,
         sorted_pos_y,
         sorted_pos_z,
-        num_tiles,
+        stored_num_tiles,
         tile_row_group,
         tile_col_group,
         cell,
@@ -1720,6 +2152,7 @@ def _cluster_tile_pair_outputs_forward(
         return_distances=True,
         pair_fn=pair_fn,
         pair_params=pair_params,
+        _fixed_cell_geometry=_fixed_cell_geometry,
     )
     has_pair_fn = pair_fn is not None
     if has_pair_fn:
@@ -1756,6 +2189,7 @@ def cluster_tile_neighbor_list(
     format: str = "matrix",
     max_pairs: int | None = None,
     *,
+    max_tiles_per_group: int | None = None,
     cutoff2: float | None = None,
     rebuild_flags: jax.Array | None = None,
     pair_offsets: jax.Array | None = None,
@@ -1779,8 +2213,10 @@ def cluster_tile_neighbor_list(
     neighbor_distances: jax.Array | None = None,
     pair_energies: jax.Array | None = None,
     pair_forces: jax.Array | None = None,
+    _return_status: bool = False,
+    _fixed_cell_geometry: tuple[jax.Array | None, ...] | None = None,
 ) -> tuple[jax.Array, ...]:
-    """Build a cluster-pair tile neighbor list (one-shot convenience).
+    """Build and query a cluster-pair tile neighbor list in one call.
 
     Single-system JAX binding for the cluster-pair tile algorithm.  Runs
     Morton sort, bounding-box reduction, and tile enumeration, then emits
@@ -1795,22 +2231,32 @@ def cluster_tile_neighbor_list(
     cutoff : float
         Cutoff distance in Cartesian units. Must be positive.
     cutoff2 : float, optional
-        Matrix-format second cutoff. Cannot be combined with pair outputs
-        or COO/tile formats.
+        Matrix-format second cutoff. Must be greater than or equal to
+        ``cutoff`` and cannot be combined with pair outputs or COO/tile formats.
     rebuild_flags : jax.Array, shape (1,), dtype=bool, optional
         Selective rebuild flag for matrix or segmented COO output. Requires
         previous tile state plus previous output buffers.
     cell : jax.Array, shape (3, 3) or (1, 3, 3), dtype=float32
         Unit cell matrix. Cluster-tile assumes fully periodic boundaries.
     max_neighbors : int, optional
-        Max neighbors per atom (``"matrix"`` format only). Falls back to
-        :func:`estimate_max_neighbors`.
+        Falls back to ``estimate_max_neighbors`` using the larger active cutoff.
+        Matrix format only.
     fill_value : int, optional
         Matrix sentinel; defaults to ``N``.
     format : {"matrix", "coo", "tile"}, default "matrix"
         Output representation. See Returns.
     max_pairs : int, optional
         Upper bound for compact COO output; defaults to ``N * max_neighbors``.
+    max_tiles_per_group : int, optional
+        Capacity factor for an internally allocated intermediate tile-pair
+        buffer. For ``g`` row groups, the buffer holds
+        ``g * min(g, max_tiles_per_group)`` tile pairs. Increasing the value up
+        to ``g`` uses more memory and accommodates more candidate tile pairs.
+        Eager calls estimate the value when they allocate tile storage and it
+        is ``None``. Transformed or compiled calls that allocate tile storage
+        require a positive static Python integer. Complete caller-owned tile
+        arrays determine capacity without this value. See
+        :ref:`cluster-tile-buffer-capacity` for sizing details.
     pair_offsets, previous_pair_counts, previous_neighbor_list, previous_neighbor_list_shifts : jax.Array, optional
         Single fixed segmented-COO state used with ``rebuild_flags`` and
         ``format="coo"``. ``pair_offsets`` must be
@@ -1840,8 +2286,9 @@ def cluster_tile_neighbor_list(
     previous_neighbor_matrix_shifts2 : jax.Array, shape (N, max_neighbors, 3), dtype=int32, optional
         Shift buffer for the second dual-cutoff matrix.
     return_vectors, return_distances : bool, default False
-        If True, append per-pair displacement vectors / scalar distances
-        to the matrix-format return tuple. Matrix format only.
+        Append per-pair displacement vectors or scalar distances on supported
+        single-cutoff matrix and eager compact-COO paths. Rejected with
+        ``cutoff2``, ``rebuild_flags``, or ``format="tile"``.
     pair_fn, pair_params, neighbor_vectors, neighbor_distances, pair_energies, pair_forces : optional
         Pair-output buffers and inline pair potential. Supported on the
         eager-cutoff fp32 matrix/COO paths; rejected with ``cutoff2``,
@@ -1849,7 +2296,10 @@ def cluster_tile_neighbor_list(
 
     Returns
     -------
-    For ``format == "matrix"``:
+    results : tuple of jax.Array
+        Layout depends on ``format``.
+
+        For ``format="matrix"``:
         ``(neighbor_matrix, num_neighbors, neighbor_matrix_shifts)``. When
         ``cutoff2`` is set, the secondary
         ``(neighbor_matrix2, num_neighbors2, neighbor_matrix_shifts2)``
@@ -1861,7 +2311,7 @@ def cluster_tile_neighbor_list(
         ``cutoff2`` triples,
         ``(num_tiles, tile_row_group, tile_col_group)`` so callers can
         persist tile state for the next selective rebuild.
-    For ``format == "coo"``:
+        For ``format="coo"``:
         ``(neighbor_list, neighbor_ptr, neighbor_list_shifts)`` in compact
         mode, or ``(neighbor_list, pair_offsets, pair_counts,
         neighbor_list_shifts, num_tiles, tile_row_group, tile_col_group)``
@@ -1870,7 +2320,7 @@ def cluster_tile_neighbor_list(
         by ``(pair_energies, pair_forces)`` when ``pair_fn`` is set. On an
         empty selective call, a true flag clears active pair and tile counts;
         a false flag preserves the prior counts, topology, and tile state.
-    For ``format == "tile"``:
+        For ``format="tile"``:
         ``(num_tiles, tile_row_group, tile_col_group, sorted_atom_index,
         sorted_pos_x, sorted_pos_y, sorted_pos_z)`` --- the raw cluster
         state for downstream tile consumers.
@@ -1880,11 +2330,18 @@ def cluster_tile_neighbor_list(
     - Cluster-tile is CUDA float32 only.
     - Cluster-tile does not support partial neighbor lists; there is no
       ``target_indices`` kwarg.
-    - The unified
-      :func:`nvalchemiops.jax.neighbors.neighbor_list` entry point selects
-      this binding automatically for fully-periodic float32 CUDA inputs
-      with at least 2000 atoms and no pair-output kwargs; call this
-      function directly to force the strategy.
+    - For ``jax.jit``, close over ``cutoff`` and ``cutoff2``. Provide a positive
+      static ``max_tiles_per_group`` when the call allocates tile-index storage;
+      complete caller-owned tile arrays determine capacity without it. Fixed
+      matrix or segmented-COO capacities are supplied by the caller. Compact
+      COO has data-dependent length and is eager-only.
+    - A transformed or compiled call cannot raise :class:`TileBufferOverflow`
+      from its runtime tile count. To detect undersized tile storage, use the
+      lower-level build function, check its returned count after leaving the
+      transformed region, and query only when the count fits.
+    - The unified :func:`nvalchemiops.jax.neighbors.neighbor_list` entry point
+      may select this binding when its eligibility guards and cost model prefer
+      it; pass ``method="cluster_tile"`` to force the method.
 
     See Also
     --------
@@ -1902,6 +2359,22 @@ def cluster_tile_neighbor_list(
         raise ValueError(
             f"format must be 'matrix' | 'coo' | 'tile'; got {format!r}",
         )
+    if max_tiles_per_group is not None and (
+        not isinstance(max_tiles_per_group, int)
+        or isinstance(max_tiles_per_group, bool)
+        or max_tiles_per_group <= 0
+    ):
+        raise ValueError("max_tiles_per_group must be a positive integer")
+    if isinstance(cutoff, jax.core.Tracer):
+        raise ValueError(
+            "cutoff must be a concrete Python value when cluster_tile is used "
+            "under jax.jit; close over cutoff before tracing"
+        )
+    if isinstance(cutoff2, jax.core.Tracer):
+        raise ValueError(
+            "cutoff2 must be a concrete Python value when cluster_tile is used "
+            "under jax.jit; close over cutoff2 before tracing"
+        )
     if pair_fn is not None and pair_params is None:
         raise ValueError(
             "pair_fn requires pair_params (a per-atom (n_atoms, K) parameter array).",
@@ -1909,6 +2382,8 @@ def cluster_tile_neighbor_list(
     has_pair_outputs = (
         bool(return_vectors) or bool(return_distances) or (pair_fn is not None)
     )
+    if cutoff2 is not None:
+        _validate_dual_cutoff_order(cutoff, cutoff2, cutoff1_name="cutoff")
     dual_cutoff = cutoff2 is not None
     selective = rebuild_flags is not None
     if has_pair_outputs and format == "tile":
@@ -1970,7 +2445,7 @@ def cluster_tile_neighbor_list(
     N = positions.shape[0]
     if max_neighbors is None:
         max_neighbors = estimate_max_neighbors(
-            cutoff2 if cutoff2 is not None else cutoff
+            cutoff if cutoff2 is None else max(float(cutoff), float(cutoff2))
         )
     single_segment_capacity: int | None = None
     if selective and format == "coo":
@@ -1984,6 +2459,20 @@ def cluster_tile_neighbor_list(
         )
 
     if N == 0:
+
+        def _empty_with_status(result: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+            if not _return_status:
+                return result
+            empty_status = jnp.zeros((1,), dtype=jnp.int32)
+            return (
+                *result,
+                *_build_cluster_status_tail(
+                    tile_failure=jnp.zeros_like(empty_status, dtype=jnp.bool_),
+                    tile_required=empty_status,
+                    tile_capacity=empty_status,
+                ),
+            )
+
         # Public docstring promises ``N >= 0``.  Returning zero-shaped
         # arrays of the right structure avoids the ``positions[-1:]``
         # padding step in :func:`_morton_sort_and_gather` and gives
@@ -2008,14 +2497,16 @@ def cluster_tile_neighbor_list(
                     jnp.zeros_like(previous_num_tiles),
                     previous_num_tiles,
                 )
-                return (
-                    previous_neighbor_list,
-                    pair_offsets,
-                    empty_pair_counts,
-                    previous_neighbor_list_shifts,
-                    empty_num_tiles,
-                    previous_tile_row_group,
-                    previous_tile_col_group,
+                return _empty_with_status(
+                    (
+                        previous_neighbor_list,
+                        pair_offsets,
+                        empty_pair_counts,
+                        previous_neighbor_list_shifts,
+                        empty_num_tiles,
+                        previous_tile_row_group,
+                        previous_tile_col_group,
+                    )
                 )
             coo_base = (
                 jnp.empty((2, 0), dtype=jnp.int32),
@@ -2034,59 +2525,69 @@ def cluster_tile_neighbor_list(
                         jnp.empty((0, 3), dtype=positions.dtype),
                     )
                 )
-            return (*coo_base, *coo_tail)
+            return _empty_with_status((*coo_base, *coo_tail))
         if format == "tile":
             # 7-tuple matching the non-empty ``"tile"`` branch shape.
             empty_i32 = jnp.empty(0, dtype=jnp.int32)
             empty_f32 = jnp.empty(0, dtype=positions.dtype)
-            return (
-                jnp.zeros(1, dtype=jnp.int32),  # num_tiles
-                empty_i32,  # tile_row_group
-                empty_i32,  # tile_col_group
-                empty_i32,  # sorted_atom_index
-                empty_f32,  # sorted_pos_x
-                empty_f32,  # sorted_pos_y
-                empty_f32,  # sorted_pos_z
+            return _empty_with_status(
+                (
+                    jnp.zeros(1, dtype=jnp.int32),  # num_tiles
+                    empty_i32,  # tile_row_group
+                    empty_i32,  # tile_col_group
+                    empty_i32,  # sorted_atom_index
+                    empty_f32,  # sorted_pos_x
+                    empty_f32,  # sorted_pos_y
+                    empty_f32,  # sorted_pos_z
+                )
             )
         # format == "matrix"
         if return_distances and return_vectors:
-            return (
-                nm0,
-                nn0,
-                ns0,
-                jnp.empty((0, int(max_neighbors)), dtype=positions.dtype),
-                jnp.empty((0, int(max_neighbors), 3), dtype=positions.dtype),
+            return _empty_with_status(
+                (
+                    nm0,
+                    nn0,
+                    ns0,
+                    jnp.empty((0, int(max_neighbors)), dtype=positions.dtype),
+                    jnp.empty((0, int(max_neighbors), 3), dtype=positions.dtype),
+                )
             )
         if return_distances:
-            return (
-                nm0,
-                nn0,
-                ns0,
-                jnp.empty((0, int(max_neighbors)), dtype=positions.dtype),
+            return _empty_with_status(
+                (
+                    nm0,
+                    nn0,
+                    ns0,
+                    jnp.empty((0, int(max_neighbors)), dtype=positions.dtype),
+                )
             )
         if return_vectors:
-            return (
-                nm0,
-                nn0,
-                ns0,
-                jnp.empty((0, int(max_neighbors), 3), dtype=positions.dtype),
+            return _empty_with_status(
+                (
+                    nm0,
+                    nn0,
+                    ns0,
+                    jnp.empty((0, int(max_neighbors), 3), dtype=positions.dtype),
+                )
             )
         if dual_cutoff:
             matrix_out = (nm0, nn0, ns0, nm0, nn0, ns0)
         else:
             matrix_out = (nm0, nn0, ns0)
         if selective:
-            return (
-                *matrix_out,
-                jnp.where(
-                    rebuild_flags,
-                    jnp.zeros_like(previous_num_tiles),
-                    previous_num_tiles,
-                ),
-                previous_tile_row_group,
-                previous_tile_col_group,
+            return _empty_with_status(
+                (
+                    *matrix_out,
+                    jnp.where(
+                        rebuild_flags,
+                        jnp.zeros_like(previous_num_tiles),
+                        previous_num_tiles,
+                    ),
+                    previous_tile_row_group,
+                    previous_tile_col_group,
+                )
             )
-        return matrix_out
+        return _empty_with_status(matrix_out)
 
     if has_pair_outputs:
         if fill_value is None:
@@ -2095,8 +2596,11 @@ def cluster_tile_neighbor_list(
             "cutoff": float(cutoff),
             "max_neighbors": int(max_neighbors),
             "fill_value": int(fill_value),
+            "max_tiles_per_group": max_tiles_per_group,
+            "bounded": _return_status,
             "pair_fn": pair_fn,
             "pair_params": pair_params,
+            "_fixed_cell_geometry": _fixed_cell_geometry,
         }
         route_out = _route_pair_outputs(
             positions,
@@ -2146,14 +2650,32 @@ def cluster_tile_neighbor_list(
             tail.append(vectors_out)
         if pair_fn is not None:
             tail.extend((pe_out, pf_out))
+        if _return_status:
+            status_build = _build_cluster_tile_list_bounded(
+                jax.lax.stop_gradient(positions),
+                cutoff,
+                jax.lax.stop_gradient(cell),
+                max_tiles_per_group=max_tiles_per_group,
+                _fixed_cell_geometry=_fixed_cell_geometry,
+            )
+            tile_required = status_build[-3].reshape(1)
+            tile_capacity = jnp.full_like(tile_required, status_build[-2].shape[0])
+            return (
+                *base,
+                *tail,
+                *_build_cluster_status_tail(
+                    tile_failure=tile_required > tile_capacity,
+                    tile_required=tile_required,
+                    tile_capacity=tile_capacity,
+                ),
+            )
         return (*base, *tail)
 
     positions_topology = jax.lax.stop_gradient(positions)
     cell_topology = jax.lax.stop_gradient(cell)
 
-    # Tile candidates must cover the larger radius so the cutoff2 matrix cannot
-    # miss pairs in the (cutoff, cutoff2] shell; the query filters each matrix
-    # by its own cutoff.
+    # Candidate tiles must cover both radii. The query filters each matrix with
+    # its own cutoff.
     build_cutoff = cutoff if cutoff2 is None else max(float(cutoff), float(cutoff2))
     (
         sorted_atom_index,
@@ -2170,34 +2692,49 @@ def cluster_tile_neighbor_list(
         num_tiles,
         tile_row_group,
         tile_col_group,
-    ) = build_cluster_tile_list(
+    ) = (
+        _build_cluster_tile_list_bounded if _return_status else build_cluster_tile_list
+    )(
         positions_topology,
         build_cutoff,
         cell_topology,
+        max_tiles_per_group=max_tiles_per_group,
         rebuild_flags=rebuild_flags,
         num_tiles=previous_num_tiles,
         tile_row_group=previous_tile_row_group,
         tile_col_group=previous_tile_col_group,
+        _fixed_cell_geometry=_fixed_cell_geometry,
     )
 
-    # Eager guard: raise on tile-buffer overflow instead of silently dropping
-    # tiles.  Skipped under trace (positions/num_tiles are tracers) -- there the
-    # ``ngroup**2`` geometry fallback guarantees the buffer never overflows.
-    if not isinstance(num_tiles, jax.core.Tracer):
-        n_tiles_host = int(num_tiles[0])
-        tile_capacity = int(tile_row_group.shape[0])
-        if n_tiles_host > tile_capacity:
-            raise NeighborOverflowError(tile_capacity, n_tiles_host)
+    tile_required = num_tiles.reshape(1)
+    tile_capacity = jnp.full_like(tile_required, tile_row_group.shape[0])
+    tile_failure = tile_required > tile_capacity
+
+    def _with_status(result, coo_required=None, coo_capacity=None):
+        if not _return_status:
+            return result
+        return (
+            *result,
+            *_build_cluster_status_tail(
+                tile_failure=tile_failure,
+                tile_required=tile_required,
+                tile_capacity=tile_capacity,
+                coo_required=coo_required,
+                coo_capacity=coo_capacity,
+            ),
+        )
 
     if format == "tile":
-        return (
-            num_tiles,
-            tile_row_group,
-            tile_col_group,
-            sorted_atom_index,
-            sorted_pos_x,
-            sorted_pos_y,
-            sorted_pos_z,
+        return _with_status(
+            (
+                num_tiles,
+                tile_row_group,
+                tile_col_group,
+                sorted_atom_index,
+                sorted_pos_x,
+                sorted_pos_y,
+                sorted_pos_z,
+            )
         )
 
     if format == "coo":
@@ -2219,22 +2756,68 @@ def cluster_tile_neighbor_list(
                 pair_counts=previous_pair_counts,
                 neighbor_list=previous_neighbor_list,
                 neighbor_list_shifts=previous_neighbor_list_shifts,
+                _fixed_cell_geometry=_fixed_cell_geometry,
             )
-            return (*coo_out, num_tiles, tile_row_group, tile_col_group)
+            result = (*coo_out, num_tiles, tile_row_group, tile_col_group)
+            return _with_status(
+                result,
+                jnp.asarray(coo_out[2]).reshape(1),
+                jnp.full_like(tile_required, previous_neighbor_list.shape[1]),
+            )
         if max_pairs is None:
             max_pairs = N * max_neighbors
-        return query_cluster_tile_coo(
-            sorted_atom_index,
-            sorted_pos_x,
-            sorted_pos_y,
-            sorted_pos_z,
-            num_tiles,
-            tile_row_group,
-            tile_col_group,
-            cell_topology,
-            cutoff,
-            N,
-            int(max_pairs),
+        if _return_status:
+            # The Warp counter increments before guarded writes, so the bounded
+            # prefix retains both the clipped public result and its raw required
+            # count without a diagnostic N * N allocation.
+            coo_prefix, _stored_pair_counter, coo_shifts, diagnostic_counter = (
+                query_cluster_tile_coo(
+                    sorted_atom_index,
+                    sorted_pos_x,
+                    sorted_pos_y,
+                    sorted_pos_z,
+                    num_tiles,
+                    tile_row_group,
+                    tile_col_group,
+                    cell_topology,
+                    cutoff,
+                    N,
+                    int(max_pairs),
+                    _return_pair_counter=True,
+                    _fixed_cell_geometry=_fixed_cell_geometry,
+                )
+            )
+            npairs = min(int(diagnostic_counter[0]), int(max_pairs))
+            neighbor_list = coo_prefix[:, :npairs]
+            neighbor_list_shifts = coo_shifts[:npairs]
+            per_atom = jnp.bincount(neighbor_list[0], length=N).astype(jnp.int32)
+            neighbor_ptr = jnp.concatenate(
+                [
+                    jnp.zeros(1, dtype=jnp.int32),
+                    jnp.cumsum(per_atom, dtype=jnp.int32),
+                ]
+            )
+            coo_out = (neighbor_list, neighbor_ptr, neighbor_list_shifts)
+        else:
+            coo_out = query_cluster_tile_coo(
+                sorted_atom_index,
+                sorted_pos_x,
+                sorted_pos_y,
+                sorted_pos_z,
+                num_tiles,
+                tile_row_group,
+                tile_col_group,
+                cell_topology,
+                cutoff,
+                N,
+                int(max_pairs),
+                _fixed_cell_geometry=_fixed_cell_geometry,
+            )
+            diagnostic_counter = jnp.asarray(coo_out[1][-1]).reshape(1)
+        return _with_status(
+            coo_out,
+            jnp.asarray(diagnostic_counter).reshape(1),
+            jnp.full_like(tile_required, int(max_pairs)),
         )
 
     # format == "matrix"
@@ -2259,7 +2842,8 @@ def cluster_tile_neighbor_list(
         neighbor_matrix2=previous_neighbor_matrix2,
         num_neighbors2=previous_num_neighbors2,
         neighbor_matrix_shifts2=previous_neighbor_matrix_shifts2,
+        _fixed_cell_geometry=_fixed_cell_geometry,
     )
     if selective:
-        return (*matrix_out, num_tiles, tile_row_group, tile_col_group)
-    return matrix_out
+        return _with_status((*matrix_out, num_tiles, tile_row_group, tile_col_group))
+    return _with_status(matrix_out)

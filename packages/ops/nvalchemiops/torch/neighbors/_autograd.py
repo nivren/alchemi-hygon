@@ -41,6 +41,8 @@ __all__ = [
     "_NeighborDistanceVectorFn",
     "_route_pair_outputs",
     "_flatten_active_pairs",
+    "_reconstruct_matrix_geometry",
+    "_reconstruct_coo_geometry",
 ]
 
 #: Stabilization for ``d_safe = d.clamp(min=eps)`` in the reconstruction.
@@ -121,6 +123,12 @@ def _flatten_active_pairs(
     shifts_flat : (P, 3) int
     batch_idx_flat : (P,) long or None
     active_mask : (K, M) bool
+
+    Notes
+    -----
+    Eager calls retain only active pairs. Compiled calls retain the full
+    matrix capacity, with safe neighbor indices and zero shifts for inactive
+    slots; backward masks their gradient contributions.
     """
     K, M = neighbor_matrix.shape
     col_idx = torch.arange(M, device=neighbor_matrix.device, dtype=torch.int32)
@@ -134,15 +142,109 @@ def _flatten_active_pairs(
         )
     i_idx_2d = row_to_atom_i.unsqueeze(-1).expand(-1, M)
 
-    i_idx_flat = i_idx_2d[active_mask].contiguous()
-    j_idx_flat = neighbor_matrix[active_mask].contiguous()
-    shifts_flat = shifts[active_mask].contiguous()
+    if torch.compiler.is_compiling():
+        # Keep the saved autograd inputs at the matrix's fixed capacity while
+        # tracing fullgraph calls.  Boolean indexing here creates an
+        # unbacked, data-dependent pair dimension that is not a public output
+        # and therefore cannot be represented by Dynamo's custom-Function
+        # boundary.  Inactive entries use safe indices and zero shifts; the
+        # backward masks their contributions using ``active_mask``.
+        i_idx_flat = i_idx_2d.reshape(-1)
+        j_idx_flat = torch.where(active_mask, neighbor_matrix, 0).reshape(-1)
+        shifts_flat = torch.where(active_mask.unsqueeze(-1), shifts, 0).reshape(-1, 3)
+    else:
+        i_idx_flat = i_idx_2d[active_mask]
+        j_idx_flat = neighbor_matrix[active_mask]
+        shifts_flat = shifts[active_mask]
 
     batch_idx_flat: torch.Tensor | None = None
     if batch_idx is not None:
         batch_idx_flat = batch_idx.to(torch.int32)[i_idx_flat]
 
     return i_idx_flat, j_idx_flat, shifts_flat, batch_idx_flat, active_mask
+
+
+def _reconstruct_matrix_geometry(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    neighbor_matrix: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    neighbor_matrix_shifts: torch.Tensor,
+    batch_idx_atom: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reconstruct zero-padded matrix geometry from fixed topology tensors."""
+    n_rows, max_neighbors = neighbor_matrix.shape
+    slots = torch.arange(
+        max_neighbors, dtype=num_neighbors.dtype, device=neighbor_matrix.device
+    )
+    active = slots.unsqueeze(0) < num_neighbors.unsqueeze(1)
+    i_idx = torch.arange(n_rows, dtype=torch.int32, device=neighbor_matrix.device)
+    i_idx = i_idx.unsqueeze(1).expand_as(neighbor_matrix)
+    safe_i = torch.where(active, i_idx, 0).reshape(-1)
+    safe_j = torch.where(active, neighbor_matrix, 0).reshape(-1)
+    safe_shifts = torch.where(active.unsqueeze(-1), neighbor_matrix_shifts, 0).reshape(
+        -1, 3
+    )
+
+    shifts = safe_shifts.to(positions.dtype)
+    if batch_idx_atom is None:
+        cell_3x3 = cell.squeeze(0) if cell.ndim == 3 else cell
+        shift_displacement = shifts @ cell_3x3
+    else:
+        pair_batch_idx = batch_idx_atom[safe_i.to(torch.long)]
+        shift_displacement = torch.einsum(
+            "pa,pab->pb", shifts, cell[pair_batch_idx.to(torch.long)]
+        )
+    vectors = positions[safe_j.to(torch.long)] - positions[safe_i.to(torch.long)]
+    vectors = vectors + shift_displacement
+    raw = vectors.norm(dim=-1)
+    eps = _DISTANCE_DERIVATIVE_EPSILON.get(positions.dtype, 1e-6)
+    near_zero = raw < eps
+    far_vectors = torch.where(
+        near_zero.unsqueeze(-1), torch.ones_like(vectors), vectors
+    )
+    potential = torch.where(
+        near_zero,
+        vectors.square().sum(dim=-1) / (2.0 * eps) + eps / 2.0,
+        far_vectors.norm(dim=-1),
+    )
+    distances = potential + (raw - potential).detach()
+    distances = distances.reshape(n_rows, max_neighbors)
+    vectors = vectors.reshape(n_rows, max_neighbors, 3)
+    return (
+        torch.where(active, distances, torch.zeros_like(distances)),
+        torch.where(active.unsqueeze(-1), vectors, torch.zeros_like(vectors)),
+    )
+
+
+def _reconstruct_coo_geometry(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    neighbor_list: torch.Tensor,
+    neighbor_list_shifts: torch.Tensor,
+    batch_idx_atom: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reconstruct differentiable compact-COO distances and vectors."""
+    i_idx, j_idx = neighbor_list
+    vectors = positions[j_idx.long()] - positions[i_idx.long()]
+    shifts = neighbor_list_shifts.to(positions.dtype)
+    if batch_idx_atom is None:
+        cell_3x3 = cell.squeeze(0) if cell.ndim == 3 else cell
+        vectors = vectors + shifts @ cell_3x3
+    else:
+        pair_batch = batch_idx_atom[i_idx.long()]
+        vectors = vectors + torch.einsum("pa,pab->pb", shifts, cell[pair_batch.long()])
+    raw = vectors.norm(dim=-1)
+    eps = _DISTANCE_DERIVATIVE_EPSILON.get(positions.dtype, 1e-6)
+    near_zero = raw < eps
+    potential = torch.where(
+        near_zero,
+        vectors.square().sum(dim=-1) / (2.0 * eps) + eps / 2.0,
+        torch.where(near_zero.unsqueeze(-1), torch.ones_like(vectors), vectors).norm(
+            dim=-1
+        ),
+    )
+    return potential + (raw - potential).detach(), vectors
 
 
 # Sentinel empty tensors used to stand in for ``None`` in saved_tensors.
@@ -201,6 +303,7 @@ class _NeighborDistanceVectorFn(torch.autograd.Function):
         ctx.matrix_shape = out.matrix_shape
         ctx.cell_shape = tuple(cell.shape) if cell is not None else None
         ctx.n_extra = len(out.extra_outputs)
+        ctx.static_flatten = torch.compiler.is_compiling()
         return (out.distances, out.vectors, *out.extra_outputs)
 
     @staticmethod
@@ -241,12 +344,27 @@ class _NeighborDistanceVectorFn(torch.autograd.Function):
 
         # Flatten upstream grads to (P,) and (P, 3).
         if ctx.matrix_shape is not None:
-            grad_d_flat = (
-                grad_distances[active_mask] if grad_distances is not None else None
-            )
-            grad_r_flat = (
-                grad_vectors[active_mask] if grad_vectors is not None else None
-            )
+            if ctx.static_flatten:
+                active_flat = active_mask.reshape(-1)
+                grad_d_flat = (
+                    torch.where(active_flat, grad_distances.reshape(-1), 0)
+                    if grad_distances is not None
+                    else None
+                )
+                grad_r_flat = (
+                    torch.where(
+                        active_flat.unsqueeze(-1), grad_vectors.reshape(-1, 3), 0
+                    )
+                    if grad_vectors is not None
+                    else None
+                )
+            else:
+                grad_d_flat = (
+                    grad_distances[active_mask] if grad_distances is not None else None
+                )
+                grad_r_flat = (
+                    grad_vectors[active_mask] if grad_vectors is not None else None
+                )
         else:
             grad_d_flat = grad_distances if grad_distances is not None else None
             grad_r_flat = grad_vectors if grad_vectors is not None else None

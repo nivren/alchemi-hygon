@@ -25,12 +25,9 @@ from enum import Enum
 
 import torch
 from jaxtyping import Float
-from nvalchemiops.backend import (
-    BackendSelection,
-    validate_backend_name,
-)
-from nvalchemiops.executor import execute_selected
 
+from nvalchemiops.backend import BackendSelection
+from nvalchemiops.executor import execute_selected
 from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
 from nvalchemi.hooks._context import HookContext
@@ -50,7 +47,8 @@ def _wrap_positions(
     batch_idx: torch.Tensor,
 ) -> torch.Tensor:
     import warp as wp
-    from nvalchemiops.dynamics.utils import compute_cell_inverse, wrap_positions_to_cell
+    from nvalchemiops.dynamics.utils import compute_cell_inverse
+    from nvalchemiops.dynamics.utils import wrap_positions_to_cell
 
     vec_dtype = wp.vec3d if positions.dtype == torch.float64 else wp.vec3f
     mat_dtype = wp.mat33d if positions.dtype == torch.float64 else wp.mat33f
@@ -85,19 +83,25 @@ def wrap_positions_into_cell(
     cell: Float[torch.Tensor, "B 3 3"],
     pbc: torch.Tensor,
     batch_idx: torch.Tensor,
-    backend: str | None = None,
     *,
+    backend: str | None = None,
     selection: BackendSelection | None = None,
 ) -> Float[torch.Tensor, "V 3"]:
     """Wrap positions into the unit cell using fractional coordinates.
 
-    Respects per-dimension periodicity: only periodic dimensions are
-    wrapped.  Non-periodic dimensions are left unchanged.
+    Respects per-axis periodicity: ``pbc[:, i]`` applies to lattice
+    vector ``i`` (row ``i`` of ``cell``), not to Cartesian axis ``i``.
+    Each atom moves by whole lattice vectors along its periodic axes only,
+    so its fractional coordinates along non-periodic lattice vectors stay
+    unchanged, also for triclinic cells.
 
     This function modifies ``positions`` **in-place** and returns the
-    same tensor.  The default path delegates to
-    ``nvalchemiops.dynamics.utils.wrap_positions_to_cell`` for GPU-optimized
-    wrapping; the explicit reference path uses an equivalent Torch custom op.
+    same tensor.  Delegates to ``nvalchemiops.dynamics.utils.wrap_positions_to_cell``
+    for GPU-optimized wrapping along all three lattice vectors, recovers
+    the integer lattice shift of each atom, and then drops the shift along
+    non-periodic lattice vectors in pure PyTorch.  If a graph's cell is
+    singular (for example a zero lattice vector), its atoms are not moved,
+    also along periodic axes.
 
     Parameters
     ----------
@@ -106,51 +110,58 @@ def wrap_positions_into_cell(
     cell : Float[Tensor, "B 3 3"]
         Lattice vectors as rows, one ``(3, 3)`` matrix per graph.
     pbc : Tensor
-        Per-dimension periodicity flags, shape ``(B, 3)``, boolean.
+        Per-lattice-vector periodicity flags, shape ``(B, 3)``, boolean.
     batch_idx : Tensor
         Per-atom graph membership indices of shape ``(V,)``.
-    backend : str | None, optional
-        Compute backend request, resolved for the ``periodic_wrap`` operation
-        by :func:`nvalchemiops.backend.resolve_backend`. ``None``/``"warp"``
-        preserve the upstream Warp path; unsupported combinations fail
-        explicitly.
 
     Returns
     -------
     Float[Tensor, "V 3"]
         The same ``positions`` tensor (modified in-place).
+
+    Raises
+    ------
+    ValueError
+        If ``pbc`` does not have one flag per lattice vector (last
+        dimension of size 3).
     """
-    resolved = resolve_compute_backend(
-        backend,
-        operation="periodic_wrap",
-        device=positions.device,
-        dtype=positions.dtype,
-        features={"inplace", "periodic"},
-        selection=selection,
+    # Shape-only check: no host sync, free under torch.compile.
+    if pbc.shape[-1] != 3:
+        raise ValueError(f"pbc must have shape (B, 3), got {tuple(pbc.shape)}")
+    if backend in (None, "warp") and selection is None:
+        return _legacy_wrap(positions, cell, pbc, batch_idx)
+    selected = resolve_compute_backend(
+        backend, operation="periodic_wrap", device=positions.device,
+        dtype=positions.dtype, features={"inplace", "periodic"}, selection=selection,
     )
-    def legacy_wrap(
-        legacy_positions: torch.Tensor,
-        legacy_cell: torch.Tensor,
-        legacy_pbc: torch.Tensor,
-        legacy_batch_idx: torch.Tensor,
-    ) -> torch.Tensor:
-        original = legacy_positions.clone()
-        wrapped = _wrap_positions(legacy_positions, legacy_cell, legacy_batch_idx)
+    execute_selected(selected, "wrap_positions_into_cell", _legacy_wrap,
+                     positions, cell, pbc, batch_idx)
+    return positions
 
-        # Restore non-periodic dimensions.
-        per_atom_pbc = legacy_pbc[legacy_batch_idx]
-        legacy_positions.copy_(torch.where(per_atom_pbc, wrapped, original))
-        return legacy_positions
 
-    execute_selected(
-        resolved,
-        "wrap_positions_into_cell",
-        legacy_wrap,
-        positions,
-        cell,
-        pbc,
-        batch_idx,
-    )
+def _legacy_wrap(positions, cell, pbc, batch_idx):
+    # Positions can still require grad here (FusedStage); see #206.
+    with torch.no_grad():
+        original = positions.clone()
+        wrapped = _wrap_positions(positions, cell, batch_idx)
+
+        # The kernel wraps all three lattice vectors. Recover the integer
+        # shift per lattice vector (row convention: r = s @ cell) and keep
+        # it only along periodic ones. ``inv_ex`` avoids the host sync of
+        # ``inv``'s singularity check; a singular cell gives a non-finite
+        # shift, and those atoms stay where they are.
+        inv_cell, _ = torch.linalg.inv_ex(cell)
+        shift = torch.einsum(
+            "vi,vij->vj", wrapped - original, inv_cell[batch_idx]
+        ).round()
+        finite = torch.isfinite(shift).all(dim=-1, keepdim=True)
+        periodic = pbc[batch_idx]
+        shift = torch.where(periodic & finite, shift, torch.zeros_like(shift))
+        result = original + torch.einsum("vi,vij->vj", shift, cell[batch_idx])
+        # Fully periodic atoms take the kernel output as is, which avoids
+        # float32 rounding of ``shift @ cell`` for atoms many cells away.
+        fully_periodic = periodic.all(dim=-1, keepdim=True) & finite
+        positions.copy_(torch.where(fully_periodic, wrapped, result))
     return positions
 
 
@@ -204,10 +215,6 @@ class WrapPeriodicHook:
     stage : Enum | None, optional
         The workflow stage at which this hook runs.  Defaults to
         ``None`` (stage-agnostic until registered with a specific engine).
-    compute_backend : str | None, optional
-        Compute backend request for the coordinate helper. It is resolved by
-        the central capability registry. If omitted, an explicit
-        ``ctx.workflow.backend`` is inherited when available.
 
     Attributes
     ----------
@@ -244,21 +251,14 @@ class WrapPeriodicHook:
         stage: Enum | None = None,
         compute_backend: str | None = None,
     ) -> None:
-        validate_backend_name(compute_backend)
+        self.compute_backend = compute_backend
         self.frequency = frequency
         self.stage = stage
-        self.compute_backend = compute_backend
 
     def _wrap_positions(
-        self,
-        batch: Batch,
-        backend: str | None = None,
-        *,
-        selection: BackendSelection | None = None,
+        self, batch: Batch, active_graph_mask: torch.Tensor | None = None, *, backend=None
     ) -> None:
         """Wrap positions into the unit cell in-place."""
-        if backend is None:
-            backend = self.compute_backend
         cell = batch.cell
         pbc = batch.pbc
         # System-level tensors may have a leading singleton dim: (B, 1, 3, 3) -> (B, 3, 3)
@@ -266,32 +266,13 @@ class WrapPeriodicHook:
             cell = cell.squeeze(1)
         if pbc.dim() == 3:
             pbc = pbc.squeeze(1)
-        if selection is None:
-            selection = resolve_compute_backend(
-                backend,
-                operation="periodic_wrap",
-                device=batch.positions.device,
-                dtype=batch.positions.dtype,
-                features={"inplace", "periodic"},
-            )
-        wrap_positions_into_cell(
-            batch.positions,
-            cell,
-            pbc,
-            batch.batch_idx,
-            selection=selection,
-        )
+        if active_graph_mask is not None:
+            pbc = pbc & active_graph_mask.unsqueeze(-1)
+        wrap_positions_into_cell(batch.positions, cell, pbc, batch.batch_idx, backend=backend)
 
     def __call__(self, ctx: HookContext, stage: Enum) -> None:
         """Wrap positions into the unit cell in-place."""
-        backend = self.compute_backend
-        if backend is None:
-            backend = getattr(ctx.workflow, "backend", None)
-        selection = resolve_compute_backend(
-            backend,
-            operation="periodic_wrap",
-            device=ctx.batch.positions.device,
-            dtype=ctx.batch.positions.dtype,
-            features={"inplace", "periodic"},
-        )
-        self._wrap_positions(ctx.batch, selection=selection)
+        request = self.compute_backend
+        if request is None:
+            request = getattr(getattr(ctx, "workflow", None), "backend", None)
+        self._wrap_positions(ctx.batch, getattr(ctx, "active_graph_mask", None), backend=request)

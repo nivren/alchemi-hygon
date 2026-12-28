@@ -1,3 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """NHC public API, upstream bug regressions and framework lifecycle."""
 
 from __future__ import annotations
@@ -150,9 +164,13 @@ def test_inactive_graph_chain_does_not_advance(method):
     assert d._state.nhc_eta_dot[0].abs().sum() > 0
 
 
-def test_restart_split_matches_continuous_and_rejects_invalid_state():
-    b = batch()
-    d = dynamics()
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if torch.version.hip and torch.cuda.is_available() else []),
+)
+def test_restart_split_matches_continuous_and_rejects_invalid_state(device):
+    b = batch(device=device)
+    d = dynamics(model=DemoModelWrapper(DemoModel()).double().to(device))
     d.run(b, n_steps=3)
     snapshot = b.clone()
     saved = d.state_dict()
@@ -177,7 +195,7 @@ def test_restart_split_matches_continuous_and_rejects_invalid_state():
     wrong.load_state_dict(saved)
     for _ in range(2):
         with pytest.raises(ValueError, match="atom counts"):
-            wrong._ensure_state_initialized(batch((3, 3)))
+            wrong._ensure_state_initialized(batch((3, 3), device=device))
         assert not hasattr(wrong, "_state")
     wrong._ensure_state_initialized(batch())
     assert wrong.step_count == 3
@@ -253,6 +271,9 @@ def test_hooks_preserve_all_step_stages():
     d = dynamics(hooks=[Observer()])
     d.run(batch(), n_steps=1)
     expected = [
+        DynamicsStage.ON_ADMISSION,
+        DynamicsStage.BEFORE_COMPUTE,
+        DynamicsStage.AFTER_COMPUTE,
         DynamicsStage.BEFORE_STEP,
         DynamicsStage.BEFORE_PRE_UPDATE,
         DynamicsStage.AFTER_PRE_UPDATE,
@@ -470,3 +491,34 @@ def test_after_step_hook_observes_restored_inactive_chain():
     d = dynamics(hooks=[Observer()])
     d.step(b)
     assert len(observed) == 1 and not observed[0].any()
+
+
+@pytest.mark.parametrize("nhc", [True, False])
+def test_rebind_per_system_temperature(nhc):
+    from nvalchemi.dynamics import NVTLangevin
+
+    b = batch()
+    d = (
+        dynamics()
+        if nhc
+        else NVTLangevin(
+            DemoModelWrapper(DemoModel()).double(),
+            dt=0.1,
+            temperature=300.0,
+            friction=0.1,
+            backend="torch_reference",
+        )
+    )
+    d.run(b, n_steps=1)
+    v = b.velocities.clone()
+    if nhc:
+        q = d._state.nhc_Q.clone()
+        eta_dot = d._state.nhc_eta_dot.clone()
+    scale = v.new_tensor([2.0, 0.5])
+    d.apply_per_system_params({"temperature": 300 * scale.square()}, b)
+    torch.testing.assert_close(
+        b.velocities, v * scale[b.batch_idx.long()].reshape(-1, 1)
+    )
+    if nhc:
+        torch.testing.assert_close(d._state.nhc_Q, q * scale[:, None].square())
+        torch.testing.assert_close(d._state.nhc_eta_dot, eta_dot / scale[:, None])

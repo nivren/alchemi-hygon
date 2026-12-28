@@ -39,7 +39,7 @@ non-PBC systems it keeps the legacy size threshold between naive and cell-list
 methods. The selected paths normally allocate auxiliary tensors on demand with
 CPU-GPU syncs (e.g. ``.item()`` calls), so
 :meth:`NeighborListHook._alloc_nl_kwargs` computes these **once** when the batch
-shape is first seen (or changes) and caches them in
+shape is first seen (or changes, or new systems are admitted) and caches them in
 ``NeighborListHook._buf_nl_kwargs``:
 
 * *Naive, no PBC*: no extra kwargs needed.
@@ -49,16 +49,18 @@ shape is first seen (or changes) and caches them in
 * *Cluster tile*: batch cluster-tile sort/group/tile scratch tensors.
 
 **NPT note**: geometry-dependent kwargs (shift ranges, cell-list sizes) are
-fixed when the staging buffers are first allocated for a given ``(N, B)``
-shape.  For NPT (variable-cell) simulations the pre-computed values may
-become stale as the cell changes; accuracy is maintained by keeping the
-cutoff + skin well below the shortest cell dimension throughout the run.
+fixed when the staging buffers are allocated, on the first build for a given
+``(N, B)`` shape or after new systems are admitted.  For NPT (variable-cell)
+simulations the pre-computed values may become stale as the cell changes;
+accuracy is maintained by keeping the cutoff + skin well below the shortest
+cell dimension throughout the run.
 """
 
 from __future__ import annotations
 
 import math
 from enum import Enum
+from importlib.util import find_spec
 
 import torch
 from nvalchemiops.backend import BackendSelection, validate_backend_name
@@ -71,91 +73,57 @@ from nvalchemi.hooks._context import HookContext
 from nvalchemi.models.base import NeighborConfig, NeighborListFormat
 from nvalchemi.neighbors import _write_neighbor_data_to_batch
 
-# Warp-facing dependencies are loaded only when the legacy backend is selected.
-# This keeps an explicit Torch reference hook usable in environments where Warp
-# is intentionally absent, while preserving the original implementation once
-# the default path is entered.
-_WARP_DEPENDENCIES_READY = False
-neighbor_list_strategy_run_args = None
-estimate_max_neighbors = None
-neighbor_list = None
-suggest_neighbor_list_method = None
-batch_neighbor_list_needs_rebuild = None
-estimate_batch_cell_list_sizes = None
-allocate_batch_cluster_tile_list = None
-estimate_batch_max_tiles_per_group = None
-allocate_cell_list = None
-compute_naive_num_shifts = None
 
-
-def _initialize_warp_dependencies() -> None:
-    """Import the legacy Warp neighbor implementation on demand."""
-    global _WARP_DEPENDENCIES_READY
-    global neighbor_list_strategy_run_args, estimate_max_neighbors, neighbor_list
-    global suggest_neighbor_list_method, batch_neighbor_list_needs_rebuild
-    global estimate_batch_cell_list_sizes
-    global allocate_batch_cluster_tile_list, estimate_batch_max_tiles_per_group
-    global allocate_cell_list, compute_naive_num_shifts
-
-    if _WARP_DEPENDENCIES_READY:
-        return
-
+# The current hook is Warp-only. Keep its importable type separate from
+# the dispatcher and scratch helpers required to construct a live hook.
+_HAS_WARP = find_spec("warp") is not None
+if _HAS_WARP:
     from nvalchemiops.neighbors.base_dispatch import (
-        neighbor_list_strategy_run_args as _neighbor_list_strategy_run_args,
+        DEFAULT_BATCH_MAX_NBINS,
+        DEFAULT_SINGLE_MAX_NBINS,
     )
-    from nvalchemiops.neighbors.neighbor_utils import (
-        estimate_max_neighbors as _estimate_max_neighbors,
-    )
-    from nvalchemiops.torch.neighbors import (
-        neighbor_list as _neighbor_list,
-    )
-    from nvalchemiops.torch.neighbors import (
-        suggest_neighbor_list_method as _suggest_neighbor_list_method,
-    )
+    from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
+    from nvalchemiops.torch.neighbors import neighbor_list, suggest_neighbor_list_method
     from nvalchemiops.torch.neighbors.rebuild_detection import (
-        batch_neighbor_list_needs_rebuild as _batch_neighbor_list_needs_rebuild,
+        batch_neighbor_list_needs_rebuild,
     )
 
     try:
         from nvalchemiops.torch.neighbors.batch_cell_list import (
-            estimate_batch_cell_list_sizes as _estimate_batch_cell_list_sizes,
+            estimate_batch_cell_list_sizes,
         )
     except ImportError:
-        _estimate_batch_cell_list_sizes = None
+        estimate_batch_cell_list_sizes = None
 
     try:
         from nvalchemiops.torch.neighbors.batch_cluster_tile import (
-            allocate_batch_cluster_tile_list as _allocate_batch_cluster_tile_list,
-        )
-        from nvalchemiops.torch.neighbors.batch_cluster_tile import (
-            estimate_batch_max_tiles_per_group as _estimate_batch_max_tiles_per_group,
+            allocate_batch_cluster_tile_list,
+            estimate_batch_cluster_tile_segments,
+            estimate_batch_max_tiles_per_group,
         )
     except ImportError:
-        _allocate_batch_cluster_tile_list = None
-        _estimate_batch_max_tiles_per_group = None
+        allocate_batch_cluster_tile_list = None
+        estimate_batch_cluster_tile_segments = None
+        estimate_batch_max_tiles_per_group = None
 
     try:
         from nvalchemiops.torch.neighbors.neighbor_utils import (
-            allocate_cell_list as _allocate_cell_list,
-        )
-        from nvalchemiops.torch.neighbors.neighbor_utils import (
-            compute_naive_num_shifts as _compute_naive_num_shifts,
+            allocate_cell_list,
+            compute_naive_num_shifts,
         )
     except ImportError:
-        _allocate_cell_list = None
-        _compute_naive_num_shifts = None
+        allocate_cell_list = None
+        compute_naive_num_shifts = None
 
-    neighbor_list_strategy_run_args = _neighbor_list_strategy_run_args
-    estimate_max_neighbors = _estimate_max_neighbors
-    neighbor_list = _neighbor_list
-    suggest_neighbor_list_method = _suggest_neighbor_list_method
-    batch_neighbor_list_needs_rebuild = _batch_neighbor_list_needs_rebuild
-    estimate_batch_cell_list_sizes = _estimate_batch_cell_list_sizes
-    allocate_batch_cluster_tile_list = _allocate_batch_cluster_tile_list
-    estimate_batch_max_tiles_per_group = _estimate_batch_max_tiles_per_group
-    allocate_cell_list = _allocate_cell_list
-    compute_naive_num_shifts = _compute_naive_num_shifts
-    _WARP_DEPENDENCIES_READY = True
+def _admission_stage() -> Enum:
+    """Return ``DynamicsStage.ON_ADMISSION``.
+
+    Imported on first use because :mod:`nvalchemi.dynamics` imports this
+    package.
+    """
+    from nvalchemi.dynamics.base import DynamicsStage
+
+    return DynamicsStage.ON_ADMISSION
 
 
 class NeighborListHook:
@@ -165,8 +133,12 @@ class NeighborListHook:
     neighbor data into the batch so that the model's ``adapt_input`` can
     read it.  An optional Verlet skin buffer avoids rebuilding the list
     every step: the list is only recomputed when the maximum raw Cartesian
-    displacement since the last build exceeds ``config.skin / 2``, or when
-    the set of active systems changes (detected via ``system_id``).
+    displacement since the last build exceeds ``config.skin / 2``.
+
+    The hook also runs at :attr:`~DynamicsStage.ON_ADMISSION`, which dynamics
+    engines dispatch whenever the systems in the batch change.  There it
+    drops the neighbor width, buffers, and skin reference sized for the
+    previous systems, so the next build derives them for the new ones.
 
     For ``MATRIX`` format the following tensors are written to the atoms
     group of the batch (and thus accessible as ``batch.neighbor_matrix``
@@ -206,20 +178,17 @@ class NeighborListHook:
         ``None``; when ``None`` the hook fires at
         ``DynamicsStage.BEFORE_COMPUTE`` (see the class description above).
     method : str | None, optional
-        Neighbor operation strategy for an explicit backend family. For the
-        current reference path, ``backend="torch_reference",
-        method="cell_list"`` selects the no-PBC uniform cell-list
-        implementation. The legacy Warp path retains its upstream method
-        handling when ``backend`` is ``None`` or ``"warp"``.
+        Explicit ``nvalchemiops`` neighbor-list method to use.  When ``None``
+        (default), the hook selects an appropriate method from the batch shape
+        and periodic-cell metadata.
     backend : str | None, optional
-        Compute backend request. It is resolved for this operation and its
-        requested features by :func:`nvalchemiops.backend.resolve_backend`;
-        see :func:`nvalchemiops.backend.backend_capabilities` for the
-        authoritative capability table. ``None`` preserves the upstream Warp
-        path. Explicit HIP uses the cell-list executor for full periodic
-        batches and caches candidates at positive skin. Unsupported
-        combinations fail explicitly. ``auto`` does not select HIP.
+        Use "torch_reference" with "dense" (default) or "cell_list".
+        None keeps upstream Warp dispatch.
     """
+
+    # ``_runs_on_stage`` adds ON_ADMISSION to ``stage``; the hook registry
+    # still validates ``stage`` as for a single-stage hook.
+    _extends_stage = True
 
     def __init__(
         self,
@@ -231,16 +200,15 @@ class NeighborListHook:
         backend: str | None = None,
     ) -> None:
         validate_backend_name(backend)
-        if backend in (None, "warp"):
-            _initialize_warp_dependencies()
-        if not math.isfinite(skin) or skin < 0.0:
+        if not math.isfinite(skin) or skin < 0:
             raise ValueError("skin must be non-negative and finite")
-
+        self.backend = backend
+        if backend in (None, "warp") and not _HAS_WARP:
+            raise ModuleNotFoundError("NeighborListHook requires warp-lang", name="warp")
         self.config = config
         self.skin = skin
         self.stage = stage
         self.method = method
-        self.backend = backend
         self._max_neighbors_override = max_neighbors
         self.frequency = 1
         self._neighbor_list_flag = config.format == NeighborListFormat.COO
@@ -248,19 +216,20 @@ class NeighborListHook:
         # Skin-buffer state: populated after the first build.
         self._ref_positions: torch.Tensor | None = None
         self._rebuild_flags: torch.Tensor | None = None
+
         self._ref_cell: torch.Tensor | None = None
         self._ref_pbc: torch.Tensor | None = None
         self._ref_batch_idx: torch.Tensor | None = None
         self._ref_batch_ptr: torch.Tensor | None = None
         self._ref_system_ids: torch.Tensor | None = None
         self._ref_cache_key: tuple[BackendSelection, float, float] | None = None
+        self._max_neighbors = None
 
         # Neighbor Matrix state: populated after the first build.
         self._neighbor_matrix: torch.Tensor | None = None
         self._col_range: torch.Tensor | None = None
         self._num_neighbors: torch.Tensor | None = None
         self._neighbor_matrix_shifts: torch.Tensor | None = None
-        self._max_neighbors: int | None = None
 
         # Shape the staging buffers were allocated for; used to detect when
         # re-allocation is needed (e.g. inflight batching with variable load).
@@ -286,14 +255,23 @@ class NeighborListHook:
     # ------------------------------------------------------------------
     # Main hook entry point
     # ------------------------------------------------------------------
-    @torch.compile(fullgraph=False, mode="max-autotune-no-cudagraphs")
     def __call__(self, ctx: HookContext, stage: Enum) -> None:
         """Recompute the neighbor list if needed and write it to the batch.
 
-        With positive skin, Cartesian displacement beyond ``skin / 2``
-        invalidates the cached list of the affected system. The explicit HIP
-        hook also checks cell, PBC, system IDs and Batch layout.
+        When ``skin > 0``,
+        :func:`~nvalchemiops.torch.neighbors.rebuild_detection.batch_neighbor_list_needs_rebuild`,
+        the list is only rebuilt when at least one atom's raw Cartesian position
+        has moved more than ``skin / 2`` since the previous build.  The reference
+        positions are updated in-place on the GPU whenever a rebuild occurs.
+
+        At ``DynamicsStage.ON_ADMISSION`` the hook drops the caches sized for
+        the previous systems, and builds only if it is registered at that
+        stage.
         """
+        if stage is _admission_stage():
+            self._reset_for_new_membership()
+            if stage is not self.stage:
+                return
         pbc = getattr(ctx.batch, "pbc", None)
         if pbc is not None and not bool(pbc.any()):
             pbc = None
@@ -311,11 +289,47 @@ class NeighborListHook:
             return
 
         self._ref_cache_key = None
+        self._build(ctx)
+
+    @torch.compile(fullgraph=False, mode="max-autotune-no-cudagraphs")
+    def _build(self, ctx: HookContext) -> None:
+        """Rebuild the neighbor list and write it to the batch."""
         self._rebuild(ctx.batch)
 
         # First build: initialise the skin-buffer reference (one-time clone).
         if self.skin > 0.0 and self._ref_positions is None:
             self._init_ref_positions(ctx.batch.positions)
+
+    def _runs_on_stage(self, stage: Enum) -> bool:
+        """Return whether the hook runs at *stage*.
+
+        Parameters
+        ----------
+        stage : Enum
+            The stage being dispatched.
+
+        Returns
+        -------
+        bool
+            ``True`` at :attr:`stage`, where the hook builds, and at
+            ``DynamicsStage.ON_ADMISSION``, where it resets.
+        """
+        return stage == self.stage or stage is _admission_stage()
+
+    def _reset_for_new_membership(self) -> None:
+        """Make the next build re-derive everything sized for the old systems.
+
+        The neighbor width K, the output and staging buffers, the skin
+        reference, and the algorithm kwargs depend on which systems the batch
+        holds, not only on its ``(N, B)`` shape.  Forgetting the allocated
+        shape sends the next build down the shape-change path, which
+        re-allocates all of them and syncs once on the actual max K.
+        """
+        self._alloc_N = None
+        self._alloc_B = None
+        self._ref_cache_key = None
+        self._neighbor_matrix = None
+        self._ref_positions = None
 
     @torch.compiler.disable
     def _rebuild_reference(
@@ -330,7 +344,7 @@ class NeighborListHook:
 
         is_hip = selection.family == "hip"
         system_ids = (
-            getattr(batch, "system_id", None) if is_hip and self.skin > 0.0 else None
+            getattr(batch, "system_id", None) if self.skin > 0.0 else None
         )
         if system_ids is not None:
             system_ids = system_ids.reshape(batch.num_graphs)
@@ -510,7 +524,6 @@ class NeighborListHook:
             actual = int(counts.max().item()) if counts.numel() else 0
             capacity = self._round_reference_k(actual)
             if selection.family == "hip" and self.skin > 0.0:
-                # A later selective HIP rebuild needs a positive staging width.
                 capacity = max(1, capacity)
             if actual > 0 and actual >= capacity:
                 capacity = self._reference_growth_capacity(actual, capacity)
@@ -736,6 +749,8 @@ class NeighborListHook:
                         self._neighbor_matrix_shifts[start:end].copy_(local_shifts)
 
                 with torch.no_grad():
+                    if self._ref_system_ids is not None:
+                        self._ref_system_ids[system].copy_(batch.system_id.reshape(-1)[system])
                     self._ref_positions[start:end].copy_(batch.positions[start:end])
                     if self._ref_cell is not None and cell is not None:
                         self._ref_cell[system].copy_(cell[system])
@@ -744,18 +759,6 @@ class NeighborListHook:
             break
 
         self._shrink_reference_capacity(batch.num_nodes, pbc=pbc)
-
-    @torch.compiler.disable
-    def _reference_needs_rebuild(
-        self,
-        batch: Batch,
-        *,
-        cell: torch.Tensor | None,
-        pbc: torch.Tensor | None,
-    ) -> bool:
-        """Return whether any cached reference system is stale."""
-        flags = self._reference_rebuild_flags(batch, cell=cell, pbc=pbc)
-        return flags is None or bool(torch.any(flags))
 
     @torch.no_grad()
     def _reference_rebuild_flags(
@@ -803,6 +806,7 @@ class NeighborListHook:
             rebuild_flags |= self._ref_system_ids != system_ids
         return rebuild_flags
 
+
     @torch.compiler.disable
     def _init_ref_positions(self, positions: torch.Tensor) -> None:
         """One-time clone of positions into the skin-buffer reference.
@@ -829,20 +833,14 @@ class NeighborListHook:
         cell = getattr(batch, "cell", None)  # (B, 3, 3) float or None
 
         # ------------------------------------------------------------------
-        # Allocate (or reallocate) the output tensors when shape changes.
-        # Reallocation also resets the skin-buffer state so that the first
-        # subsequent step forces a full rebuild and re-initialises
-        # _ref_positions for the new atom count.
-        # ------------------------------------------------------------------
-        if self._neighbor_matrix is None or self._neighbor_matrix.shape[0] != N:
-            self._alloc_output_tensors(N, batch, pbc)
-
-        # ------------------------------------------------------------------
-        # (Re)allocate staging buffers and algorithm kwargs on shape change.
+        # (Re)allocate the output tensors, staging buffers and algorithm
+        # kwargs when the shape changes or new systems were admitted (see
+        # _reset_for_new_membership).  Reallocation re-estimates K and resets
+        # the skin-buffer state, so the first subsequent build is a full
+        # rebuild that re-derives K for the systems now in the batch.
         # ------------------------------------------------------------------
         if self._alloc_N != N or self._alloc_B != B:
-            # Composition changed — check K before staging realloc.
-            self._check_and_resize_k(N, batch.device, pbc)
+            self._alloc_output_tensors(N, batch, pbc)
             self._alloc_staging_buffers(
                 N,
                 B,
@@ -898,10 +896,10 @@ class NeighborListHook:
         )
 
         # ------------------------------------------------------------------
-        # Adaptive K: first-build check (runs once, then never again).
+        # Adaptive K: first-build check (runs once per reallocation).
         # This is the only per-step adaptive K code.  After the first
-        # build, all checks are gated on structural events (N/B change)
-        # inside _alloc_output_tensors / _alloc_staging_buffers.
+        # build, all checks are gated on structural events (N/B change or
+        # admission) that reallocate in _alloc_output_tensors.
         # ------------------------------------------------------------------
         if self._first_build:
             self._first_build = False
@@ -964,7 +962,7 @@ class NeighborListHook:
         Marked ``@torch.compiler.disable`` because it calls
         ``estimate_max_neighbors`` (CPU work), allocates tensors with
         dynamic shapes, and mutates Python attributes — all graph breaks.
-        Called only when the atom count changes.
+        Called only when the batch shape changes or new systems are admitted.
         """
         device = batch.device
         max_nbrs = self._max_neighbors_override
@@ -990,7 +988,9 @@ class NeighborListHook:
             self._neighbor_matrix_shifts = torch.zeros(
                 N, max_nbrs, 3, dtype=torch.int32, device=device
             )
-        # Reset skin-buffer state so __call__ re-initialises _ref_positions.
+        else:
+            self._neighbor_matrix_shifts = None
+        # Reset skin-buffer state so _build re-initialises _ref_positions.
         self._ref_positions = None
         self._rebuild_flags = None
         # Reset adaptive K state so first build triggers a sync check.
@@ -1006,9 +1006,10 @@ class NeighborListHook:
     ) -> bool:
         """Sync on actual max K and grow/shrink the neighbor matrix if needed.
 
-        Called on structural events (first build, N/B change, cell volume
-        change).  The sync cost is acceptable because these events are
-        infrequent and the calling code path is already off the compile graph.
+        Called after the first build following a structural event (N/B
+        change or admission).  The sync cost is acceptable because these
+        events are infrequent and the calling code path is already off the
+        compile graph.
 
         Returns ``True`` if K was grown (caller must re-run the kernel).
         Shrinking trims the existing buffers in-place — no re-run needed.
@@ -1115,13 +1116,16 @@ class NeighborListHook:
         pbc: torch.Tensor | None,
     ) -> None:
         """Refresh staging buffers from the current batch."""
-        self._buf_positions.copy_(positions)
-        self._buf_batch_ptr.copy_(batch_ptr)
-        self._buf_batch_idx.copy_(batch_idx)
-        if self._buf_cell is not None and cell is not None:
-            self._buf_cell.copy_(cell)
-        if self._buf_pbc is not None and pbc is not None:
-            self._buf_pbc.copy_(pbc)
+        # Neighbor topology is discrete, so staging buffers should not retain
+        # autograd history from gradient-enabled model inputs.
+        with torch.no_grad():
+            self._buf_positions.copy_(positions)
+            self._buf_batch_ptr.copy_(batch_ptr)
+            self._buf_batch_idx.copy_(batch_idx)
+            if self._buf_cell is not None and cell is not None:
+                self._buf_cell.copy_(cell)
+            if self._buf_pbc is not None and pbc is not None:
+                self._buf_pbc.copy_(pbc)
 
     # ------------------------------------------------------------------
     # Algorithm-specific pre-allocation
@@ -1157,6 +1161,7 @@ class NeighborListHook:
         if base_method.endswith("cluster_tile"):
             if (
                 allocate_batch_cluster_tile_list is None
+                or estimate_batch_cluster_tile_segments is None
                 or estimate_batch_max_tiles_per_group is None
                 or cell is None
             ):
@@ -1191,8 +1196,14 @@ class NeighborListHook:
                 dtype=dtype,
                 max_tiles_per_group=max_tiles_per_group,
             )
+            _, tile_offsets, _, _ = estimate_batch_cluster_tile_segments(
+                batch_ptr, 0, max_tiles_per_group=max_tiles_per_group
+            )
+            tile_counts = torch.zeros(B, dtype=torch.int32, device=device)
             self._buf_nl_kwargs = {
                 "max_tiles_per_group": max_tiles_per_group,
+                "tile_offsets": tile_offsets,
+                "tile_counts": tile_counts,
                 "sorted_atom_index": sorted_atom_index,
                 "sort_inv": sort_inv,
                 "sorted_pos_x": sorted_pos_x,
@@ -1233,8 +1244,14 @@ class NeighborListHook:
                 alloc_cell = torch.diag_embed(cell_lengths)
                 alloc_pbc = torch.zeros(B, 3, dtype=torch.bool, device=device)
 
+            # Use the same per-system cell cap as the method selector, which
+            # assumes the single-system cap for B == 1.
+            max_nbins = DEFAULT_SINGLE_MAX_NBINS if B == 1 else DEFAULT_BATCH_MAX_NBINS
             max_total_cells, neighbor_search_radius = estimate_batch_cell_list_sizes(
-                alloc_cell, alloc_pbc, self.config.cutoff + self.skin
+                alloc_cell,
+                alloc_pbc,
+                self.config.cutoff + self.skin,
+                max_nbins=max_nbins,
             )
             (
                 cells_per_dimension,
@@ -1307,6 +1324,8 @@ class NeighborListHook:
         """Return the dispatcher base method for a fine-grained strategy name."""
         if method is None:
             return "naive"
+        from nvalchemiops.neighbors.base_dispatch import neighbor_list_strategy_run_args
+
         try:
             return neighbor_list_strategy_run_args(method)[0]
         except ValueError:

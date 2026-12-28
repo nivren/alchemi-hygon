@@ -62,6 +62,14 @@ Deterministic thermostat for NVT ensemble using Nosé-Hoover chains with Yoshida
 .. autofunction:: nvalchemiops.dynamics.integrators.nose_hoover.nhc_compute_masses
 .. autofunction:: nvalchemiops.dynamics.integrators.nose_hoover.nhc_compute_chain_energy
 
+CSVR (Stochastic Velocity Rescaling)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Bussi-Donadio-Parrinello stochastic velocity rescaling thermostat for NVT ensemble.
+
+.. autofunction:: nvalchemiops.dynamics.integrators.csvr.csvr_thermostat
+.. autofunction:: nvalchemiops.dynamics.integrators.csvr.csvr_thermostat_out
+
 Velocity Rescaling
 ~~~~~~~~~~~~~~~~~~
 
@@ -120,13 +128,69 @@ Fast Inertial Relaxation Engine for geometry optimization.
 .. autofunction:: nvalchemiops.dynamics.optimizers.fire.fire_step
 .. autofunction:: nvalchemiops.dynamics.optimizers.fire.fire_update
 
+L-BFGS
+~~~~~~
+
+Limited-memory quasi-Newton optimizer with a ``maxstep`` trust region. Each
+:func:`~nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_step` call consumes
+exactly one force evaluation: it updates the curvature history, restarts if
+the direction stops descending, and takes one bounded step. A whole batch
+relaxes in one stream of kernel launches.
+
+Like FIRE2, it owns no tolerance and has no terminal status -- testing
+convergence and ending the loop are the caller's. It reads no energy either,
+so a model whose forces are not the gradient of its energy relaxes just as
+well.
+
+The public surface is the two states, the preparation helpers, one step per
+call, and the variable-cell setup below.
+
+The module documentation states the full calling convention, the dtype and
+shape contract, and the variable-cell contract:
+
+.. automodule:: nvalchemiops.dynamics.optimizers.lbfgs
+    :no-members:
+    :no-inherited-members:
+
+.. autoclass:: nvalchemiops.dynamics.optimizers.lbfgs.LBFGSState
+   :members:
+.. autofunction:: nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_prepare_state
+.. autofunction:: nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_step
+
+.. note::
+   :func:`~nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_prepare_state`
+   allocates, initializes and validates the whole state in one call; calling
+   it again is how you reset. The arrays remain yours -- :class:`LBFGSState`
+   is a plain dataclass, so you can build one from buffers you already own and
+   check it with :meth:`LBFGSState.validate`.
+
+Variable-cell relaxation maps positions and cell into a single packed
+coordinate vector, so the two-loop recursion couples them automatically.
+:func:`~nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_prepare_cell_state`
+derives the packed topology (``ext_atom_ptr`` and ``ext_batch_idx``) from the
+ordinary ``atom_ptr`` and the aligned cells; ragged batches work the same way
+uniform ones do.
+
+.. autoclass:: nvalchemiops.dynamics.optimizers.lbfgs.LBFGSCellState
+   :members:
+.. autofunction:: nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_prepare_cell_state
+.. autofunction:: nvalchemiops.dynamics.optimizers.lbfgs.lbfgs_step_coord_cell
+
 FIRE2
 ~~~~~
 
 Improved FIRE optimizer with adaptive damping and velocity mixing.
 
+.. automodule:: nvalchemiops.dynamics.optimizers.fire2
+    :no-members:
+    :no-inherited-members:
+
 .. autofunction:: nvalchemiops.dynamics.optimizers.fire2.fire2_step
 .. autofunction:: nvalchemiops.dynamics.optimizers.fire2.fire2_update
+
+
+
+
 
 Thermostat Utilities
 --------------------
