@@ -219,11 +219,17 @@ def main():
                             arg.clone() if isinstance(arg, torch.Tensor) else arg
                             for arg in inputs
                         )
+                        # Keep the shared case generator pristine. Compaction mutates
+                        # the source pointer needed by the following edge-shift case.
+                        actual_inputs = tuple(
+                            arg.clone() if isinstance(arg, torch.Tensor) else arg
+                            for arg in inputs
+                        )
                         with storage_backend("torch_reference"):
                             expected = storage_kernel(name)(*expected_inputs)
-                        actual = fn(*inputs)
+                        actual = fn(*actual_inputs)
                         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                        torch.testing.assert_close(inputs, expected_inputs, rtol=0, atol=0)
+                        torch.testing.assert_close(actual_inputs, expected_inputs, rtol=0, atol=0)
                         result["measurements"].append(
                             {"case": label, "op": name, "target_percent": holes, "exact": True}
                         )
