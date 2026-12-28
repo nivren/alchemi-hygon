@@ -35,7 +35,7 @@
   },
   "candidate_storage": {
     "id": "S32-STORAGE-001",
-    "scenario": "Explicit scoped backend dispatch for Batch and level storage",
+    "scenario": "Hygon default and explicit scoped Batch storage",
     "upstream": {
       "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
       "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
@@ -57,12 +57,42 @@
     "tests": "packages/framework/test/compatibility/test_storage_dispatch.py",
     "verification": {
       "dcu_status": "partial",
-      "scope": "S8.1 single HCU explicit Torch dispatch, segment expansion, grouped put and defrag",
-      "evidence": "reports/s8-1-storage.md",
-      "prior_evidence": "reports/upstream-s32-2026-12.md"
+      "scope": "Hygon Torch CPU and one gfx936, unscoped and explicit Torch storage, refill and relaxation",
+      "evidence": "reports/s8-m1.md",
+      "prior_evidence": "reports/s8-1-storage.md"
     },
-    "limitations": "Explicit storage only. No HIP or Triton executor admission.",
-    "release_stage": "S8.1",
+    "limitations": "Warp requires upstream runtime. HIP, Triton and auto storage not admitted at M1.",
+    "release_stage": "S8 M1",
+    "class": "B"
+  },
+  "candidate_s87": {
+    "id": "S87-COMPAT-001",
+    "scenario": "Independent kinetic dispatch and trajectory neighbor regeneration",
+    "upstream": {
+      "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+      "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+    },
+    "symbols": [
+      "EnergyDriftMonitorHook.compute_backend",
+      "HostMemory.read",
+      "compute_neighbors"
+    ],
+    "contract": "reports/s8-m1.md",
+    "dependencies": "Paired Hygon packages, explicit neighbor method and geometry",
+    "backend": "Torch reference",
+    "gradient": "forward",
+    "status": "implemented",
+    "tests": [
+      "test_dynamics_selection.py",
+      "test_neighbor_dispatch.py"
+    ],
+    "verification": {
+      "dcu_status": "partial",
+      "scope": "CPU kinetic inheritance and saved PBC order; neighboring HIP hook selections separately",
+      "evidence": "reports/s8-m1.md"
+    },
+    "limitations": "Cached edges omitted by upstream. Restore IDs and rebuild. Auto requests fail until per-operation admission and ambiguity tests.",
+    "release_stage": "S8.7",
     "class": "B"
   },
   "candidate_neighbors": {
