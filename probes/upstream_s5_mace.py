@@ -4,6 +4,7 @@
 
 import argparse
 from contextlib import nullcontext
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -21,6 +22,23 @@ from nvalchemi.dynamics.hooks.cell_align import AlignCellHook
 from nvalchemi.hooks import NeighborListHook
 from nvalchemi.models.mace import MACEWrapper
 from mace_mpa0_cpu_baseline import CHECKPOINT_SHA256, SAMPLES
+
+
+# Optional process-wide observation only. Never alter collection thresholds.
+_gc_intervals = []
+
+
+def record_gc(phase, info):
+    if phase == "start":
+        _gc_intervals.append([time.perf_counter(), None])
+    elif _gc_intervals:
+        _gc_intervals[-1][1] = time.perf_counter()
+
+
+def gc_ms(start, end):
+    return 1000 * sum(
+        b - a for a, b in _gc_intervals if b is not None and start <= a <= b <= end
+    )
 
 
 def stamp():
@@ -85,11 +103,15 @@ def run_once(model, systems, cls, audit):
             frames.append(row)
     end = stamp()
     assert dyn.step_count == 3
-    return dict(
+    timing = dict(
         task_ms=1000 * (end - start),
         updates_ms=1000 * (end - primed),
         peak_mib=torch.cuda.max_memory_allocated() / 2**20,
-    ), frames
+    )
+    if record_gc in gc.callbacks:
+        timing["prime_gc_ms"] = gc_ms(start, primed)
+        timing["updates_gc_ms"] = gc_ms(primed, end)
+    return timing, frames
 
 
 def main(args):
@@ -104,7 +126,12 @@ def main(args):
     torch.manual_seed(42)
     digest = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
     assert digest == CHECKPOINT_SHA256
-    files = [args.data_root / name for name in SAMPLES]
+    names = args.manifest.read_text().splitlines() if args.manifest else SAMPLES
+    if not names or len(set(names)) != len(names) or any(
+        Path(n).name != n or not n.endswith(".cif") for n in names
+    ):
+        raise ValueError("expected unique CIF filenames, one per line")
+    files = [args.data_root / name for name in names]
     metadata = dict(
         model=digest,
         inputs=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
@@ -130,7 +157,10 @@ def main(args):
         compile_model=False,
     )
     model.eval().requires_grad_(False)
-    results["load_ms"] = 1000 * (stamp() - start)
+    loaded = stamp()
+    results["load_ms"] = 1000 * (loaded - start)
+    if args.trace_gc:
+        results["load_gc_ms"] = gc_ms(start, loaded)
     for cls in (FIREVariableCell, FIRE2VariableCell, NVTNoseHoover):
         name = cls.__name__
         outputs = {"energy", "forces"}
@@ -182,7 +212,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("root", "data-root", "checkpoint", "output", "compare"):
         parser.add_argument("--" + flag, type=Path, required=flag != "compare")
+    parser.add_argument("--manifest", type=Path, help="ordered list of CIF filenames")
+    parser.add_argument("--trace-gc", action="store_true", help="time Python GC pauses")
     args = parser.parse_args()
+    if args.trace_gc:
+        gc.callbacks.append(record_gc)
     # The 9ee1a1a data API predates scoped storage selection.
     with (
         data.storage_backend("torch_reference")
