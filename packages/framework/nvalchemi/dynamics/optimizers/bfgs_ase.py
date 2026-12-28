@@ -79,6 +79,7 @@ class ASECompatibleBFGS(BaseDynamics):
         use refill_check explicitly. Inter-rank stages are unsupported.
     """
 
+    _requires_inference_geometry = True
     __needs_keys__ = {"forces"}
     __provides_keys__ = {"positions"}
 

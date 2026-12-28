@@ -5344,12 +5344,18 @@ class FusedStage(BaseDynamics):
         step_fn = (
             self._compiled_step if self._compiled_step is not None else self._step_impl
         )
-        autograd_inputs = self._autograd_input_tensors(batch)
+        # Inference-only optimizers validate and mutate the geometry outside
+        # compute(). Keep the model's normal compute-local autograd scope for
+        # these workflows instead of marking coordinates for the whole step.
+        compute_only = any(
+            getattr(dynamics, "_requires_inference_geometry", False)
+            for _, dynamics in self.sub_stages
+        )
         with (
-            # TODO ideally we unify the API for both fused and single stage dynamics
-            # so that the `_defer_autograd_input_cleanup` is not needed as a shim
-            self._defer_autograd_input_cleanup(),
-            requires_grad_ctx(*autograd_inputs),
+            nullcontext() if compute_only else self._defer_autograd_input_cleanup(),
+            nullcontext()
+            if compute_only
+            else requires_grad_ctx(*self._autograd_input_tensors(batch)),
             self._stream_scope(batch.device),
         ):
             batch, newly_graduated = step_fn(batch)
