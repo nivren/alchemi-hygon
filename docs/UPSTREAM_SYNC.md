@@ -1,9 +1,6 @@
 # 稳定移植基线与上游跟踪流程
 
-> 在 sync/upstream-2026-12 上，UPSTREAM_LOCK.yaml 只锁定候选源码。稳定版本的锁位于
-> [history/UPSTREAM_LOCK-9ee1a1a.yaml](history/UPSTREAM_LOCK-9ee1a1a.yaml)。
-> 重现旧锁到 12 月候选的差异请使用 9ee1a1a 工作树或显式传入旧锁和冻结本地提交。
-> [S2 结果](../reports/upstream-s2-2026-12.md)未变更 develop 的支持范围。
+> `75a0aa1` 已将 12 月同步分支合入本地 develop。[当前锁](UPSTREAM_LOCK.yaml)对应 Framework 0.4.0 和 Ops 0.6.0。[旧锁](history/UPSTREAM_LOCK-9ee1a1a.yaml)保留用于复现从 `9ee1a1a` 开始的差异。支持范围见 [S7 报告](../reports/upstream-s7-2026-12.md)。
 
 启动日期：2026-10-09。A–D 是当时已完成的分阶段工作；每阶段完成后先总结结果，
 提出下一阶段具体目标，等待用户确认再启动。此文件规定长期流程；当前执行状态见

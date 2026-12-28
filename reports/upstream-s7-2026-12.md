@@ -1,4 +1,4 @@
-# S7 DCU 候选验证
+# S7 DCU 验证与集成
 
 ## S7.1 独立安装
 
@@ -45,4 +45,14 @@ for stream in (torch.cuda.default_stream(), torch.cuda.Stream()):
 - 按约定跳过 S7.3（上游已弃用 `FIREVariableCell` / FIRE 旧路径，不再单独优化 FIRE GC 长尾），保留现有 FIRE 与 `FIRE2` 回归门。
 - 在临时 detached 工作树从 `9ee1a1a` 对候选分支执行 `git merge --no-ff --signoff`，合并后树哈希与候选树完全一致；随后执行 `git revert -s -m 1 HEAD`，回退后树哈希恢复为原稳定基线 `5fccc8a38bfcfd10465f28ab96340dce9417f606`，临时工作树已清理，未移动 `develop` 引用。
 - 本次 64 晶体配对均以 10 步上限退出，仅验证短轨迹补位、显式 `hip_caller_stream()` 下的默认分配器可用性与数值一致，不代表完整物理收敛、BFGS/多阶段重启、FastEq、长作业、多卡或第三方库自建流场景。
-- `hip_caller_stream()` 为显式上下文策略，不改变未选择该策略或 CPU/NVIDIA 路径，不放行 `auto`。稳定基线仍保持 `develop`（`9ee1a1a`），候选分支已完成合并前准备，等待用户明确确认后再执行正式合入。
+- `hip_caller_stream()` 为显式上下文策略，不改变未选择该策略或 CPU/NVIDIA 路径，不放行 `auto`。演练后已在本地以 `75a0aa1` 合入 `develop`，第一父提交 `9ee1a1a` 为旧版回退点。
+
+## 合入后复核
+
+以本地合并点 `75a0aa1` 为起点。旧环境归档内的激活脚本和命令仍引用主目录 .venv，已改用独立的 `artifacts/legacy-9ee1a1a` 工作树。按旧锁重新离线安装 77 个包并通过 uv pip check。原备份未改动。
+
+- Bash、Zsh 各执行 `scripts/check_hygon_switch.sh`，退出 0。两次往返均核对 Python、Torch、源码目录、hipcc、ROCM_HOME 和头文件及链接库路径。冻结结果排除本地项目包，去除注释并排序后与项目及旧版锁文件逐行相同。
+- 从 legacy 环境启动 `HIP_VISIBLE_DEVICES=4 bash scripts/check_hcu_reference_smoke.sh`，入口切回项目环境，BW1000 六个参考探针全部通过。
+- 11 项 CPU 反例通过，覆盖模型或配置不匹配、活动数异常、重复入场、漏步和错序等情况。
+- 按[配对步骤](../docs/S7_DCU.md)在 BW1000 单卡复跑，日志与输入摘要在主工作树 `artifacts/upstream-sync-2026-12/s7/close-{control,paired}` 及同名日志。两组退出 0，64 个晶体共 573 个原子。模型 SHA256、输入哈希、后端和约定配置一致。逐步比较 80 个来源 ID 列表及活动数，8 批结构均在第 10 步退出，7 次补位无遗漏或重复。新增的 ID 读取会同步至主机，本轮只验证正确性。
+- 本次最大绝对差为能量 4.27e-14 eV 以内、最大力 1.10e-14 eV/Å 以内、最大绝对应力 6.62e-16 eV/Å³ 以内、MIC 位移 2.67e-15 Å 以内，体积差为零。与前次独立测量分开记录，不代表收敛或多卡验收。

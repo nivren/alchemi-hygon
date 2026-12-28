@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_lock": "docs/history/UPSTREAM_LOCK-9ee1a1a.yaml",
-  "evidence_scope": "Historical DCU baseline 9ee1a1a only. No feature verification carries over to the S2 import.",
+  "evidence_scope": "The features list uses the historical 9ee1a1a lock. The candidate sections cover the December imports integrated locally at 75a0aa1. No historical verification carries over automatically.",
   "candidate_lock": "docs/UPSTREAM_LOCK.yaml",
   "candidate_review": "reports/upstream-s2-2026-12.md",
   "candidate_imports": {
@@ -479,6 +479,7 @@
       "status": "implemented",
       "tests": [
         "scripts/check_dcu_install.py",
+        "scripts/check_hygon_switch.sh",
         "probes/reference_smoke.py"
       ],
       "verification": {
@@ -487,7 +488,7 @@
         "evidence": "reports/upstream-s7-2026-12.md"
       },
       "limitations": "Hygon Torch environment only; does not cover new host bootstrap, NVIDIA install, JAX, full training, or multi-GPU.",
-      "release_stage": "S7 candidate",
+      "release_stage": "S7 local develop",
       "class": "B"
     },
     {
@@ -508,15 +509,16 @@
       "status": "implemented",
       "tests": [
         "packages/framework/test/compatibility/test_hip_caller_stream.py",
-        "probes/upstream_s7_relaxation.py"
+        "probes/upstream_s7_relaxation.py",
+        "probes/test_upstream_s7_relaxation.py"
       ],
       "verification": {
         "dcu_status": "partial",
-        "scope": "41 CPU compatibility tests, 9 downstream pipeline tests, and 64-crystal BW1000 paired FIRE2 10-step run with expandable_segments=true",
+        "scope": "41 CPU compatibility tests, 9 downstream pipeline tests, and 64-crystal BW1000 paired FIRE2 10-step run with expandable_segments=true and 80 matched source-ID snapshots",
         "evidence": "reports/upstream-s7-2026-12.md"
       },
       "limitations": "Opt-in only; does not protect streams created by third-party libraries; 64-crystal run capped at 10 steps (max_steps), not full convergence or multi-GPU.",
-      "release_stage": "S7 candidate",
+      "release_stage": "S7 local develop",
       "class": "B"
     }
   ],

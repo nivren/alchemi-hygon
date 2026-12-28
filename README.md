@@ -1,12 +1,8 @@
 # alchemi-hygon
 
-> **本地 `develop` 基线已升级至 Framework 0.4.0 / Ops 0.6.0**　已完成独立 `+dcu` wheel 离线安装、`hip_caller_stream()` 64 晶体单卡配对验证及默认 `.venv`（DTK 26.10 / Torch 2.13）切换（[验收文档](docs/S7_DCU.md)、[S7 验证报告](reports/upstream-s7-2026-12.md)）；旧 DTK 26.04 环境保留备份在 `.venv.bak-dtk2604`。
-
-> **S6 集成评审**　[32 个晶体的单卡对照和回退演练](reports/upstream-s6-2026-12.md)已完成。应用默认分配器配置仍会失败，暂缓切换共享环境。
-
-> **S5 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成 [CPU 和 BW1000 应用回归](reports/upstream-s5-2026-12.md)。
-> [公开示例](examples/README.md)使用候选包。下文的旧环境与性能记录仅适用于历史版本。
-> [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
+> 本地 `develop` 已于 `75a0aa1` 合入 Framework 0.4.0 / Ops 0.6.0。当前环境为 DTK 26.10 和海光 Torch 2.13。使用应用默认可扩展分配器时，请按 [S7 验收文档](docs/S7_DCU.md)显式选择 `hip_caller_stream()`。
+>
+> [环境安装及旧版回退](docs/DEVELOPMENT_ENVIRONMENT.md) · [S7 验证报告](reports/upstream-s7-2026-12.md) · [公开示例](examples/README.md) · [导入核验与补丁清单](reports/upstream-s2-2026-12.md)
 
 海光 DCU 原子模拟框架开发项目，基于 NVIDIA nvalchemi-toolkit 和
 nvalchemi-toolkit-ops 的锁定源码，保留 framework / ops 两个包与上游公共接口，

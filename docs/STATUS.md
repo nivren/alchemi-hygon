@@ -1,8 +1,12 @@
 # 当前开发状态
 
+## 2026-12-28 · S7 复核与收口
+
+旧版 `9ee1a1a` 现由独立工作树与重新创建的环境运行，原备份仅归档。Bash、Zsh 均通过 project → legacy → project 切换和两套冻结清单核对。BW1000 复跑 64 晶体配对，80 步来源 ID 和活动数一致，每个结构仅入场一次，全部在 10 步上限退出。范围和误差见[复核记录](../reports/upstream-s7-2026-12.md)。按约定跳过 S7.3。
+
 ## 2026-12-28 · S7.1–S7.2 收口与本地 `develop` 基线切换
 
-Framework `0.4.0` 与 Ops `0.6.0` 适配分支 `sync/upstream-2026-12` 已完成独立 `+dcu` wheel 构建（Ops `0.6.0+dcu`、Framework `0.4.0+dcu`）及 Torch 2.13 / DTK 26.10 离线 80 包解析，CPU 与 BW1000 单卡各 6 项参考探针通过。定位 `expandable_segments:True` 下跨流分配触发 `hipErrorOutOfMemory` 的根因，新增显式 `nvalchemi.dynamics.hip_caller_stream()` 上下文策略。在独立安装的 `+dcu` 环境完成 64 个含 Li 晶体（573 原子、FP64 e3nn、HIP 邻居、变胞 FIRE2 10 步）配对验证：应用默认 `expandable_segments=true` 配合 `hip_caller_stream()` 退出 0，相对关闭可扩展段对照的能耗/力/应力/MIC 最大差均在 `3e-14` / `2.31e-15 Å` 以内，`peak_reserved` 由 `3432.00 MiB` 降至 `2504.00 MiB`。按约定跳过 S7.3 并合入本地 `develop`，项目默认 `.venv` 与 `scripts/activate_hygon_env.sh project` 同步切换至 DTK 26.10 / Torch 2.13（旧环境备份为 `.venv.bak-dtk2604`），未自动推送远端。未覆盖完整长步收敛、多卡或放行 `auto`，详见[验收文档](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
+Framework `0.4.0` 与 Ops `0.6.0` 适配分支 `sync/upstream-2026-12` 已完成独立 `+dcu` wheel 构建（Ops `0.6.0+dcu`、Framework `0.4.0+dcu`）及 Torch 2.13 / DTK 26.10 离线 80 包解析，CPU 与 BW1000 单卡各 6 项参考探针通过。复现 `expandable_segments:True` 下跨流分配触发 `hipErrorOutOfMemory` 的条件，新增显式 `nvalchemi.dynamics.hip_caller_stream()` 上下文策略。在独立安装的 `+dcu` 环境完成 64 个含 Li 晶体（573 原子、FP64 e3nn、HIP 邻居、变胞 FIRE2 10 步）配对验证：应用默认 `expandable_segments=true` 配合 `hip_caller_stream()` 退出 0，相对关闭可扩展段对照的能量/力/应力/MIC 最大差均在 `3e-14` / `2.31e-15 Å` 以内，`peak_reserved` 由 `3432.00 MiB` 降至 `2504.00 MiB`。按约定跳过 S7.3 并合入本地 `develop`，项目默认 `.venv` 与 `scripts/activate_hygon_env.sh project` 同步切换至 DTK 26.10 / Torch 2.13（旧环境备份为 `.venv.bak-dtk2604`），未自动推送远端。未覆盖完整长步收敛、多卡或放行 `auto`，详见[验收文档](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
 
 ## 2026-12-28 · S6 候选集成评审
 
