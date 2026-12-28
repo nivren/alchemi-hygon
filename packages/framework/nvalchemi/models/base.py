@@ -1125,6 +1125,7 @@ class BaseModelMixin(abc.ABC):
         neighbor_list_method: str | None = None,
         *,
         backend: str | None = None,
+        neighbor_backend: str | None = None,
     ) -> list:
         """Return a list of :class:`~nvalchemi.hooks.NeighborListHook` instances
         for this model's neighbor configuration.
@@ -1141,7 +1142,9 @@ class BaseModelMixin(abc.ABC):
             Explicit ``nvalchemiops`` neighbor-list method to use.  When
             ``None`` (default), the hook selects an appropriate method.
         backend : str | None, optional
-            Forward the explicit neighbor backend to NeighborListHook.
+            Explicit neighbor backend. Defaults to the model's neighbor backend.
+        neighbor_backend : str | None, optional
+            Alias for backend. Supplying conflicting names raises ValueError.
         """
         from nvalchemi.dynamics.base import DynamicsStage  # noqa: PLC0415
         from nvalchemi.hooks import NeighborListHook  # noqa: PLC0415
@@ -1149,6 +1152,10 @@ class BaseModelMixin(abc.ABC):
         nc = self.model_config.neighbor_config
         if nc is None:
             return []
+        if backend is not None and neighbor_backend is not None and backend != neighbor_backend:
+            raise ValueError("backend and neighbor_backend must agree when both are set")
+        if backend is None:
+            backend = neighbor_backend if neighbor_backend is not None else getattr(self, "_neighbor_backend", None)
         return [
             NeighborListHook(
                 nc,

@@ -493,3 +493,154 @@ def neighbor_list(
     if vectors is not None:
         output.append(vectors)
     return tuple(output)
+
+
+def lj_energy_forces(
+    positions: torch.Tensor,
+    neighbor_matrix: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    *,
+    epsilon: float,
+    sigma: float,
+    cutoff: float,
+    half_list: bool = False,
+    fill_value: int | None = None,
+    switch_width: float = 0.0,
+    cell: torch.Tensor | None = None,
+    batch_idx: torch.Tensor | None = None,
+    neighbor_matrix_shifts: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-atom LJ energies and differentiable forces from a matrix.
+
+    When ``cell`` and ``neighbor_matrix_shifts`` are supplied, the active
+    pair displacement follows the framework's periodic convention
+    ``r_ij = r_i - r_j - shift @ cell``.  This reference path intentionally
+    supports only full periodic lists; periodic half-list ownership, switching
+    and virial/stress remain outside this slice.
+    """
+    _validate_positions(positions)
+    for value in (
+        neighbor_matrix,
+        num_neighbors,
+        cell,
+        batch_idx,
+        neighbor_matrix_shifts,
+    ):
+        if value is not None and value.device != positions.device:
+            raise ValueError("all LJ inputs must share the positions device")
+    if batch_idx is not None and batch_idx.dtype not in (torch.int32, torch.int64):
+        raise TypeError("batch_idx must have an integer dtype")
+    if not positions.requires_grad:
+        raise ValueError("positions must require gradients for Torch reference forces")
+    if neighbor_matrix.ndim != 2 or num_neighbors.shape != (positions.shape[0],):
+        raise ValueError("neighbor_matrix and num_neighbors have incompatible shapes")
+    if (
+        neighbor_matrix.shape[0] != positions.shape[0]
+        or num_neighbors.dtype != torch.int32
+    ):
+        raise ValueError(
+            "neighbor_matrix must have N rows and num_neighbors must be int32"
+        )
+    if neighbor_matrix.dtype not in (torch.int32, torch.int64):
+        raise TypeError("neighbor_matrix must have an integer dtype")
+    if torch.any(num_neighbors < 0) or torch.any(
+        num_neighbors > neighbor_matrix.shape[1]
+    ):
+        raise ValueError("num_neighbors must lie within the neighbor matrix capacity")
+    if cutoff <= 0 or epsilon < 0 or sigma <= 0:
+        raise ValueError(
+            "cutoff must be positive, epsilon non-negative, sigma positive"
+        )
+    if switch_width != 0.0:
+        raise NotImplementedError("Torch reference LJ switching is not implemented yet")
+    if half_list and neighbor_matrix_shifts is not None:
+        raise NotImplementedError(
+            "Torch reference periodic LJ currently requires half_list=False"
+        )
+    if fill_value is None:
+        fill_value = positions.shape[0]
+    if fill_value < positions.shape[0]:
+        raise ValueError(
+            "fill_value must be >= num atoms so it cannot collide with an index"
+        )
+
+    cells: torch.Tensor | None = None
+    atom_systems: torch.Tensor | None = None
+    if cell is not None:
+        if cell.ndim == 2:
+            cells = cell.unsqueeze(0)
+        elif cell.ndim == 3:
+            cells = cell
+        else:
+            raise ValueError(
+                f"cell must have shape (3, 3) or (B, 3, 3), got {tuple(cell.shape)}"
+            )
+        if cells.shape[1:] != (3, 3):
+            raise ValueError(
+                f"cell must have shape (3, 3) or (B, 3, 3), got {tuple(cell.shape)}"
+            )
+        if cells.dtype != positions.dtype:
+            raise ValueError("cell and positions must have identical dtype")
+        if not torch.isfinite(cells).all():
+            raise ValueError("cell must contain finite values")
+        try:
+            torch.linalg.inv(cells)
+        except RuntimeError as exc:
+            raise ValueError("periodic cell must be invertible") from exc
+        if batch_idx is None:
+            if cells.shape[0] != 1:
+                raise ValueError(
+                    "batch_idx is required when cell has more than one system"
+                )
+            atom_systems = torch.zeros(
+                positions.shape[0], dtype=torch.long, device=positions.device
+            )
+        else:
+            if batch_idx.shape != (positions.shape[0],):
+                raise ValueError("batch_idx must have shape (N,)")
+            if batch_idx.dtype not in (torch.int32, torch.int64):
+                raise TypeError("batch_idx must have an integer dtype")
+            atom_systems = batch_idx.to(device=positions.device, dtype=torch.long)
+            if torch.any(atom_systems < 0) or torch.any(atom_systems >= cells.shape[0]):
+                raise ValueError("batch_idx contains an invalid system index")
+    elif batch_idx is not None:
+        if batch_idx.shape != (positions.shape[0],):
+            raise ValueError("batch_idx must have shape (N,)")
+
+    if neighbor_matrix_shifts is not None:
+        if neighbor_matrix_shifts.shape != (*neighbor_matrix.shape, 3):
+            raise ValueError("neighbor_matrix_shifts must have shape (N, K, 3)")
+        if neighbor_matrix_shifts.dtype not in (torch.int32, torch.int64):
+            raise TypeError("neighbor_matrix_shifts must have an integer dtype")
+        if cells is None and torch.any(neighbor_matrix_shifts != 0):
+            raise ValueError("cell is required when neighbor_matrix_shifts are nonzero")
+
+    valid = (
+        torch.arange(neighbor_matrix.shape[1], device=positions.device)
+        < num_neighbors[:, None]
+    )
+    center, slot = valid.nonzero(as_tuple=True)
+    neighbor = neighbor_matrix[center, slot].long()
+    if torch.any((neighbor < 0) | (neighbor >= positions.shape[0])):
+        raise ValueError("neighbor_matrix contains an invalid active index")
+    if batch_idx is not None and torch.any(batch_idx[center] != batch_idx[neighbor]):
+        raise ValueError("active neighbor pairs must remain within one system")
+    delta = positions[center] - positions[neighbor]
+    if neighbor_matrix_shifts is not None and cells is not None:
+        shifts = neighbor_matrix_shifts[center, slot].to(positions.dtype)
+        delta = delta - torch.bmm(shifts[:, None], cells[atom_systems[center]]).squeeze(
+            1
+        )
+    distance = torch.linalg.vector_norm(delta, dim=1)
+    if torch.any(distance < 1e-5):
+        raise ValueError("active neighbor distances must be at least 1e-5")
+    active = distance < cutoff
+    sr = sigma / distance[active]
+    half_energy = 2.0 * epsilon * (sr.pow(12) - sr.pow(6))
+    atomic = positions.new_zeros(positions.shape[0]).index_add(
+        0, center[active], half_energy
+    )
+    if half_list:
+        atomic = atomic.index_add(0, neighbor[active], half_energy)
+    (gradient,) = torch.autograd.grad(atomic.sum(), positions, create_graph=True)
+    return atomic, -gradient

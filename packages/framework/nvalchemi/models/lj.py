@@ -65,14 +65,16 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from nvalchemiops.backend import (
+    BackendSelection,
+    validate_backend_name,
+)
+from nvalchemiops.dispatch import dispatch_lj_energy_forces
 from torch import nn
 
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi._typing import ModelOutputs
 from nvalchemi.data import AtomicData, Batch
-from nvalchemi.models._ops.lj import (
-    lj_energy_forces_batch,
-    lj_energy_forces_virial_batch,
-)
 from nvalchemi.models.base import (
     BaseModelMixin,
     ModelConfig,
@@ -81,6 +83,30 @@ from nvalchemi.models.base import (
 )
 
 __all__ = ["LennardJonesModelWrapper"]
+
+
+_WARP_LJ_OPS_READY = False
+lj_energy_forces_batch = None
+lj_energy_forces_virial_batch = None
+
+
+def _initialize_warp_lj_ops() -> None:
+    """Load the legacy Warp LJ custom ops only for the Warp backend."""
+    global _WARP_LJ_OPS_READY
+    global lj_energy_forces_batch, lj_energy_forces_virial_batch
+    if _WARP_LJ_OPS_READY:
+        return
+
+    from nvalchemi.models._ops.lj import (
+        lj_energy_forces_batch as _lj_energy_forces_batch,
+    )
+    from nvalchemi.models._ops.lj import (
+        lj_energy_forces_virial_batch as _lj_energy_forces_virial_batch,
+    )
+
+    lj_energy_forces_batch = _lj_energy_forces_batch
+    lj_energy_forces_virial_batch = _lj_energy_forces_virial_batch
+    _WARP_LJ_OPS_READY = True
 
 
 class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
@@ -101,6 +127,13 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
         Pass ``True`` (default) if the neighbor matrix contains each pair
         once (half list).  Must match the ``half_fill`` argument given to
         :class:`~nvalchemi.hooks.NeighborListHook`.
+    backend : str | None, optional
+        Compute backend request, resolved for the ``lj_energy_forces``
+        operation by :func:`nvalchemiops.backend.resolve_backend`; see
+        :func:`nvalchemiops.backend.backend_capabilities` for the
+        authoritative capability table. ``None`` preserves the Warp custom-op
+        path. The current Torch reference supports full-list PBC with integer
+        image shifts, no switching, and no virial/stress.
 
     Attributes
     ----------
@@ -117,13 +150,23 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
         cutoff: float,
         switch_width: float = 0.0,
         half_list: bool = False,
+        backend: str | None = None,
     ) -> None:
         super().__init__()
+        validate_backend_name(backend)
+        if backend in (None, "warp"):
+            _initialize_warp_lj_ops()
+
         self.epsilon = epsilon
         self.sigma = sigma
         self.cutoff = cutoff
         self.switch_width = switch_width
         self.half_list = half_list
+        self.backend = backend
+        # Exact executor IDs are scoped to LJ, not neighbor construction.
+        self._neighbor_backend = (
+            "torch_reference" if backend == "torch_reference" else None
+        )
         # Instance-level model_config so callers can mutate it.
         # active_outputs defaults to energy + forces; stress is opt-in
         # via model.set_config("active_outputs", {"energy", "forces", "stress"})
@@ -172,6 +215,12 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
         MLIPSpec
             The halo spec plus one :class:`OpAdapter` per LJ kernel.
         """
+        if self.backend not in (None, "warp"):
+            raise NotImplementedError(
+                "Torch reference LennardJonesModelWrapper does not support "
+                "distributed domain decomposition yet"
+            )
+
         import dataclasses
 
         from nvalchemi.distributed.spec import SPEC_LJ_HALO, OpAdapter
@@ -372,6 +421,66 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
     # Forward pass
     # ------------------------------------------------------------------
 
+    @torch.compiler.disable
+    @torch.enable_grad()
+    def _forward_reference(
+        self,
+        data: AtomicData | Batch,
+        inp: dict[str, Any],
+        *,
+        selection: BackendSelection,
+    ) -> ModelOutputs:
+        """Evaluate the restricted Warp-independent LJ reference path."""
+        if self.switch_width != 0.0:
+            raise NotImplementedError(
+                "Torch reference Lennard-Jones does not support switching"
+            )
+        if "stress" in self.model_config.active_outputs:
+            raise NotImplementedError(
+                "Torch reference Lennard-Jones does not provide virial/stress"
+            )
+
+        pbc = getattr(data, "pbc", None)
+        cells = inp.get("cells")
+        neighbor_matrix_shifts = inp.get("neighbor_matrix_shifts")
+        if pbc is not None and bool(pbc.any()):
+            if cells is None or neighbor_matrix_shifts is None:
+                raise ValueError(
+                    "periodic Torch reference Lennard-Jones requires cell and "
+                    "neighbor_matrix_shifts"
+                )
+
+        positions = inp["positions"]
+        if not positions.requires_grad:
+            # The Warp wrapper produces analytic forces without changing the
+            # input gradient state. Keep that default behavior while giving
+            # the reference implementation an explicit autograd leaf.
+            positions = positions.clone().requires_grad_(True)
+
+        atomic_energies, forces = dispatch_lj_energy_forces(
+            positions=positions,
+            neighbor_matrix=inp["neighbor_matrix"],
+            num_neighbors=inp["num_neighbors"].contiguous(),
+            epsilon=self.epsilon,
+            sigma=self.sigma,
+            cutoff=self.cutoff,
+            half_list=self.half_list,
+            switch_width=self.switch_width,
+            cell=cells,
+            batch_idx=inp["batch_idx"],
+            neighbor_matrix_shifts=neighbor_matrix_shifts,
+            backend=self.backend,
+            selection=selection,
+        )
+        batch_idx = inp["batch_idx"].to(torch.long)
+        energies = torch.zeros(
+            inp["num_graphs"], dtype=atomic_energies.dtype, device=positions.device
+        )
+        energies.index_add_(0, batch_idx, atomic_energies)
+        return self.adapt_output(
+            {"energy": energies.unsqueeze(-1), "forces": forces}, data
+        )
+
     def forward(self, data: AtomicData | Batch, **kwargs: Any) -> ModelOutputs:
         """Run the LJ kernel and return a :class:`ModelOutputs` dict.
 
@@ -393,6 +502,22 @@ class LennardJonesModelWrapper(nn.Module, BaseModelMixin):
             ``-W/V`` in energy units.
         """
         inp = self.adapt_input(data, **kwargs)
+
+        pbc = getattr(data, "pbc", None)
+        selection = resolve_compute_backend(
+            self.backend,
+            operation="lj_energy_forces",
+            device=inp["positions"].device,
+            dtype=inp["positions"].dtype,
+            gradient_order=2,
+            features={
+                "periodic" if pbc is not None and bool(pbc.any()) else "no_pbc",
+                "half" if self.half_list else "full",
+                "forces",
+            },
+        )
+        if selection.family != "warp":
+            return self._forward_reference(data, inp, selection=selection)
 
         positions = inp["positions"]  # (N, 3)
         neighbor_matrix = inp["neighbor_matrix"]  # (N, K) int32

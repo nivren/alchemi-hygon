@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from nvalchemiops._backend_types import Implementation
+from .interactions import IMPLEMENTATIONS as INTERACTIONS
 from .legacy import IMPLEMENTATIONS
 from .dynamics import IMPLEMENTATIONS as DYNAMICS
 from .observability import IMPLEMENTATIONS as OBSERVABILITY
@@ -24,6 +25,7 @@ def default_implementations() -> tuple[Implementation, ...]:
     return (
         *IMPLEMENTATIONS,
         *NEIGHBORS,
+        *INTERACTIONS,
         *DYNAMICS,
         *OBSERVABILITY,
         Implementation(

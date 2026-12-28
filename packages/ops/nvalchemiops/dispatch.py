@@ -104,3 +104,61 @@ def dispatch_neighbor_list(
         **kwargs,
     )
     return (result, selection) if return_backend else result
+
+
+def dispatch_lj_energy_forces(
+    positions: torch.Tensor,
+    neighbor_matrix: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    *,
+    epsilon: float,
+    sigma: float,
+    cutoff: float,
+    half_list: bool = False,
+    fill_value: int | None = None,
+    switch_width: float = 0.0,
+    cell: torch.Tensor | None = None,
+    batch_idx: torch.Tensor | None = None,
+    neighbor_matrix_shifts: torch.Tensor | None = None,
+    backend: BackendRequest = "torch_reference",
+    selection: BackendSelection | None = None,
+    return_backend: bool = False,
+) -> Any:
+    """Dispatch LJ energy/force evaluation through the selected executor."""
+    if selection is None:
+        features = {
+            "periodic" if neighbor_matrix_shifts is not None else "no_pbc",
+            "half" if half_list else "full",
+            "forces",
+        }
+        selection = resolve_backend(
+            backend,
+            operation="lj_energy_forces",
+            device=positions.device,
+            dtype=positions.dtype,
+            gradient_order=2,
+            features=features,
+        )
+    elif selection.operation != "lj_energy_forces":
+        raise ValueError(
+            "pre-resolved backend selection must target operation "
+            f"'lj_energy_forces', got {selection.operation!r}"
+        )
+    result = execute_selected(
+        selection,
+        "lj_energy_forces",
+        _legacy_unavailable,
+        positions,
+        neighbor_matrix,
+        num_neighbors,
+        epsilon=epsilon,
+        sigma=sigma,
+        cutoff=cutoff,
+        half_list=half_list,
+        fill_value=fill_value,
+        switch_width=switch_width,
+        cell=cell,
+        batch_idx=batch_idx,
+        neighbor_matrix_shifts=neighbor_matrix_shifts,
+    )
+    return (result, selection) if return_backend else result
