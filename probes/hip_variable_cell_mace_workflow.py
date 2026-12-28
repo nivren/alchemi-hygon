@@ -14,7 +14,7 @@ from ase.io import read
 
 from hip_coo_mace_snapshot import evaluate
 from mace_mpa0_cpu_baseline import CHECKPOINT_SHA256, SAMPLES, compare
-from nvalchemi.data import AtomicData, Batch
+from nvalchemi.data import AtomicData, Batch, storage_backend
 from nvalchemi.dynamics import FIRE2VariableCell, FIREVariableCell, FusedStage
 from nvalchemi.dynamics.base import DynamicsStage
 from nvalchemi.dynamics.hooks.cell_align import AlignCellHook
@@ -58,20 +58,14 @@ def optimizer(cls, model, backend, *, extra_hooks=(), shared_compute=False):
     return cls(model=model, dt=0.02, backend="torch_reference", hooks=hooks, **kwargs), neighbor
 
 
-def prime(dynamics, data):
-    dynamics._ensure_state_initialized(data)
-    dynamics._call_hooks(DynamicsStage.BEFORE_STEP, data)
-    dynamics._call_hooks(DynamicsStage.BEFORE_COMPUTE, data)
-    dynamics.compute(data)
-
-
 def trajectory(cls, model, systems, dtype):
     data = Batch.from_data_list(systems, device="cuda")
     oracle = data.clone()
     dynamics, _ = optimizer(cls, model, "hip")
     reference, _ = optimizer(cls, model, "torch_reference")
-    prime(dynamics, data)
-    prime(reference, oracle)
+    dynamics._prime_forces(data, None)
+    reference._prime_forces(oracle, None)
+    dynamics._forces_primed = reference._forces_primed = True
     initial_r, initial_h = data.positions.clone(), data.cell.clone()
     checks = [audit(model, data, dtype)]
     maxima = {}
@@ -120,12 +114,34 @@ def refill(cls, model, systems, dtype):
     counts, checks, ptrs = {}, [], []
     budgets = {0: 1, 1: 3, 2: 2}
 
+    class Refreshed:
+        stage = DynamicsStage.AFTER_COMPUTE
+        frequency = 1
+
+        def __call__(self, ctx, stage):
+            # Every live graph, including a pending arrival, now has fresh edges.
+            checks.append(audit(model, ctx.batch, dtype))
+
+    updating = set()
+
     class Priming:
         stage = DynamicsStage.BEFORE_PRE_UPDATE
         frequency = 1
 
         def __call__(self, ctx, stage):
-            checks.append(audit(model, ctx.batch, dtype))
+            data = ctx.batch
+            mask = ctx.active_graph_mask.flatten()
+            updating.clear()
+            updating.update(data.source_index.flatten()[mask].tolist())
+            # An arrival skips this kick. Validate all forces actually consumed.
+            if mask.any():
+                expected, _, _ = evaluate(model, data, backend="torch_reference")
+                actual = {k: getattr(data, k).reshape_as(v) for k, v in expected.items()}
+                for key in actual:
+                    select = mask[data.batch_idx.long()] if key == "forces" else mask
+                    actual[key] = actual[key][select]
+                    expected[key] = expected[key][select]
+                compare(actual, expected, dtype)
             ptrs.append(ctx.batch.batch_ptr.cpu().tolist())
 
     class Budget:
@@ -134,11 +150,13 @@ def refill(cls, model, systems, dtype):
 
         def __call__(self, ctx, stage):
             for row, source in enumerate(ctx.batch.source_index.flatten().cpu().tolist()):
+                if source not in updating:
+                    continue
                 counts[source] = counts.get(source, 0) + 1
                 if counts[source] >= budgets[source]:
                     ctx.batch.status[row] = 2
 
-    dynamics, neighbor = optimizer(cls, model, "hip", extra_hooks=[Priming(), Budget()], shared_compute=True)
+    dynamics, neighbor = optimizer(cls, model, "hip", extra_hooks=[Priming(), Refreshed(), Budget()], shared_compute=True)
     # FusedStage owns the shared forward pass and its BEFORE_COMPUTE hook.
     sink = HostMemory(capacity=3)
     sampler = SizeAwareSampler(Dataset(systems), max_atoms=14, max_batch_size=2)
@@ -154,7 +172,7 @@ def refill(cls, model, systems, dtype):
     assert sorted(stored.source_index.flatten().tolist()) == [0, 1, 2]
     assert sorted(stored.system_id.flatten().tolist()) == [0, 1, 2]
     assert stored.status.flatten().tolist() == [2, 2, 2]
-    assert stage.step_count == dynamics.step_count == 3
+    assert stage.step_count == dynamics.step_count == 4, (counts, ptrs, stage.step_count)
     assert [0, 4, 14] in ptrs and [0, 10, 14] in ptrs
     print(f"passed budget refill {cls.__name__} {dtype}", flush=True)
     return {"optimizer": cls.__name__, "dtype": str(dtype), "steps": stage.step_count,
@@ -162,6 +180,7 @@ def refill(cls, model, systems, dtype):
             "exit_status": "budget only; no physical convergence claim", "priming_checks": checks}
 
 
+@storage_backend("torch_reference")
 def run(checkpoint, root):
     assert torch.version.hip and torch.cuda.is_available()
     started = time.monotonic()
