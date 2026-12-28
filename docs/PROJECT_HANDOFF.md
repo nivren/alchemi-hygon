@@ -1,5 +1,7 @@
 # 项目背景、兼容性契约与当前交接
 
+> [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体配对复现（`expandable_segments=true` 下退出 0、数值对齐、显存预留下降）。候选仍在 `sync/upstream-2026-12`，`develop` 保持 `9ee1a1a`；完整收敛、长作业、尾延迟与切换发布待后续确认。
+
 > [S6 集成评审](../reports/upstream-s6-2026-12.md)建议保留 develop 的 9ee1a1a。候选与旧版的 32 结构短任务已对照。下游应用需显式关闭 expandable_segments 才通过本次实测，默认配置、安装依赖与短任务尾延迟仍需处理。
 
 > [S5 验收](../reports/upstream-s5-2026-12.md)覆盖 01–09 示例、真实变胞弛豫、固定胞 NHC 和 LJ。候选仍在 sync/upstream-2026-12，未合并或推送。

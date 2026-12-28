@@ -1,5 +1,12 @@
 # 上游锁定与导入依据
 
+## 2026-12-28 · LP-108 至 LP-109 S7
+
+锁定版本不变。独立构建和流隔离验证见[验收约定](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
+
+- LP-108 新增 `scripts/build_dcu_wheels.py` 与离线锁，在临时目录构建 `+dcu` wheel，去掉 Warp/PhysicsNeMo 强制依赖并要求 `torch>=2.10`；不修改 `packages/` 默认上游构建配置。升级上游版本号或依赖声明时脚本会主动报错，需人工复核。
+- LP-109 在 `nvalchemi.dynamics` 新增显式 `hip_caller_stream()` 上下文并在 `_CommunicationMixin.__enter__` 复用 HIP 当前流，规避 HIP 可扩展段跨流分配 `hipErrorOutOfMemory`；未进入作用域、预绑定流及 CPU/NVIDIA 路径不变。
+
 ## 2026-12-28 · LP-106 至 LP-107 S6
 
 锁定版本不变。[集成评审](../reports/upstream-s6-2026-12.md)复核两棵导入树与 16 项历史补丁。

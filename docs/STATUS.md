@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S7.1–S7.2 DCU 独立安装与分配器流隔离
+
+在候选分支 `sync/upstream-2026-12` 完成独立 `+dcu` wheel 构建（Ops `0.6.0+dcu`、Framework `0.4.0+dcu`）及 Torch 2.13 / DTK 26.10 离线 80 包解析，CPU 与 BW1000 单卡各 6 项参考探针通过。定位 `expandable_segments:True` 下跨流分配触发 `hipErrorOutOfMemory` 的根因，新增显式 `nvalchemi.dynamics.hip_caller_stream()` 上下文策略。在独立安装的 `+dcu` 环境完成 64 个含 Li 晶体（573 原子、FP64 e3nn、HIP 邻居、变胞 FIRE2 10 步）配对验证：应用默认 `expandable_segments=true` 配合 `hip_caller_stream()` 退出 0，相对关闭可扩展段对照的能耗/力/应力/MIC 最大差均在 `3e-14` / `2.31e-15 Å` 以内，`peak_reserved` 由 `3432.00 MiB` 降至 `2504.00 MiB`。未覆盖完整收敛、长作业、GC 尾延迟消除、多卡或自动切换 `develop`，详见[验收文档](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
+
 ## 2026-12-28 · S6 候选集成评审
 
 BW1000 单卡、FP64、32 个晶体。相对 9ee1a1a 的三步任务中位耗时增加 1.77%–2.16%，逐帧数值通过，FIRE 重复出现长尾。恢复旧调度导入，修正求逆显存错误误报。下游应用默认分配器测试失败，关闭 expandable_segments 后两版均返回 32 条记录，全部达到五步上限。候选尚未集成，详见[评审与回退](../reports/upstream-s6-2026-12.md)。

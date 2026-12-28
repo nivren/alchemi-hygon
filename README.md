@@ -1,5 +1,7 @@
 # alchemi-hygon
 
+> **S7.1–S7.2 候选验证**　已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体单卡配对验证（[验收文档](docs/S7_DCU.md)、[验证报告](reports/upstream-s7-2026-12.md)）。候选仍在 `sync/upstream-2026-12`，尚未切换共享 `develop`。
+
 > **S6 集成评审**　[32 个晶体的单卡对照和回退演练](reports/upstream-s6-2026-12.md)已完成。应用默认分配器配置仍会失败，暂缓切换共享环境。
 
 > **S5 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成 [CPU 和 BW1000 应用回归](reports/upstream-s5-2026-12.md)。

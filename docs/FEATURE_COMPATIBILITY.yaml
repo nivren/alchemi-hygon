@@ -459,6 +459,67 @@
       "class": "B"
     }
   ],
+  "candidate_s7": [
+    {
+      "id": "S7-INSTALL-001",
+      "scenario": "Isolated +dcu wheel build and Torch 2.13 offline installation",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "scripts/build_dcu_wheels.py",
+        "scripts/check_dcu_install.py",
+        "configs/hygon-dcu-213-lock.txt"
+      ],
+      "contract": "docs/S7_DCU.md",
+      "dependencies": "CPython 3.12, Torch >=2.10 (tested 2.13.0+dtk2610), DTK 26.10, OpenMPI 5.0.11",
+      "backend": "explicit torch_reference and registered hip only",
+      "gradient": "Unchanged",
+      "status": "implemented",
+      "tests": [
+        "scripts/check_dcu_install.py",
+        "probes/reference_smoke.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "Clean 80-package offline install, uv pip check, out-of-tree import, and 6 CPU + 6 BW1000 reference probes",
+        "evidence": "reports/upstream-s7-2026-12.md"
+      },
+      "limitations": "Hygon Torch environment only; does not cover new host bootstrap, NVIDIA install, JAX, full training, or multi-GPU.",
+      "release_stage": "S7 candidate",
+      "class": "B"
+    },
+    {
+      "id": "S7-STREAM-001",
+      "scenario": "Explicit HIP caller-stream reuse for Dynamics and FusedStage contexts",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.hip_caller_stream",
+        "nvalchemi.dynamics.base._CommunicationMixin.__enter__"
+      ],
+      "contract": "docs/S7_DCU.md",
+      "dependencies": "Torch 2.13, DTK 26.10",
+      "backend": "hip (explicit opt-in context manager)",
+      "gradient": "Unchanged",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_hip_caller_stream.py",
+        "probes/upstream_s7_relaxation.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "41 CPU compatibility tests, 9 downstream pipeline tests, and 64-crystal BW1000 paired FIRE2 10-step run with expandable_segments=true",
+        "evidence": "reports/upstream-s7-2026-12.md"
+      },
+      "limitations": "Opt-in only; does not protect streams created by third-party libraries; 64-crystal run capped at 10 steps (max_steps), not full convergence or multi-GPU.",
+      "release_stage": "S7 candidate",
+      "class": "B"
+    }
+  ],
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",
