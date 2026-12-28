@@ -35,7 +35,7 @@
   },
   "candidate_storage": {
     "id": "S32-STORAGE-001",
-    "scenario": "Hygon default and explicit scoped Batch storage",
+    "scenario": "Unscoped Hygon Batch storage and explicit eager HIP segmented fields",
     "upstream": {
       "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
       "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
@@ -47,22 +47,23 @@
       "Batch.index_select",
       "Batch.put",
       "Batch.defrag",
-      "Batch.trim"
+      "Batch.trim",
+      "nvalchemiops.storage_hip"
     ],
     "contract": "docs/S32_STORAGE_CONTRACT.md",
     "dependencies": "candidate Torch 2.13",
-    "backend": "torch_reference.storage-v1",
+    "backend": "torch_reference.storage-v1, hip.storage-v1 (gfx936, explicit only)",
     "gradient": "forward only",
     "status": "implemented",
     "tests": "packages/framework/test/compatibility/test_storage_dispatch.py",
     "verification": {
       "dcu_status": "partial",
-      "scope": "Hygon Torch CPU and one gfx936, unscoped and explicit Torch storage, refill and relaxation",
-      "evidence": "reports/s8-m1.md",
-      "prior_evidence": "reports/s8-1-storage.md"
+      "scope": "Default and scoped CPU and single gfx936. HIP parity on seven entries, refill cycles and sub-batch extraction for the ASE oracle",
+      "evidence": "reports/s8-m2.md",
+      "prior_evidence": "reports/s8-m1.md"
     },
-    "limitations": "Warp requires upstream runtime. HIP, Triton and auto storage not admitted at M1.",
-    "release_stage": "S8 M1",
+    "limitations": "Forward-only HIP, qualified Hygon GPU fields; runtime JIT required. Uniform-level operations use declared device Torch components. Warp dependency on legacy path. No auto, Triton or graph capture.",
+    "release_stage": "S8.6",
     "class": "B"
   },
   "candidate_s87": {

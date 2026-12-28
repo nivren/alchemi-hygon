@@ -58,4 +58,5 @@ source scripts/activate_hygon_env.sh project
 export HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 MAX_JOBS=2
 timeout 165 .venv/bin/python probes/storage_benchmark.py --backend torch_reference --output artifacts/torch-storage.json
 timeout 165 .venv/bin/python probes/storage_benchmark.py --backend hip --output artifacts/hip-storage.json
+timeout 165 .venv/bin/python probes/storage_benchmark.py --backend hip --validate-only --output artifacts/hip-checked.json
 ```
