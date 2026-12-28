@@ -5,8 +5,11 @@
 先建立一个能运行 CPU/reference 和 HCU smoke 的环境，再按具体任务增加依赖。
 
 当前主机的事实以 [ENVIRONMENT.md](ENVIRONMENT.md)、
-[configs/hygon-reference-lock.txt](../configs/hygon-reference-lock.txt) 和
-[reports/probe-environment-freeze.txt](../reports/probe-environment-freeze.txt) 为准。
+[configs/hygon-dcu-213-lock.txt](../configs/hygon-dcu-213-lock.txt)、
+[S7_DCU.md](S7_DCU.md) 和
+[configs/hygon-wheel-manifest.txt](../configs/hygon-wheel-manifest.txt) 为准。
+旧基线（`9ee1a1a`、Framework 0.2.0 / Ops 0.4.1、DTK 26.04 / Torch 2.9）的锁文件保留在
+[configs/hygon-reference-lock.txt](../configs/hygon-reference-lock.txt)，本机备份目录为 `.venv.bak-dtk2604`。
 锁文件中的 /data/envs/*.whl 是主机本地海光 wheel；换机器时必须重新确认 wheel、DTK
 和 ABI，不能把这些路径当成公共下载地址。
 
@@ -15,12 +18,13 @@
 | 层 | 当前参考值 | 用途 |
 |---|---|---|
 | 操作系统/架构 | Ubuntu 22.04.5、x86_64 | 当前服务器基线 |
-| DCU/DTK | BW200 / UBB BW1000、gfx936、DTK 26.04 | HCU 运行和 HIP/Triton 编译 |
-| Python | CPython 3.12（当前 uv 提供 3.12.13） | framework/ops 声明版本的交集 |
-| Torch | 2.9.0+das.opt1.dtk2604，海光本地 wheel | 模型、reference 和训练前端 |
-| Triton | 3.3.0+das.opt1.dtk2604.torch290，海光本地 wheel | 基础能力已探针通过，生产算子仍未完成 |
-| Python 环境 | 项目根目录 .venv | 正式开发环境；被 .gitignore 忽略 |
-| 依赖源 | 北外 PyPI 镜像、/data/envs/uv-cache | 只用于 Python 依赖；Torch/Triton 仍从本地 wheel 来 |
+| DCU/DTK | BW200 / UBB BW1000、gfx936、DTK 26.10、OpenMPI 5.0.11 | HCU 运行和 HIP/Triton 编译 |
+| Python | CPython 3.12（当前 uv 提供 3.12.13） | framework 0.4.0 / ops 0.6.0 声明版本的交集 |
+| Torch | 2.13.0+dtk2610.2610261432.gefb4e1，海光本地 wheel | 模型、reference、HIP 算子和训练前端 |
+| Triton | 3.7.0+dtk2610.torch2130.2610212057.g024953，海光本地 wheel | 基础能力已探针通过，生产算子仍未自动启用 |
+| Python 环境 | 项目根目录 `.venv`（旧 DTK 26.04 备份为 `.venv.bak-dtk2604`） | 正式开发环境；被 `.gitignore` 忽略 |
+| HIP JIT 缓存 | `~/.cache/torch_extensions/dtk2610_torch213` | 由激活脚本自动设置，与旧 DTK 26.04 缓存隔离 |
+| 依赖源 | 本地离线 wheel 目录、北外 PyPI 镜像、`/data/envs/uv-cache` | 仅用于第三方 Python 依赖；Torch/Triton 仍从本地 wheel 来 |
 
 当前已验证的 HCU 是共享服务器资源。ENVIRONMENT.md 和报告中的绝对耗时不能直接作为
 发布性能承诺；新的 benchmark 必须注明是否独占设备、cold/JIT 还是 steady-state。
@@ -34,10 +38,11 @@ cd /path/to/alchemi-hygon
 command -v git
 command -v uv
 python3 --version
-test -f /opt/dtk-26.04/env.sh
-test -f /opt/dtk-26.04/env.zsh
-test -f /data/envs/torch-2.9.0+das.opt1.dtk2604-cp312-cp312-manylinux_2_28_x86_64.whl
-test -f /data/envs/triton-3.3.0+das.opt1.dtk2604.torch290-cp312-cp312-manylinux_2_28_x86_64.whl
+test -f /opt/dtk-26.10/env.sh
+test -f /opt/dtk-26.10/env.zsh
+test -d /opt/openmpi/5.0.11/lib
+test -f /data/envs/torch-2.13.0+dtk2610.2610261432.gefb4e1-cp312-cp312-manylinux_2_28_x86_64.whl
+test -f /data/envs/triton-3.7.0+dtk2610.torch2130.2610212057.g024953-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 ~~~
 
 如果 DTK 或 wheel 不存在，不要自行升级系统驱动、切换 /opt 下的 DTK 或从 PyPI 安装
@@ -47,44 +52,40 @@ CUDA 版 Torch。记录缺失项并使用 CPU/reference 路径继续工作，或
 核对本地 wheel 的完整性：
 
 ~~~bash
-sha256sum /data/envs/torch-2.9.0+das.opt1.dtk2604-cp312-cp312-manylinux_2_28_x86_64.whl
-sha256sum /data/envs/triton-3.3.0+das.opt1.dtk2604.torch290-cp312-cp312-manylinux_2_28_x86_64.whl
+sha256sum /data/envs/torch-2.13.0+dtk2610.2610261432.gefb4e1-cp312-cp312-manylinux_2_28_x86_64.whl
+sha256sum /data/envs/triton-3.7.0+dtk2610.torch2130.2610212057.g024953-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 ~~~
 
 输出应分别与 [configs/hygon-wheel-manifest.txt](../configs/hygon-wheel-manifest.txt) 一致。
 
 ## 3. 创建或复用项目环境
 
-项目环境不存在时创建 CPython 3.12 环境。已有 .venv 时不要为了开始任务重建它；先用
-uv pip freeze 和当前锁文件检查差异。
+项目环境不存在时创建 CPython 3.12 环境。已有 `.venv` 时不要随意覆盖；从旧 DTK 26.04 升级时应先备份为 `.venv.bak-dtk2604`。
+
+先使用装有 `build` 和 `hatchling` 的独立 Python 3.12 构建解释器（`$BUILD_PY`）构建海光隔离变体 `+dcu` wheel（去掉默认 Warp / PhysicsNeMo 强制安装，不改动 `packages/` 内的上游 `pyproject.toml`），再安装锁定依赖与两个 `+dcu` wheel（完整离线安装流程详见 [S7_DCU.md](S7_DCU.md)）：
 
 ~~~bash
 cd /path/to/alchemi-hygon
-UV_CACHE_DIR=/tmp/alchemi-uv-cache uv venv --python 3.12 .venv
-~~~
-
-当前主机的精确 reference 环境可以用锁文件同步：
-
-~~~bash
-cd /path/to/alchemi-hygon
+"$BUILD_PY" scripts/build_dcu_wheels.py /tmp/alchemi-dcu-dist
+UV_CACHE_DIR=/data/envs/uv-cache uv venv --python 3.12 .venv
+# 离线模式可改用 --no-index -f <离线wheel目录>，联网镜像模式如下：
 UV_CACHE_DIR=/data/envs/uv-cache \
-  uv pip sync \
+  uv pip install \
   --python .venv/bin/python \
   --index-url https://mirrors.bfsu.edu.cn/pypi/web/simple \
-  configs/hygon-reference-lock.txt
+  -r configs/hygon-dcu-213-lock.txt /tmp/alchemi-dcu-dist/*.whl
+uv pip check --python .venv/bin/python
 ~~~
 
-该命令会安装锁定的 MACE/e3nn/ASE 和 framework 基础依赖，并使用锁文件中的本地 Torch/
-Triton wheel。新机器若本地 wheel 路径不同，不要直接修改并提交共享锁文件；应由管理员在
+该命令会安装锁定的 MACE/e3nn/ASE/NumPy 2.x、本地 Torch 2.13 / Triton 3.7 wheel 以及 `nvalchemi-toolkit-ops==0.6.0+dcu`、`nvalchemi-toolkit==0.4.0+dcu`。新机器若本地 wheel 路径不同，不要直接修改并提交共享锁文件；应由管理员在
 机器上提供同版本 wheel，或生成只留在机器上的私有 lock，并把差异记录在环境报告中。
 
-输入规格 [configs/hygon-reference.in](../configs/hygon-reference.in) 用于理解这套环境的
-最小依赖和不可替换的 Torch/Triton 来源。packages/framework/uv.lock 与
-packages/ops/uv.lock 是各自上游包的解析锁，不替代 Hygon reference 环境锁。
+输入规格与历史 DTK 26.04 锁文件（`configs/hygon-reference.in`、`configs/hygon-reference-lock.txt`）保留用于历史回退。`packages/framework/uv.lock` 与
+`packages/ops/uv.lock` 是各自上游包的解析锁，不替代 Hygon 环境锁。
 
 ### 开发工具
 
-reference 锁文件刻意保持较小，未承诺包含完整 upstream dev group。需要 lint、pre-commit
+锁文件刻意保持较小，未承诺包含完整 upstream dev group。需要 lint、pre-commit
 或 coverage 时按当前网络和权限单独安装，并把实际版本写入报告：
 
 ~~~bash
@@ -95,7 +96,7 @@ UV_CACHE_DIR=/data/envs/uv-cache \
 ~~~
 
 不要运行 uv sync --all-extras。framework 的 cu12/cu13、MACE、UMA 等 extra 存在
-互斥依赖，而且 CUDA extras 可能替换海光 Torch；本项目 reference 环境不安装
+互斥依赖，而且 CUDA extras 可能替换海光 Torch；本项目 DCU 环境不安装
 nvidia-physicsnemo，也不把 Warp 当作 HCU 默认路径。
 
 ## 4. 加载环境
@@ -108,15 +109,22 @@ source scripts/activate_hygon_env.sh project
 
 脚本会：
 
-- bash 加载 /opt/dtk-26.04/env.sh，zsh 加载 /opt/dtk-26.04/env.zsh；
-- 激活项目 .venv；
-- 设置 HYGON_PROJECT_ROOT、HYGON_PYTHON_ENV、PYTHONPATH；
-- 设置 UV/PIP 默认镜像和 UV_CACHE_DIR。
+- bash 加载 `/opt/dtk-26.10/env.sh`，zsh 加载 `/opt/dtk-26.10/env.zsh`；
+- 将 `/opt/openmpi/5.0.11/lib` 前置加入 `LD_LIBRARY_PATH`（Torch 2.13 加载 `libmpi.so.40` 所需）；
+- 激活项目 `.venv`，设置 `ROCM_HOME=/opt/dtk-26.10`、`PYTORCH_ROCM_ARCH=gfx936` 及隔离的 HIP JIT 扩展缓存目录 `~/.cache/torch_extensions/dtk2610_torch213`；
+- 设置 `HYGON_PROJECT_ROOT`、`HYGON_PYTHON_ENV`、`PYTHONPATH`（优先加载工作树 `packages/framework` 与 `packages/ops`）；
+- 设置 UV/PIP 默认镜像和 `UV_CACHE_DIR`。
 
 不要在 zsh 中手动 source 只适用于 bash 的 env.sh。GPU 可见性、线程数和超时由每条
 探针/作业命令显式设置，不要把 HIP_VISIBLE_DEVICES 固定写进全局环境脚本。
 
-exploration 模式只用于复现历史探索环境：
+如需回退核对 `9ee1a1a` 旧基线环境（DTK 26.04 + `.venv.bak-dtk2604`），可执行：
+
+~~~bash
+source scripts/activate_hygon_env.sh legacy
+~~~
+
+exploration 模式只用于复现更早的历史探索环境：
 
 ~~~bash
 source scripts/activate_hygon_env.sh exploration
@@ -188,25 +196,19 @@ No HIP GPUs are available 通常只说明设备节点没有映射，不足以推
 
 ### 5.2 运行最小 reference 回归
 
-两个包都包含顶层 test 包名，不能在同一个 pytest 进程中混跑，避免
-ImportPathMismatchError。先分开运行：
+两个包都包含顶层 `test` 包名，不能在同一个 `pytest` 进程中混跑，避免
+`ImportPathMismatchError`。同时 Framework 0.4.0 的 Torch 存储测试需在 `storage_backend("torch_reference")` 上下文中执行。项目脚本已封装上述要求：
 
 ~~~bash
 source scripts/activate_hygon_env.sh project
-
-PYTHONPATH=packages/ops \
-  .venv/bin/python -m pytest -q \
-  packages/ops/test/torch/test_torch_reference_backend.py
-
-PYTHONPATH=packages/framework:packages/ops \
-  .venv/bin/python -m pytest -q \
-  packages/framework/test/hooks/test_neighbor_list_torch_reference.py \
-  packages/framework/test/models/test_lj_torch_reference.py
+.venv/bin/python -I scripts/check_dcu_install.py
+HIP_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= bash scripts/check_cpu_reference.sh
+# 仅在确认单张空闲 HCU 后执行：
+HIP_VISIBLE_DEVICES=4 bash scripts/check_hcu_reference_smoke.sh
 ~~~
 
-HCU 运行时给第二条命令加 HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 timeout 120。测试
-通过只说明对应 reference slice 通过，不代表完整上游测试、生产 cell-list、Triton/HIP
-kernel 或 DomainParallel 已通过。
+测试通过只说明对应 reference 与注册能力切片通过，不代表完整上游测试、未登记的
+Triton/HIP 路径或 DomainParallel 已通过。
 
 ### 5.3 检查真实模型（可选）
 

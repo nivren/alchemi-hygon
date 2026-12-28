@@ -1,6 +1,6 @@
 # alchemi-hygon
 
-> **S7.1–S7.2 候选验证**　已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体单卡配对验证（[验收文档](docs/S7_DCU.md)、[验证报告](reports/upstream-s7-2026-12.md)）。候选仍在 `sync/upstream-2026-12`，尚未切换共享 `develop`。
+> **本地 `develop` 基线已升级至 Framework 0.4.0 / Ops 0.6.0**　已完成独立 `+dcu` wheel 离线安装、`hip_caller_stream()` 64 晶体单卡配对验证及默认 `.venv`（DTK 26.10 / Torch 2.13）切换（[验收文档](docs/S7_DCU.md)、[S7 验证报告](reports/upstream-s7-2026-12.md)）；旧 DTK 26.04 环境保留备份在 `.venv.bak-dtk2604`。
 
 > **S6 集成评审**　[32 个晶体的单卡对照和回退演练](reports/upstream-s6-2026-12.md)已完成。应用默认分配器配置仍会失败，暂缓切换共享环境。
 

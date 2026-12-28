@@ -1,7 +1,14 @@
-# 环境盘点与更新（主机事实采集：2026-09-06 UTC；文档复核：2026-09-09 UTC）
+# 环境盘点与更新（主机事实采集：2026-09-06 UTC；基线更新：2026-12-28）
 
 新开发者部署环境请先阅读 [`DEVELOPMENT_ENVIRONMENT.md`](DEVELOPMENT_ENVIRONMENT.md)；本文
 记录当前服务器的实测状态、依赖冻结和证据边界，不是跨机器通用安装脚本。
+
+## 2026-12-28 基线切换记录（Framework 0.4.0 / Ops 0.6.0）
+
+- 随 `sync/upstream-2026-12` 合入本地 `develop`，项目默认开发环境切换为 **DTK 26.10**（`/opt/dtk-26.10`）、**OpenMPI 5.0.11**（`/opt/openmpi/5.0.11/lib`）、**CPython 3.12.13**、**Torch `2.13.0+dtk2610.2610261432.gefb4e1`**、**Triton `3.7.0+dtk2610.torch2130.2610212057.g024953`** 及 **NumPy `2.3.5`**。
+- 精确依赖锁见 [`configs/hygon-dcu-213-lock.txt`](../configs/hygon-dcu-213-lock.txt)，海光本地 wheel SHA256 见 [`configs/hygon-wheel-manifest.txt`](../configs/hygon-wheel-manifest.txt)，`+dcu` 独立打包与验收见 [`S7_DCU.md`](S7_DCU.md) 和 [`../reports/upstream-s7-2026-12.md`](../reports/upstream-s7-2026-12.md)。
+- 根目录 `.venv` 已离线重建为上述 80 包环境（含 `nvalchemi-toolkit-ops==0.6.0+dcu` 与 `nvalchemi-toolkit==0.4.0+dcu`）；原 `9ee1a1a` 对应的 DTK 26.04 / Torch 2.9 环境备份在 `.venv.bak-dtk2604`（`source scripts/activate_hygon_env.sh legacy`）。`project` 模式将 HIP JIT 扩展缓存隔离至 `~/.cache/torch_extensions/dtk2610_torch213`，不覆盖旧缓存。
+- 下文为 2026-09 初始盘点与历史记录。
 
 - Ubuntu 22.04.5 LTS，Linux 5.15.0-136-generic，x86_64。
 - 沙箱外 hy-smi：8 张 BW200 / UBB BW1000，每卡 65520 MiB；驱动 6.3.30-V1.4.1a；任意两卡 Link Type 为 HSW。

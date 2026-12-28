@@ -1,6 +1,6 @@
 # 项目背景、兼容性契约与当前交接
 
-> [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体配对复现（`expandable_segments=true` 下退出 0、数值对齐、显存预留下降）。候选仍在 `sync/upstream-2026-12`，`develop` 保持 `9ee1a1a`；完整收敛、长作业、尾延迟与切换发布待后续确认。
+> [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体配对复现（`expandable_segments=true` 下退出 0、数值对齐、显存预留下降），并已合入本地 `develop`、同步默认 `.venv` 至 DTK 26.10 / Torch 2.13（原 `9ee1a1a` 与 `.venv.bak-dtk2604` 保留回退能力，未推送远端）。完整长步收敛、多卡与对外发布待后续单独规划。
 
 > [S6 集成评审](../reports/upstream-s6-2026-12.md)建议保留 develop 的 9ee1a1a。候选与旧版的 32 结构短任务已对照。下游应用需显式关闭 expandable_segments 才通过本次实测，默认配置、安装依赖与短任务尾延迟仍需处理。
 
