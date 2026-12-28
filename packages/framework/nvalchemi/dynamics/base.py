@@ -53,6 +53,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -91,8 +92,27 @@ __all__ = [
     "ConvergenceHook",
     "DistributedPipeline",
     "BufferConfig",
+    "hip_caller_stream",
     "requires_grad_ctx",
 ]
+
+
+_HIP_CALLER_STREAM = ContextVar("hip_caller_stream", default=False)
+
+
+@contextmanager
+def hip_caller_stream() -> Iterator[None]:
+    """Reuse the caller's HIP stream when entering dynamics contexts.
+
+    This avoids allocating a second stream's memory pools with expandable
+    segments. Existing streams, CPU and NVIDIA execution stay unchanged.
+    The caller retains responsibility for ordering work across streams.
+    """
+    token = _HIP_CALLER_STREAM.set(True)
+    try:
+        yield
+    finally:
+        _HIP_CALLER_STREAM.reset(token)
 
 
 @contextmanager
@@ -969,8 +989,9 @@ class _CommunicationMixin:
         for work already submitted to the caller's current torch stream. When
         ``_stream`` is pre-set at entry — the convention pipeline sessions use
         to share their stream — creation is skipped and the pre-set stream is
-        used. On
-        non-CUDA devices this is a no-op. See the **CUDA stream semantics**
+        used. On HIP, :func:`hip_caller_stream` also allows reuse of the
+        current stream without creating a new one. On non-CUDA devices this
+        is a no-op. See the **CUDA stream semantics**
         notes on :class:`BaseDynamics` for how this differs from calling
         ``run()`` without the context manager.
 
@@ -982,8 +1003,11 @@ class _CommunicationMixin:
         if self.device_type == "cuda" and torch.cuda.is_available():
             if self._stream is None:
                 caller_stream = torch.cuda.current_stream(self.device)
-                self._stream = torch.cuda.Stream(device=self.device)
-                self._stream.wait_stream(caller_stream)
+                if torch.version.hip and _HIP_CALLER_STREAM.get():
+                    self._stream = caller_stream
+                else:
+                    self._stream = torch.cuda.Stream(device=self.device)
+                    self._stream.wait_stream(caller_stream)
             if torch.version.hip:
                 # HIP Torch uses the cuda stream API without a Warp counterpart.
                 self._stream_ctx = ExitStack()

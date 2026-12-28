@@ -55,6 +55,7 @@ _EXPORTS = {
     "initialize_velocities": "nvalchemi.dynamics._ops.thermostat_utils",
     "integrators": "nvalchemi.dynamics.integrators",
     "optimizers": "nvalchemi.dynamics.optimizers",
+    "hip_caller_stream": "nvalchemi.dynamics.base",
     "requires_grad_ctx": "nvalchemi.dynamics.base",
 }
 
@@ -96,6 +97,7 @@ __all__ = [
     "initialize_velocities",
     "integrators",
     "optimizers",
+    "hip_caller_stream",
     "requires_grad_ctx",
 ]
 
