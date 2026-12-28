@@ -337,3 +337,181 @@ def test_dispatcher_executes_a_second_registered_implementation_without_new_bran
     assert len(calls) == 1
     assert matrix.tolist() == [[1], [0]]
     assert counts.tolist() == [1, 1]
+
+
+def test_lj_energy_force_and_second_derivative_match_list_conventions():
+    """LJ energy and force agree for full/half lists and retain grad history."""
+    from nvalchemiops.torch_reference import (  # noqa: PLC0415
+        lj_energy_forces,
+        neighbor_list,
+    )
+
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [0.0, 2.0, 0.0], [10.0, 0.0, 0.0]],
+        dtype=torch.float64,
+    )
+    results = []
+    for half in (False, True):
+        matrix, counts = neighbor_list(positions, 2.0, half_fill=half)
+        coordinates = positions.clone().requires_grad_()
+        atomic, forces = lj_energy_forces(
+            coordinates,
+            matrix,
+            counts,
+            epsilon=1.0,
+            sigma=1.0,
+            cutoff=2.0,
+            half_list=half,
+        )
+        curvature = torch.autograd.grad(
+            (forces.square()).sum(), coordinates, retain_graph=False
+        )[0]
+        assert curvature.shape == coordinates.shape
+        results.append((atomic, forces))
+
+    atomic_full, forces_full = results[0]
+    atomic_half, forces_half = results[1]
+    assert torch.allclose(atomic_full, atomic_half, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(forces_full, forces_half, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(
+        atomic_full.sum(), torch.tensor(-0.9833724493736827, dtype=torch.float64)
+    )
+
+
+def test_periodic_lj_matches_independent_fp64_pair_oracle():
+    """Periodic LJ consumes signed shifts without changing force semantics."""
+    from nvalchemiops.torch_reference import (  # noqa: PLC0415
+        lj_energy_forces,
+        neighbor_list,
+    )
+
+    epsilon = 1.0
+    sigma = 1.0
+    positions = torch.tensor([[0.1, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=torch.float64)
+    cell = torch.diag(torch.tensor([3.0, 10.0, 10.0], dtype=torch.float64))
+    matrix, counts, shifts = neighbor_list(
+        positions,
+        1.5,
+        cell=cell,
+        pbc=torch.tensor([True, False, False]),
+    )
+    coordinates = positions.clone().requires_grad_()
+    atomic, forces = lj_energy_forces(
+        coordinates,
+        matrix,
+        counts,
+        epsilon=epsilon,
+        sigma=sigma,
+        cutoff=1.5,
+        cell=cell,
+        batch_idx=torch.zeros(2, dtype=torch.int32),
+        neighbor_matrix_shifts=shifts,
+    )
+
+    distance = torch.tensor(1.1, dtype=torch.float64)
+    inverse_r = 1.0 / distance
+    expected_energy = 4.0 * (inverse_r.pow(12) - inverse_r.pow(6))
+    expected_force_x = 24.0 / distance * (2.0 * inverse_r.pow(12) - inverse_r.pow(6))
+    expected_forces = torch.tensor(
+        [[expected_force_x, 0.0, 0.0], [-expected_force_x, 0.0, 0.0]],
+        dtype=torch.float64,
+    )
+    assert torch.allclose(atomic.sum(), expected_energy, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(forces, expected_forces, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(
+        forces.sum(dim=0), torch.zeros(3, dtype=torch.float64), atol=1e-12
+    )
+    (gradient,) = torch.autograd.grad(atomic.sum(), coordinates)
+    assert torch.allclose(gradient, -forces, rtol=1e-12, atol=1e-12)
+
+
+def test_dispatcher_preserves_outputs_and_reports_backend():
+    """The explicit dispatcher keeps tensor outputs unchanged and auditable."""
+    from nvalchemiops.backend import (  # noqa: PLC0415
+        BackendUnavailableError,
+        resolve_backend,
+    )
+    from nvalchemiops.dispatch import (  # noqa: PLC0415
+        dispatch_lj_energy_forces,
+        dispatch_neighbor_list,
+    )
+
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]],
+        dtype=torch.float64,
+    )
+    (matrix, counts), neighbor_selection = dispatch_neighbor_list(
+        positions,
+        2.0,
+        backend="torch_reference",
+        return_backend=True,
+    )
+    assert neighbor_selection.as_dict() == {
+        "requested": "torch_reference",
+        "implementation_id": "torch_reference.neighbor.dense-v1",
+        "family": "torch_reference",
+        "strategy": "dense",
+        "selected": "torch_reference",
+        "operation": "neighbor_list",
+        "device": "cpu",
+        "dtype": "float64",
+        "gradient_order": 0,
+        "features": ["full", "matrix", "no_pbc"],
+        "reason": "explicit verified implementation capability",
+        "profile_id": None,
+    }
+
+    coordinates = positions.clone().requires_grad_()
+    (atomic, forces), lj_selection = dispatch_lj_energy_forces(
+        coordinates,
+        matrix,
+        counts,
+        epsilon=1.0,
+        sigma=1.0,
+        cutoff=2.0,
+        backend="torch_reference",
+        return_backend=True,
+    )
+    assert atomic.shape == (2,)
+    assert forces.shape == (2, 3)
+    assert lj_selection.selected == "torch_reference"
+    assert lj_selection.operation == "lj_energy_forces"
+    assert (
+        resolve_backend("torch_reference", operation="neighbor_list").device
+        == "unspecified"
+    )
+    with pytest.raises(BackendUnavailableError, match="no verified capability"):
+        dispatch_neighbor_list(positions, 2.0, backend="triton")
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"] + (["cuda"] if torch.version.hip and torch.cuda.is_available() else []),
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_lj_pair_curvature_and_empty_rows(device, dtype):
+    from nvalchemiops.dispatch import dispatch_lj_energy_forces
+
+    x = torch.tensor(
+        [[0, 0, 0], [1, 0, 0], [4, 0, 0]],
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    matrix = torch.tensor([[1], [0], [3]], dtype=torch.int32, device=device)
+    counts = torch.tensor([1, 1, 0], dtype=torch.int32, device=device)
+    options = dict(epsilon=1.0, sigma=1.0, cutoff=2.0, backend="torch_reference")
+    energy, force = dispatch_lj_energy_forces(x, matrix, counts, **options)
+    torch.testing.assert_close(energy, x.new_zeros(3))
+    torch.testing.assert_close(force[:, 0], x.new_tensor([-24.0, 24.0, 0.0]))
+    (slope,) = torch.autograd.grad(force[1, 0], x)
+    torch.testing.assert_close(slope[:, 0], x.new_tensor([456.0, -456.0, 0.0]))
+    with pytest.raises(ValueError, match="within one system"):
+        dispatch_lj_energy_forces(
+            x, matrix, counts, batch_idx=torch.arange(3, device=device), **options
+        )
+    energy, force = dispatch_lj_energy_forces(
+        x, matrix[:, :0], counts.zero_(), **options
+    )
+    torch.testing.assert_close(energy, x.new_zeros(3))
+    torch.testing.assert_close(force, x.new_zeros(x.shape))

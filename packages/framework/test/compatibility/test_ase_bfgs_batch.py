@@ -447,3 +447,22 @@ def check_single_restart_promotion(variable, device="cpu", backend="torch_refere
 @pytest.mark.parametrize("variable", [False, True])
 def test_single_restart_promotes_with_geometry_guard_and_fresh_arrival(variable):
     check_single_restart_promotion(variable)
+
+
+def test_fused_bfgs_scopes_model_input_gradients_to_compute():
+    class Conservative(BatchPolynomial):
+        def forward(self, batch):
+            assert batch.positions.requires_grad
+            outputs = super().forward(batch)
+            outputs["forces"] = -torch.autograd.grad(
+                outputs["energy"].sum(), batch.positions
+            )[0]
+            return outputs
+
+    model = Conservative()
+    model.model_config.gradient_keys = {"positions"}
+    batch = mixed()
+    stage = FusedStage([(0, ASECompatibleBFGS(model))], device_type="cpu")
+    stage.step(batch)
+    assert model.calls == 2
+    assert not batch.positions.requires_grad

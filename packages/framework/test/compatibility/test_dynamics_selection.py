@@ -201,3 +201,30 @@ def test_wrap_only_periodic_lattice_axis():
     )
     assert result is x
     torch.testing.assert_close(x, torch.tensor([[0.5, 3., 0.], [3., 5., 6.]]))
+
+
+def test_lj_dispatcher_consumes_framework_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nvalchemiops.dispatch as torch_backend
+
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]], dtype=torch.float64
+    ).requires_grad_()
+    selection = _selection(
+        "lj_energy_forces", {"no_pbc", "full", "forces"}, gradient_order=2
+    )
+    monkeypatch.setattr(torch_backend, "resolve_backend", _fail_if_resolved_again)
+
+    (atomic, forces), returned = torch_backend.dispatch_lj_energy_forces(
+        positions,
+        torch.tensor([[1], [0]], dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
+        epsilon=1.0,
+        sigma=1.0,
+        cutoff=2.0,
+        selection=selection,
+        return_backend=True,
+    )
+
+    assert returned is selection
+    assert atomic.shape == (2,)
+    assert forces.shape == (2, 3)
