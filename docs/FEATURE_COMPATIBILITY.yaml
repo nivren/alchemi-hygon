@@ -398,6 +398,67 @@
       "class": "B"
     }
   ],
+  "candidate_s6": [
+    {
+      "id": "S6-INTEGRATION-001",
+      "scenario": "Pre-0.6 dispatcher imports and explicit reference smoke",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemiops.torch_backend.dispatch_neighbor_list",
+        "nvalchemiops.torch_backend.dispatch_lj_energy_forces",
+        "nvalchemiops.torch_backend.resolve_backend"
+      ],
+      "contract": "docs/S6_INTEGRATION.md",
+      "dependencies": "Torch 2.13, DTK 26.10",
+      "backend": "torch_reference",
+      "gradient": "Unchanged dispatch",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_torch_reference_backend.py",
+        "probes/reference_smoke.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU import identity and six CPU and BW1000 reference probes",
+        "evidence": "reports/upstream-s6-2026-12.md"
+      },
+      "limitations": "Only three aliases. No new auto selection.",
+      "release_stage": "S6 candidate",
+      "class": "B"
+    },
+    {
+      "id": "S6-INTEGRATION-002",
+      "scenario": "Preserve runtime failures in periodic cell metadata",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemiops._hip_neighbor_executor._current_cell_metadata",
+        "nvalchemiops.torch_reference_cell_list._grid_spec"
+      ],
+      "contract": "docs/S6_INTEGRATION.md",
+      "dependencies": "Torch 2.13, DTK 26.10",
+      "backend": "hip and torch_reference",
+      "gradient": "Topology metadata only",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_hip_batch_metadata.py",
+        "probes/upstream_s5_mace.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU injected errors and BW1000 FP32/64 metadata including singular cells",
+        "evidence": "reports/upstream-s6-2026-12.md"
+      },
+      "limitations": "No allocator workaround. Downstream default expandable_segments remains blocked in the tested runtime.",
+      "release_stage": "S6 candidate",
+      "class": "B"
+    }
+  ],
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

@@ -1,5 +1,7 @@
 # alchemi-hygon
 
+> **S6 集成评审**　[32 个晶体的单卡对照和回退演练](reports/upstream-s6-2026-12.md)已完成。应用默认分配器配置仍会失败，暂缓切换共享环境。
+
 > **S5 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成 [CPU 和 BW1000 应用回归](reports/upstream-s5-2026-12.md)。
 > [公开示例](examples/README.md)使用候选包。下文的旧环境与性能记录仅适用于历史版本。
 > [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
