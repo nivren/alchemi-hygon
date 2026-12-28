@@ -111,7 +111,7 @@ def _current_cell_metadata(
         raise ValueError("cell-list allocation limits must be positive")
     try:
         inverse_cells = torch.linalg.inv(cells).contiguous()
-    except RuntimeError as exc:
+    except torch.linalg.LinAlgError as exc:
         raise RuntimeError(
             "Cell with volume == 0.0 detected and is not supported"
         ) from exc

@@ -75,3 +75,20 @@ def test_metadata_against_per_system_oracle(case, dtype, device, monkeypatch):
     tol = 2e-12 if dtype == torch.float64 else 2e-6
     torch.testing.assert_close(actual[3], expected[3], rtol=tol, atol=tol)
     assert actual[3].is_contiguous()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_inverse_preserves_runtime_error(monkeypatch, batch):
+    error = RuntimeError("HIP allocation failed")
+
+    def fail_inv(cell):
+        raise error
+
+    monkeypatch.setattr(torch.linalg, "inv", fail_inv)
+    cell = torch.eye(3)
+    with pytest.raises(RuntimeError) as caught:
+        if batch:
+            hip._current_cell_metadata(cell[None], 2.0)
+        else:
+            _grid_spec(cell, 2.0, max_nbins=8192, min_cells_per_dimension=1)
+    assert caught.value is error
