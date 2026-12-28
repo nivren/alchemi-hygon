@@ -1,4 +1,8 @@
-# Host-local DTK wheels required by configs/hygon-reference.in.
-# Copy/provide these files on a new host before uv pip sync.
+# Host-local DTK wheels required by the project environment locks.
+# Copy/provide these files on a new host before installing from lock files.
+# Current baseline (Framework 0.4.0 / Ops 0.6.0, DTK 26.10, configs/hygon-dcu-213-lock.txt):
+torch-2.13.0+dtk2610.2610261432.gefb4e1-cp312-cp312-manylinux_2_28_x86_64.whl  sha256:5b911127d744d6576fa15e7431293666bf84ed0ad0ced49343ce464195b251fa
+triton-3.7.0+dtk2610.torch2130.2610212057.g024953-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl  sha256:535e72174a6f411ed3de22061d448f74a63d11b495175ed82d977f1e16bfcd79
+# Legacy rollback baseline (9ee1a1a, DTK 26.04, configs/hygon-reference-lock.txt):
 torch-2.9.0+das.opt1.dtk2604-cp312-cp312-manylinux_2_28_x86_64.whl  sha256:0a784b239606715bd0583bda9820e3c7d543d57e95797cc645f66bfaaac1a86f
 triton-3.3.0+das.opt1.dtk2604.torch290-cp312-cp312-manylinux_2_28_x86_64.whl  sha256:60e0f6561d8d6d5f921590024320f9cf0f954c75a04b6e552b943a5d515a2c8e
