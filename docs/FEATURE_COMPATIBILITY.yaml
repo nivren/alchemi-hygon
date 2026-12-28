@@ -308,6 +308,96 @@
       "class": "B"
     }
   ],
+  "candidate_s5": [
+    {
+      "id": "S5-APP-001",
+      "scenario": "Lennard-Jones energy and differentiable forces",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.models.lj.LennardJonesModelWrapper",
+        "nvalchemiops.dispatch.dispatch_lj_energy_forces"
+      ],
+      "contract": "docs/S5_ACCEPTANCE.md",
+      "dependencies": "Torch 2.13, DTK 26.10",
+      "backend": "torch_reference.lj_energy_forces-v1",
+      "gradient": "Fixed topology, second derivatives of energy",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_torch_reference_backend.py",
+        "packages/framework/test/models/test_lj_torch_reference.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "BW1000 FP32/64 pair force, curvature, empty rows. Periodic full list checked on CPU.",
+        "evidence": "reports/upstream-s5-2026-12.md"
+      },
+      "limitations": "No switching, periodic half lists, stress or domain parallelism",
+      "release_stage": "S5 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S5-APP-002",
+      "scenario": "Fused variable-cell BFGS with conservative models",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.base.FusedStage.step",
+        "nvalchemi.dynamics.optimizers.ASECompatibleBFGSVariableCell"
+      ],
+      "contract": "docs/S5_ACCEPTANCE.md",
+      "dependencies": "Torch 2.13, DTK 26.10, MACE-MPA-0, ASE and HIP JIT",
+      "backend": "torch_reference and hip.bfgs-ase-jacobi-streams-v1",
+      "gradient": "Compute-local model gradients, optimizer forward only",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_ase_bfgs_batch.py",
+        "probes/upstream_s5_examples.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "MPA-0 FP64 three-system admission and split BFGS continuation",
+        "evidence": "reports/upstream-s5-2026-12.md"
+      },
+      "limitations": "Single device eager, trusted restart only",
+      "release_stage": "S5 Candidate",
+      "class": "B"
+    },
+    {
+      "id": "S5-APP-003",
+      "scenario": "Li-MP relaxation and fixed-cell NHC",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "symbols": [
+        "nvalchemi.dynamics.FIREVariableCell",
+        "nvalchemi.dynamics.FIRE2VariableCell",
+        "nvalchemi.dynamics.NVTNoseHoover"
+      ],
+      "contract": "docs/S5_ACCEPTANCE.md",
+      "dependencies": "Torch 2.13, DTK 26.10, MACE-MPA-0, ASE and HIP JIT",
+      "backend": "torch_reference with explicit HIP cell_list",
+      "gradient": "Model forces and stress, dynamics forward only",
+      "status": "implemented",
+      "tests": [
+        "probes/hip_variable_cell_mace_workflow.py",
+        "probes/upstream_s5_mace.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "Single BW1000, three periodic crystals, short trajectories",
+        "evidence": "reports/upstream-s5-2026-12.md"
+      },
+      "limitations": "No large-batch throughput or long-run stability claim",
+      "release_stage": "S5 Candidate",
+      "class": "B"
+    }
+  ],
   "status_semantics": {
     "status": "target contract implementation state; a broad feature stays planned while only a reference slice is implemented",
     "verification.dcu_status": "runtime evidence on the target HCU; partial means the listed scope passed, not the whole contract",

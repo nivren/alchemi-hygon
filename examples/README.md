@@ -1,11 +1,19 @@
 # 项目示例
 
-示例使用工程公共接口。请先在项目根目录准备并激活
-[Hygon 项目环境](../docs/DEVELOPMENT_ENVIRONMENT.md)：
+本分支的 01–09 使用 Framework 0.4.0 和 Ops 0.6.0 的海光候选包。脚本在入口显式选择
+`storage_backend("torch_reference")`，不改变库的默认路径。请使用安装了两个候选 wheel
+和 ASE、MACE 的环境，或按 [S5 验收记录](../reports/upstream-s5-2026-12.md)设置源码路径。
+下文的历史机器路径和旧基线实测不构成本候选的验收结果。
+
+使用本地可信模型和三个指定的 Li-MP CIF，可一次跑完 01–09 并对比拆分与连续 BFGS 续算。
+输出目录必须不存在。
 
 ```bash
-source scripts/activate_hygon_env.sh project
+python probes/upstream_s5_examples.py --data-root "$LI_MP_DIR" --checkpoint "$MACE_CHECKPOINT" --output artifacts/s5-examples
 ```
+
+确认空闲卡并限定可见设备后，追加 `--device cuda` 可在 HIP 上显式使用 Jacobi BFGS。
+从安装包运行时，追加 `--wheel` 检查导入来源，并清除指向源码的 PYTHONPATH。
 
 ## 示例索引与运行前提
 

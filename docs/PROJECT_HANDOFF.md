@@ -1,7 +1,7 @@
 # 项目背景、兼容性契约与当前交接
 
-> [S4 交接](../reports/upstream-s4-2026-12.md)覆盖阶段迁移、NVE/NVT、离线 MACE、变胞 FIRE 和 ASE BFGS。候选仍在 sync/upstream-2026-12。
-> 下一步 S5 复验应用与性能。Torch 参考 BFGS 在 HIP 上可能调用主机 LAPACK。下文旧基线的性能与支持结论不自动继承。
+> [S5 验收](../reports/upstream-s5-2026-12.md)覆盖 01–09 示例、真实变胞弛豫、固定胞 NHC 和 LJ。候选仍在 sync/upstream-2026-12，未合并或推送。
+> 短任务未触发热运行回退线。下一步建议评审首次模型加载耗时及应用规模，再决定集成。下文为历史交接。
 
 更新时间：2026-11-29。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
 [更早交接记录](history/PROJECT_HANDOFF.md)。当前支持范围以

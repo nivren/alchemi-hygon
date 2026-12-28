@@ -1,5 +1,11 @@
 # Changelog
 
+## Hygon candidate based on 0.4.0
+
+- Added explicit Torch storage, reference dynamics, local MACE checkpoint loading and HIP neighbor selection.
+- Restored dense ASE-compatible BFGS for fixed and variable cells with per-system histories, restart and explicit HIP solvers. Fused BFGS limits model input gradients to compute.
+- Restored the Torch Lennard-Jones energy and force path for nonperiodic full/half and periodic full neighbor lists. Switching, stress and domain decomposition remain unsupported on this path.
+
 ## 0.4.0 — 2026-XX-XX
 
 ### Added

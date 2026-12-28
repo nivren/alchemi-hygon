@@ -1,7 +1,7 @@
 # alchemi-hygon
 
-> **S4 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成[动力学、离线 MACE 与结构弛豫的限定验证](reports/upstream-s4-2026-12.md)。
-> 运行原有 DCU 示例请使用本地 develop 的 9ee1a1a。下文的安装和能力记录适用于旧基线。
+> **S5 候选分支**　Framework 0.4.0 和 Ops 0.6.0 已完成 [CPU 和 BW1000 应用回归](reports/upstream-s5-2026-12.md)。
+> [公开示例](examples/README.md)使用候选包。下文的旧环境与性能记录仅适用于历史版本。
 > [导入核验与补丁迁移清单](reports/upstream-s2-2026-12.md)
 
 海光 DCU 原子模拟框架开发项目，基于 NVIDIA nvalchemi-toolkit 和

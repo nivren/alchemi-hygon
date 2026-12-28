@@ -1,5 +1,9 @@
 # 当前开发状态
 
+## 2026-12-28 · S5 单卡候选验收
+
+Framework 0.4.0 与 Ops 0.6.0 的公开示例 01–09 在 CPU、BW1000 两组安装包环境通过。修复融合 BFGS 与保守力模型的输入梯度作用域，恢复 LJ 参考路径和注册表回归。CPU 入口 768 项通过、129 项跳过。FP64 三结构短任务相对 9ee1a1a 的中位耗时变化为 FIRE −4.26%、FIRE2 −4.43%、NHC +0.64%。首次模型加载约增加 0.24–0.28 秒。未授权自动集成或放行 auto。详见[报告](../reports/upstream-s5-2026-12.md)与[样本](../reports/upstream-s5-samples-2026-12.json)。
+
 ## 2026-12-28 · S4 候选分支
 
 S4.1–4.5 已完成限定验收。显式 Torch 路径覆盖阶段补位与快照、NVE、Langevin、NHC、变胞 FIRE/FIRE2 和 ASE 全 Hessian BFGS。BW1000 单卡验证离线 MACE-MPA-0 水分子力损失反传及显式 HIP BFGS。Torch 参考特征分解可能同步到主机，调用前已提示。默认 Warp、L-BFGS、多卡与性能尚未验收。以[报告](../reports/upstream-s4-2026-12.md)为准，下列 S4.1 记录为过程中间结果。

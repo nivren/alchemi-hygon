@@ -190,6 +190,29 @@ Control parameters are :math:`\Delta t` (fs), target ``pressure``
    .. autofunction:: nph_barostat_half_step
    .. autofunction:: nph_velocity_half_step
 
+ASE-compatible BFGS on the Hygon branch
+========================================
+
+The local eager optimizers ``ASECompatibleBFGS`` and
+``ASECompatibleBFGSVariableCell`` use dense FP64 Hessians with absolute
+eigenvalues, per-system step limits and strict generalized-force convergence.
+The variable-cell form includes three additional rows of cell coordinates
+following ASE's UnitCellFilter. Dense storage grows quadratically with the
+number of degrees of freedom.
+
+Use a ``NeighborListHook`` at ``BEFORE_COMPUTE`` for models that need it.
+Select ``storage_backend("torch_reference")`` around batch construction and
+execution. For a fused workflow with ASE BFGS, input gradients are enabled
+during model evaluation so optimizer updates can use inference geometry.
+Preserve system IDs across reordering. Save the batch geometry alongside the
+optimizer state and use the same model and backend when restoring it.
+
+``backend="torch_reference"`` is the BFGS default. On HIP its eigensolver
+may synchronize and invoke host LAPACK. On the tested BW1000 configuration
+with DTK 26.10, ``backend="hip"`` selects the checked rocSOLVER path and
+``backend="hip.bfgs-ase-jacobi-streams-v1"`` selects grouped Jacobi.
+Both are explicit choices. Solver failures are reported to the caller.
+
 FIRE relaxation
 ===============
 
