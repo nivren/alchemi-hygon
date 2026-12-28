@@ -43,6 +43,8 @@
     "symbols": [
       "nvalchemiops.backend.resolve_backend",
       "nvalchemi.data.storage_backend",
+      "nvalchemiops.storage_reference.expand_segments",
+      "Batch.index_select",
       "Batch.put",
       "Batch.defrag",
       "Batch.trim"
@@ -55,11 +57,12 @@
     "tests": "packages/framework/test/compatibility/test_storage_dispatch.py",
     "verification": {
       "dcu_status": "partial",
-      "scope": "BW1000 single device storage",
-      "evidence": "reports/upstream-s32-2026-12.md"
+      "scope": "S8.1 single HCU explicit Torch dispatch, segment expansion, grouped put and defrag",
+      "evidence": "reports/s8-1-storage.md",
+      "prior_evidence": "reports/upstream-s32-2026-12.md"
     },
     "limitations": "Explicit storage only. No HIP or Triton executor admission.",
-    "release_stage": "S3.2 Candidate",
+    "release_stage": "S8.1",
     "class": "B"
   },
   "candidate_neighbors": {

@@ -8,6 +8,7 @@
 | 存储分发 | 旧版 expand_segments 为后端方法。上游重构为多层存储 | 六个入口已注册。LevelStorage._expand_idx 直接分支，put 和 Batch.defrag 分别判断 Torch 预筛选和邻居重定位。S8.1 统一入口，S8.2 核对边界与组语义 |
 | 使用方式 | 旧版默认 Torch 有独立测试 | examples/README.md 明示作用域，scripts/check_cpu_reference.sh 的 Framework 测试统一包裹上下文。S8.3–4 增加独立进程默认入口并保留显式门 |
 | 能量漂移 | 旧版 EnergyDriftMonitorHook 接收 compute_backend | dynamics/hooks/monitors.py 仅从 workflow 取后端。S8.7 恢复独立覆盖并测试未指定时继承、非法值拒绝 |
+| 邻居几何 | 上游统一了位移方向与 COO 索引类型 | 见 [S3.4](upstream-s34-2026-12.md)和[几何契约](../docs/S35_GEOMETRY_CONTRACT.md)。按 r_j−r_i+S@cell 与 int32 验收。S8.7 记录需要适配的历史断言 |
 | 轨迹输出 | 旧应用可读取邻居，新上游 3aedb9d 的 dynamics/sinks.py 明确排除五个可重建邻居字段 | HostMemory 跟随上游。S8.7 核对读取方和重建所需配置，验证重算后的邻居集合、PBC 与 ID，记录迁移办法 |
 | 后端选择 | 旧版具备注册与选择规则，升级后重接注册表 | 当前存储 auto 未准入，hip 也无存储执行器。S8.7 逐操作核对历史准入与当前能力，性能准入见 S8.5–6 |
 | 历史工具 | probes/storage_backend_probe.py 依赖旧类，framework_neighbor_hip_contract.py 依赖 __wrapped__ | S8.7 迁至当前执行器与公共入口，独立构建的 cell key 探针另复现。新旧探针均需核对真实执行路径 |
