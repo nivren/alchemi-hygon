@@ -242,3 +242,54 @@ def test_registered_storage_field_types(dtype):
         storage_kernel("defrag_per_system")(values, mask)
         torch.testing.assert_close(values, values.new_tensor([1, 1, 0]))
         assert mask.tolist() == [False, False, True]
+
+
+def test_storage_build_profile():
+    from nvalchemi.data.storage_backend import _default_storage_backend
+
+    assert _default_storage_backend(None).family == "warp"
+    assert _default_storage_backend("2.13+dtk").family == "torch_reference"
+    expected = "torch_reference" if getattr(torch.version, "__hcu_version__", None) else "warp"
+    initial = current_storage_backend()
+    assert initial.family == expected
+    with pytest.raises(RuntimeError, match="deliberate"):
+        with storage_backend("warp"):
+            assert current_storage_backend().family == "warp"
+            with storage_backend("torch_reference"):
+                raise RuntimeError("deliberate")
+    assert current_storage_backend() is initial
+
+
+@pytest.mark.parametrize("request_name", [None, "torch_reference"])
+def test_storage_refill_and_capacity(request_name):
+    from contextlib import nullcontext
+
+    if request_name is None and not getattr(torch.version, "__hcu_version__", None):
+        pytest.skip("Hygon project default requires HCU Torch")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    scope = nullcontext() if request_name is None else storage_backend(request_name)
+    with scope:
+        assert current_storage_backend().family == "torch_reference"
+        src = Batch.from_data_list(
+            [
+                AtomicData(
+                    positions=torch.full((n, 3), float(i)),
+                    atomic_numbers=torch.full((n,), i + 1, dtype=torch.long),
+                    neighbor_list=torch.tensor([[0, n - 1]], dtype=torch.int64),
+                )
+                for i, n in enumerate((2, 3, 1))
+            ],
+            device=device,
+        )
+        dst = Batch.empty(num_systems=3, num_nodes=5, num_edges=3, template=src, device=device)
+        for initial, accepted in [([False] * 3, [False]*3), ([True] * 3, [True, True, False])]:
+            mask = torch.tensor(initial, device=device)
+            dst.put(src, mask, copied_mask=mask)
+            assert mask.tolist() == accepted
+        dst.defrag(torch.tensor([True, False], device=device))
+        dst.put(src, torch.tensor([False, False, True], device=device))
+        assert dst.positions.device == device
+        assert dst.batch_ptr[:3].tolist() == [0, 3, 4]
+        assert dst.positions[:4, 0].tolist() == [1, 1, 1, 2]
+        assert dst.neighbor_list[:2].tolist() == [[0, 2], [3, 3]]
+        assert dst.index_select(torch.tensor([1, 0], device=device)).batch_ptr.tolist() == [0, 1, 4]
