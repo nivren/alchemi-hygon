@@ -6,9 +6,9 @@ S7.2 复现 S6 分配器失败，固定 FP64、HIP 邻居与 FIRE2，检查输�
 
 ## 本机离线安装
 
-目标为 x86_64 Linux、CPython 3.12、DTK 26.10。依赖已安装的 DTK、OpenMPI、uv、ninja 及海光 Torch、Triton wheel。先核对 [锁文件](../configs/hygon-dcu-213-lock.txt) 的两个 file URL。其他 76 个包须预先放入离线 wheel 目录，可重复指定 -f。锁包含本轮测试依赖。构建使用独立的 Python 3.12 环境，装有 build 1.3.0 和 hatchling 1.27.0。不要复用稳定分支的 .venv。
+目标为 x86_64 Linux、CPython 3.12、DTK 26.10。依赖已安装的 DTK、OpenMPI、uv、ninja 及海光 Torch、Triton wheel。先核对 [锁文件](../configs/hygon-dcu-213-lock.txt) 的两个 file URL。其他 76 个包须预先放入离线 wheel 目录，可重复指定 -f。锁包含本轮测试依赖。构建使用独立的 Python 3.12 环境，装有 build 1.3.0 和 hatchling 1.27.0。独立验收时不要覆盖开发用的 .venv。
 
-以下使用 zsh，在候选根目录运行。BUILD_PY 指向构建环境解释器，OUT 指向新建目录，WHEELS 指向本机第三方 wheel 目录。Bash 请改用 env.sh。
+以下使用 zsh，在仓库根目录运行。BUILD_PY 指向构建环境解释器，OUT 指向新建目录，WHEELS 指向本机第三方 wheel 目录。Bash 请改用 env.sh。
 
 ```bash
 source /opt/dtk-26.10/env.zsh
@@ -73,3 +73,6 @@ timeout 205 "$P" -I probes/upstream_s7_relaxation.py --app "$APP" \
 ```
 
 该策略只约束当前作用域内的 Dynamics。若其他库另建流，仍可能触发相同的分配器问题。需要独立流时，应在应用配置中显式选择 runtime.expandable_segments=false 并重新验证显存与业务负载。
+
+
+配对检查要求使用同版探针重跑两组。记录模型与输入 SHA256、后端、设备、Torch/HIP 版本及去除路径和分配器差异的配置。固定清单预期每 10 步退出一批，共 8 批。每步检查 8 个结构的来源 ID 与活动数，检查 64 个 ID 恰好各入场一次，最后复核终态。记录 ID 需要额外读取设备张量，本轮耗时不作为性能结论。

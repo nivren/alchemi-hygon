@@ -1,11 +1,8 @@
 # 项目背景、兼容性契约与当前交接
 
-> [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成独立 `+dcu` wheel 离线安装与 `hip_caller_stream()` 64 晶体配对复现（`expandable_segments=true` 下退出 0、数值对齐、显存预留下降），并已合入本地 `develop`、同步默认 `.venv` 至 DTK 26.10 / Torch 2.13（原 `9ee1a1a` 与 `.venv.bak-dtk2604` 保留回退能力，未推送远端）。完整长步收敛、多卡与对外发布待后续单独规划。
-
-> [S6 集成评审](../reports/upstream-s6-2026-12.md)建议保留 develop 的 9ee1a1a。候选与旧版的 32 结构短任务已对照。下游应用需显式关闭 expandable_segments 才通过本次实测，默认配置、安装依赖与短任务尾延迟仍需处理。
-
-> [S5 验收](../reports/upstream-s5-2026-12.md)覆盖 01–09 示例、真实变胞弛豫、固定胞 NHC 和 LJ。候选仍在 sync/upstream-2026-12，未合并或推送。
-> 下文为历史交接。
+> [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成。当前开发基线为 `75a0aa1` 合入的 Framework 0.4.0 和 Ops 0.6.0，未推送。旧版 `9ee1a1a` 使用[独立工作树和环境](DEVELOPMENT_ENVIRONMENT.md)。应用默认分配器需显式选择调用方流。长步收敛、多卡与发布仍待验证。
+>
+> 以下为历史交接，当前证据以 [STATUS.md](STATUS.md) 为准。
 
 更新时间：2026-11-29。本文件只保留稳定架构、接口约束和当前交接；完整历史保存在[整理前快照](history/PROJECT_HANDOFF-snapshot-2026-11-06.md)与
 [更早交接记录](history/PROJECT_HANDOFF.md)。当前支持范围以

@@ -118,11 +118,22 @@ source scripts/activate_hygon_env.sh project
 不要在 zsh 中手动 source 只适用于 bash 的 env.sh。GPU 可见性、线程数和超时由每条
 探针/作业命令显式设置，不要把 HIP_VISIBLE_DEVICES 固定写进全局环境脚本。
 
-如需回退核对 `9ee1a1a` 旧基线环境（DTK 26.04 + `.venv.bak-dtk2604`），可执行：
+### 复核旧基线与切换环境
+
+在主仓库根目录执行。旧环境归档 `.venv.bak-dtk2604` 内的激活脚本和命令可能仍引用原 .venv 路径，不要直接激活。首次准备时指定本地旧版第三方 wheel 目录，可重复使用 -f。Torch 2.9 和 Triton 3.3 的本地路径由旧锁文件指定。
 
 ~~~bash
+bash scripts/setup_hygon_legacy.sh --no-index -f "$LEGACY_WHEELS"
 source scripts/activate_hygon_env.sh legacy
+python -c 'import torch, nvalchemi; print(torch.__version__, nvalchemi.__file__)'
+source scripts/activate_hygon_env.sh project
+bash scripts/check_hygon_switch.sh
+zsh scripts/check_hygon_switch.sh
 ~~~
+
+`legacy` 使用 `artifacts/legacy-9ee1a1a` 的 detached 工作树与其目录内重新安装的 .venv。激活只改变当前 shell 环境，不切换主仓库分支或工作目录。需要运行旧版脚本时使用 `"$HYGON_PROJECT_ROOT"` 下的文件。项目与旧环境可通过主仓库的激活脚本往返切换，每次都要启动新的 Python 进程。
+
+冻结依赖时可先执行 `bash scripts/freeze_hygon_env.sh project /tmp/hygon-project.lock`。输出位置支持绝对路径或主仓库相对路径。仅冻结第三方依赖，两个本地项目包单独构建。省略输出参数将更新该模式的共享锁文件。
 
 exploration 模式只用于复现更早的历史探索环境：
 
