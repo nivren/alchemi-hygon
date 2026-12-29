@@ -149,6 +149,15 @@ def test_lbfgs_state_without_warp():
             for f in dataclasses.fields(view):
                 assert getattr(view, f.name) is packed[f.name]
 
+        step = resolve_backend(
+            "torch_reference", operation="lbfgs_step_coord", device="cpu", dtype=torch.float64
+        )
+        positions = torch.zeros(7, 3, dtype=torch.float64)
+        idx = torch.tensor([0, 1, 1, 1, 1, 2, 2], dtype=torch.int32)
+        lbfgs.lbfgs_step_coord(positions, torch.ones_like(positions), state, idx, selection=step)
+        assert state.iteration.tolist() == [0, 0, 0]
+        torch.testing.assert_close(positions.norm(dim=1), positions.new_full((7,), 0.2))
+
         for bad in (torch.tensor([-1, 2]), torch.tensor([1.5]), torch.tensor([2**32])):
             try:
                 _build_state(bad, 2, torch.float64, torch.device("cpu"), selection=selection)

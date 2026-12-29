@@ -15,9 +15,8 @@
 """
 PyTorch bindings for the L-BFGS optimizer.
 
-Fixed-cell state preparation uses :mod:`nvalchemiops.lbfgs`. Pass
-``backend="torch_reference"`` to allocate without Warp. The default binding,
-variable-cell setup and both in-place steps still require upstream Warp.
+Fixed-cell preparation and stepping accept explicit Torch selections through
+:mod:`nvalchemiops.lbfgs`. The default path and variable-cell bindings use Warp.
 
 Functions
 ---------
@@ -36,6 +35,7 @@ import torch
 from nvalchemiops.lbfgs import lbfgs_prepare_state
 
 if TYPE_CHECKING:
+    from nvalchemiops.backend import BackendSelection
     from nvalchemiops.torch.lbfgs import (
         LBFGSCellState,
         LBFGSState,
@@ -68,7 +68,7 @@ __all__ = [
 
 def _lbfgs_coord(*args, **kwargs) -> None:
     """Keep the upstream patch point and defer Warp until execution."""
-    from nvalchemiops.torch.lbfgs import lbfgs_step_coord
+    from nvalchemiops.lbfgs import lbfgs_step_coord
 
     lbfgs_step_coord(*args, **kwargs)
 
@@ -81,10 +81,11 @@ def lbfgs_step_coord(
     *,
     maxstep: float = 0.2,
     curvature_eps: float | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     """Full L-BFGS coordinate-only step.
 
-    Delegates to :func:`nvalchemiops.torch.lbfgs.lbfgs_step_coord`.
+    Delegates to :func:`nvalchemiops.lbfgs.lbfgs_step_coord`.
     Modifies *positions* and *state* in-place.
 
     Parameters
@@ -101,6 +102,8 @@ def lbfgs_step_coord(
         Maximum per-atom displacement per step.  Default 0.2.
     curvature_eps : float, optional
         Curvature-pair acceptance floor; ``None`` picks by dtype.
+    selection : BackendSelection, optional
+        Pre-resolved fixed-cell step backend. Omission preserves Warp.
     """
     _lbfgs_coord(
         positions,
@@ -109,6 +112,7 @@ def lbfgs_step_coord(
         batch_idx,
         maxstep=maxstep,
         curvature_eps=curvature_eps,
+        selection=selection,
     )
 
 

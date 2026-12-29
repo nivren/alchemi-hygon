@@ -428,6 +428,7 @@ assert [item.implementation_id for item in catalog.default_implementations()] ==
     'hip.neighbor.cell_list_torch_geometry-v1',
     'torch_reference.lj_energy_forces-v1',
     'torch_reference.lbfgs-prepare-state-v1',
+    'torch_reference.lbfgs-step-coord-v1',
     'torch_reference.bfgs-ase-v1',
     'hip.bfgs-ase-rocsolver-v1',
     'hip.bfgs-ase-jacobi-streams-v1',

@@ -31,6 +31,18 @@ IMPLEMENTATIONS: tuple[Implementation, ...] = (
         evidence="docs/S9_LBFGS_CONTRACT.md",
     ),
     Implementation(
+        implementation_id="torch_reference.lbfgs-step-coord-v1",
+        operation="lbfgs_step_coord",
+        family="torch_reference",
+        executor="nvalchemiops.lbfgs_reference",
+        entrypoints=("lbfgs_step_coord",),
+        executor_owner="ops",
+        features=frozenset({"fixed_cell", "batch", "heterogeneous"}),
+        default_strategy=True,
+        auto_enabled=False,
+        evidence="docs/S9_LBFGS_CONTRACT.md",
+    ),
+    Implementation(
         implementation_id="torch_reference.bfgs-ase-v1",
         operation="bfgs_ase_compat",
         family="torch_reference",

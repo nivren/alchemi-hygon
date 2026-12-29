@@ -57,7 +57,7 @@ class LBFGSState:
         """Capacity of each history ring."""
         return self.s_history.shape[1]
 
-    def validate(self) -> None:
+    def validate(self, **inputs: torch.Tensor) -> None:
         """Check storage metadata without reading values or synchronizing devices."""
         if (
             self.x_base.ndim != 2
@@ -96,15 +96,17 @@ class LBFGSState:
 
         # Disjoint views into one packed Batch allocation are allowed.
         spans = []
-        for field in fields(self):
-            value = getattr(self, field.name)
+        buffers = [(field.name, getattr(self, field.name)) for field in fields(self)]
+        for name, value in [*buffers, *inputs.items()]:
+            if value.requires_grad:
+                raise ValueError(f"{name} requires gradients on a forward-only path")
             if value.numel():
                 start = value.data_ptr()
-                spans.append((start, start + value.nbytes, field.name))
+                spans.append((start, start + value.nbytes, name))
         spans.sort()
         for left, right in zip(spans, spans[1:]):
             if left[1] > right[0]:
-                raise ValueError(f"LBFGSState.{left[2]} overlaps {right[2]}")
+                raise ValueError(f"L-BFGS {left[2]} overlaps {right[2]}")
 
 
 def _legacy_prepare(*args, **kwargs) -> LBFGSState:
@@ -112,6 +114,56 @@ def _legacy_prepare(*args, **kwargs) -> LBFGSState:
     from nvalchemiops.torch.lbfgs import lbfgs_prepare_state as prepare
 
     return prepare(*args, **kwargs)
+
+
+def _select(
+    operation: str,
+    target: torch.device,
+    dtype: torch.dtype,
+    backend: str | None,
+    selection: BackendSelection | None,
+) -> BackendSelection:
+    """Validate a pre-resolved choice against this operation and actual tensors."""
+    if selection is None:
+        selection = resolve_backend(
+            backend,
+            operation=operation,
+            dtype=dtype,
+            device=target,
+            features=_FEATURES,
+        )
+    else:
+        impl = DEFAULT_IMPLEMENTATION_REGISTRY.get(selection.implementation_id)
+        precision = str(dtype).removeprefix("torch.")
+        if backend is not None and backend not in (
+            selection.family,
+            selection.implementation_id,
+        ):
+            raise BackendUnavailableError("backend conflicts with L-BFGS selection")
+        if (
+            selection.operation != operation
+            or selection.device not in ("unspecified", target.type)
+            or selection.dtype not in (None, precision)
+            or selection.gradient_order != 0
+            or impl is None
+            or impl.family != selection.family
+            or impl.strategy != selection.strategy
+            or impl.operation not in ("*", operation)
+            or (
+                impl.operation != "*"
+                and not impl.supports(
+                    device=target.type,
+                    dtype=precision,
+                    gradient_order=0,
+                    features=_FEATURES | frozenset(selection.features),
+                )
+            )
+        ):
+            raise BackendUnavailableError(
+                "L-BFGS selection does not match the requested operation"
+            )
+
+    return selection
 
 
 def lbfgs_prepare_state(
@@ -130,45 +182,7 @@ def lbfgs_prepare_state(
     allocation. num_dofs counts vector rows, not Cartesian components.
     """
     target = torch.get_default_device() if device is None else torch.device(device)
-    if selection is None:
-        selection = resolve_backend(
-            backend,
-            operation="lbfgs_prepare_state",
-            dtype=dtype,
-            device=target,
-            features=_FEATURES,
-        )
-    else:
-        impl = DEFAULT_IMPLEMENTATION_REGISTRY.get(selection.implementation_id)
-        precision = str(dtype).removeprefix("torch.")
-        if backend is not None and backend not in (
-            selection.family,
-            selection.implementation_id,
-        ):
-            raise BackendUnavailableError("backend conflicts with L-BFGS selection")
-        if (
-            selection.operation != "lbfgs_prepare_state"
-            or selection.device not in ("unspecified", target.type)
-            or selection.dtype not in (None, precision)
-            or selection.gradient_order != 0
-            or impl is None
-            or impl.family != selection.family
-            or impl.strategy != selection.strategy
-            or impl.operation not in ("*", "lbfgs_prepare_state")
-            or (
-                impl.operation != "*"
-                and not impl.supports(
-                    device=target.type,
-                    dtype=precision,
-                    gradient_order=0,
-                    features=_FEATURES | frozenset(selection.features),
-                )
-            )
-        ):
-            raise BackendUnavailableError(
-                "L-BFGS selection does not match the requested state"
-            )
-
+    selection = _select("lbfgs_prepare_state", target, dtype, backend, selection)
     return execute_selected(
         selection,
         "lbfgs_prepare_state",
@@ -178,4 +192,46 @@ def lbfgs_prepare_state(
         dtype=dtype,
         device=device,
         history_size=history_size,
+    )
+
+
+def _legacy_step(*args, **kwargs) -> None:
+    """Import the original Torch binding only for the legacy executor."""
+    from nvalchemiops.torch.lbfgs import lbfgs_step_coord as step
+
+    step(*args, **kwargs)
+
+
+def lbfgs_step_coord(
+    positions: torch.Tensor,
+    forces: torch.Tensor,
+    state: LBFGSState,
+    batch_idx: torch.Tensor,
+    *,
+    maxstep: float = 0.2,
+    curvature_eps: float | None = None,
+    compute_reductions: bool = True,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
+) -> None:
+    """Advance positions and fixed-cell history in place using the current forces.
+
+    Pass backend="torch_reference" or its step selection for device-local Torch.
+    Forces and sorted int32 system indices are read only. With compute_reductions
+    disabled the caller supplies per-system squared force norms in state.gg.
+    """
+    selection = _select(
+        "lbfgs_step_coord", positions.device, positions.dtype, backend, selection
+    )
+    execute_selected(
+        selection,
+        "lbfgs_step_coord",
+        _legacy_step,
+        positions,
+        forces,
+        state,
+        batch_idx,
+        maxstep=maxstep,
+        curvature_eps=curvature_eps,
+        compute_reductions=compute_reductions,
     )
