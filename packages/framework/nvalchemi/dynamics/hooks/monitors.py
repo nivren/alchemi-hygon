@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from loguru import logger
 
+from nvalchemiops.backend import validate_backend_name
+
 from nvalchemi._serialization import MeasurementRecord
 from nvalchemi.data import Batch
 from nvalchemi.dynamics.base import DynamicsStage
@@ -110,6 +112,9 @@ class EnergyDriftMonitorHook:
         Whether to include kinetic energy in the total energy
         calculation. Set to ``False`` if only monitoring potential
         energy drift (e.g. for optimizers). Default ``True``.
+    compute_backend : str | None, optional
+        Override kinetic energy dispatch for this hook. None inherits the
+        workflow backend.
 
     Attributes
     ----------
@@ -168,7 +173,10 @@ class EnergyDriftMonitorHook:
         frequency: int = 1,
         include_kinetic: bool = True,
         stage: Enum = DynamicsStage.AFTER_STEP,
+        compute_backend: str | None = None,
     ) -> None:
+        validate_backend_name(compute_backend)
+        self.compute_backend = compute_backend
         self.frequency = frequency
         self.stage = stage
         self.threshold = threshold
@@ -247,7 +255,10 @@ class EnergyDriftMonitorHook:
                 "or inflight dynamics because reference energies and elapsed "
                 "steps must be tracked per system."
             )
-        self._check_drift(ctx.batch, ctx.step_count, ctx.global_rank or 0, getattr(getattr(ctx, "workflow", None), "backend", None))
+        backend = self.compute_backend
+        if backend is None:
+            backend = getattr(getattr(ctx, "workflow", None), "backend", None)
+        self._check_drift(ctx.batch, ctx.step_count, ctx.global_rank or 0, backend)
 
 
 def total_momentum(batch: Batch) -> Float[torch.Tensor, "G 3"]:

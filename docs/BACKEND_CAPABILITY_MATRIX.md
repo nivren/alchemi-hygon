@@ -1,6 +1,6 @@
 # 后端能力矩阵
 
-更新时间：2026-11-06（本次仅更新BFGS集成状态）。此表是 registry 当前的真实登记，不替代 `FEATURE_COMPATIBILITY.yaml` 的完整特性契约。
+存储更新至 2026-12-29。其余各项为 2026-11-06 历史快照。当前能力以注册表和 [功能契约](FEATURE_COMPATIBILITY.yaml) 的候选版条目为准。
 
 | operation | Torch reference 已登记宽度 | 梯度 | `auto` 当前选择 | HCU 证据 |
 | --- | --- | --- | --- | --- |
@@ -45,9 +45,9 @@ M1 当时未登记变胞 capability；M3 已新增 `torch_reference.fire2-cell-v
 仍保留。两种优化器冻结 stress selection，FIRE2 同时冻结 cell_tools selection。
 M3 单步/解析势 HCU 与 MPA-0 CPU 三步证据单列，不代表目标模型 HCU 或生产实现。
 
-## 数据层默认
+## 数据层默认（S8）
 
-`LevelStorage(..., backend=None)` 使用 `TorchStorageBackend`。这是无 Warp 数据模型和 HCU 路径的正式默认；`WarpStorageBackend` 必须显式传入。`WARP-EQUIV-001` 在没有 Warp 的环境为 strict xfail，在 NVIDIA/Warp 环境运行同一 put 合同对照。
+当前锁定的 Framework 0.4.0 通过 `storage_backend` 选择 Batch 和 LevelStorage 的执行器。海光 Torch 构建默认 `torch_reference.storage-v1`。可显式请求 `torch_reference`（CPU、设备）或 `hip`（gfx936 单卡、前向、分段原生与设备内 Torch 组合）。显式 None 和 warp 走上游，缺 Warp 时在依赖入口报错。存储 auto 未准入。见[存储契约](S32_STORAGE_CONTRACT.md)及[验收](../reports/s8-m2.md)。
 
 ## Warp-only 白名单
 

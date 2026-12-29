@@ -171,3 +171,40 @@ def test_disable_periodicity_clears_cached_matrix_shifts(device):
     hook(ctx, None)
     assert batch.num_neighbors.tolist() == [0, 0]
     assert "neighbor_matrix_shifts" not in batch._atoms_group
+
+
+def test_host_memory_rebuilds_periodic_neighbors_in_saved_order():
+    from nvalchemi.dynamics.sinks import HostMemory
+
+    batch = Batch.from_data_list(
+        [
+            AtomicData(
+                positions=torch.tensor([[0.125, 0, 0], [1.875, 0, 0]]),
+                atomic_numbers=torch.tensor([1, 8]),
+                cell=(2 * torch.eye(3)).unsqueeze(0),
+                pbc=torch.tensor([[True, False, False]]),
+            )
+            for _ in range(2)
+        ],
+        device="cpu",
+    )
+
+    batch.add_key("system_id", [torch.tensor([7]), torch.tensor([3])], level="system")
+
+    def build(data):
+        compute_neighbors(
+            data, cutoff=0.5, format=NeighborListFormat.COO, backend="torch_reference"
+        )
+        return data.neighbor_list.clone(), data.neighbor_list_shifts.clone()
+
+    edges, shifts = build(batch)
+    assert len(edges) == 4 and shifts.any()
+    sink = HostMemory(capacity=2)
+    sink.write(batch)
+    restored = sink.read()
+    assert "neighbor_list" not in restored
+    assert torch.equal(batch.neighbor_list, edges)
+    assert restored.system_id.flatten().tolist() == [7, 3]
+    actual_edges, actual_shifts = build(restored)
+    torch.testing.assert_close(actual_edges, edges)
+    torch.testing.assert_close(actual_shifts, shifts)

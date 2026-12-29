@@ -228,3 +228,25 @@ def test_lj_dispatcher_consumes_framework_selection(monkeypatch: pytest.MonkeyPa
     assert returned is selection
     assert atomic.shape == (2,)
     assert forces.shape == (2, 3)
+
+
+@pytest.mark.parametrize("override", [None, "torch_reference"])
+def test_energy_drift_independent_compute_backend(override):
+    from nvalchemi.dynamics.hooks.monitors import EnergyDriftMonitorHook
+
+    hook = EnergyDriftMonitorHook(threshold=1.0, compute_backend=override)
+    batch = SimpleNamespace(
+        energy=torch.zeros(1, 1),
+        velocities=torch.ones(2, 3),
+        atomic_masses=torch.ones(2, 1),
+        batch_idx=torch.zeros(2, dtype=torch.long),
+        num_graphs=1,
+    )
+    ctx = SimpleNamespace(
+        batch=batch, active_graph_mask=None, step_count=0, global_rank=0,
+        workflow=SimpleNamespace(backend="warp" if override else "torch_reference"),
+    )
+    hook(ctx, hook.stage)
+    assert hook._reference_total_energy.item() == 3.0
+    with pytest.raises(ValueError):
+        EnergyDriftMonitorHook(threshold=1.0, compute_backend="")

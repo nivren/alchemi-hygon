@@ -442,6 +442,7 @@ assert [item.implementation_id for item in catalog.default_implementations()] ==
     'torch_reference.periodic_wrap-v1',
     'torch_reference.segmented_reduce-v1',
     'torch_reference.storage-v1',
+    'hip.storage-v1',
 ]
 """
     environment = dict(os.environ)

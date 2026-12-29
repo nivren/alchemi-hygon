@@ -43,7 +43,7 @@ import torch
 from tensordict import TensorDict
 from torch import Tensor
 
-from nvalchemi.data.storage_backend import current_storage_backend, storage_kernel
+from nvalchemi.data.storage_backend import storage_kernel, storage_policy
 from torch import distributed as dist
 from torch.distributed import ProcessGroup, Work
 
@@ -2016,10 +2016,7 @@ class Batch(DataMixin):
         self._prevalidate_buffer_defrag()
         if "group_idx" in self:
             _complete_group_mask(self.group_layout, copied_mask)
-        rebase = (
-            current_storage_backend().family == "torch_reference"
-            and "neighbor_list" in self
-        )
+        rebase = "neighbor_list" in self and storage_policy().rebase_neighbors_after_defrag
         if rebase:
             old_atoms = self.batch_ptr.clone()
             old_edges = self.level_ptr("edges").clone()

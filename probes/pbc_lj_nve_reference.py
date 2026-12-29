@@ -41,7 +41,7 @@ def _evaluate(
         pbc=torch.tensor([[True, False, False]], device=positions.device),
     )
     batch = Batch.from_data_list([data])
-    NeighborListHook.__call__.__wrapped__(hook, HookContext(batch=batch), hook.stage)
+    hook(HookContext(batch=batch), hook.stage)
     output = model(batch)
     return output["energy"].sum(), output["forces"]
 

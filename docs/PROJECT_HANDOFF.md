@@ -1,5 +1,7 @@
 # 项目背景、兼容性契约与当前交接
 
+> [S8 M1](../reports/s8-m1.md) 和 [M2](../reports/s8-m2.md) 已验收。存储实现基线 fd4a531，正式包仍为 Framework 0.4.0 与 Ops 0.6.0 的成对海光构建。无上下文海光入口走 Torch，可显式选择 gfx936 HIP。见 [S8](S8_PLAN.md) 和[工程契约](S32_STORAGE_CONTRACT.md)。应用分配器配置仍按下述 S7 记录。
+
 > [S7.1–S7.2 验证](../reports/upstream-s7-2026-12.md)已完成。当前开发基线为 `75a0aa1` 合入的 Framework 0.4.0 和 Ops 0.6.0，未推送。旧版 `9ee1a1a` 使用[独立工作树和环境](DEVELOPMENT_ENVIRONMENT.md)。应用默认分配器需显式选择调用方流。长步收敛、多卡与发布仍待验证。
 >
 > 以下为历史交接，当前证据以 [STATUS.md](STATUS.md) 为准。

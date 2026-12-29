@@ -145,6 +145,7 @@ if [[ "$_hygon_mode" == "project" ]]; then
     export NVALCHEMI_HIP_BATCH_QUERY_GEOMETRY_BUILD_DIR="${NVALCHEMI_HIP_BATCH_QUERY_GEOMETRY_BUILD_DIR:-$_hygon_hip_cache/nvalchemi_batch_query_geometry_hip}"
     export NVALCHEMI_HIP_BFGS_EIGH_BUILD_DIR="${NVALCHEMI_HIP_BFGS_EIGH_BUILD_DIR:-$_hygon_hip_cache/nvalchemi_bfgs_eigh_hip}"
     export NVALCHEMI_HIP_BFGS_JACOBI_BUILD_DIR="${NVALCHEMI_HIP_BFGS_JACOBI_BUILD_DIR:-$_hygon_hip_cache/nvalchemi_bfgs_jacobi_hip}"
+    export NVALCHEMI_HIP_STORAGE_BUILD_DIR="${NVALCHEMI_HIP_STORAGE_BUILD_DIR:-$_hygon_hip_cache/nvalchemi_storage_hip}"
     unset _hygon_hip_cache
 else
     unset NVALCHEMI_HIP_BATCH_CELL_KEY_COUNT_BUILD_DIR
@@ -155,6 +156,7 @@ else
     unset NVALCHEMI_HIP_BATCH_QUERY_GEOMETRY_BUILD_DIR
     unset NVALCHEMI_HIP_BFGS_EIGH_BUILD_DIR
     unset NVALCHEMI_HIP_BFGS_JACOBI_BUILD_DIR
+    unset NVALCHEMI_HIP_STORAGE_BUILD_DIR
 fi
 
 export HYGON_PROJECT_ROOT="$_hygon_project_root"

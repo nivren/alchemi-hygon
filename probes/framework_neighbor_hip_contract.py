@@ -98,10 +98,6 @@ def _unsupported_requests(data: list[AtomicData]) -> dict[str, str]:
             backend="hip",
             method="cell_list",
         ),
-        "periodic_skin": lambda: NeighborListHook(
-            NeighborConfig(cutoff=0.6, format=NeighborListFormat.MATRIX),
-            skin=0.5, backend="hip", method="cell_list",
-        )(HookContext(batch=periodic), None),
         "no_pbc": lambda: compute_neighbors(
             Batch.from_data_list(
                 [
@@ -248,23 +244,22 @@ def _empty_input(device: torch.device) -> dict[str, object]:
     }
 
 
-def _repeat_hook(data: list[AtomicData]) -> dict[str, object]:
+def _repeat_hook(data: list[AtomicData], skin: float = 0.0) -> dict[str, object]:
     batch = Batch.from_data_list(data)
     hook = NeighborListHook(
         NeighborConfig(cutoff=0.6, format=NeighborListFormat.MATRIX),
         max_neighbors=256,
         method="cell_list",
         backend="hip",
-        skin=0.0,
+        skin=skin,
     )
-    eager_call = NeighborListHook.__call__.__wrapped__  # type: ignore[attr-defined]
-    eager_call(hook, HookContext(batch=batch), None)
+    hook(HookContext(batch=batch), None)
     first = (
         batch.neighbor_matrix.clone(),
         batch.num_neighbors.clone(),
         batch.neighbor_matrix_shifts.clone(),
     )
-    eager_call(hook, HookContext(batch=batch), None)
+    hook(HookContext(batch=batch), None)
     torch.testing.assert_close(batch.neighbor_matrix, first[0])
     torch.testing.assert_close(batch.num_neighbors, first[1])
     torch.testing.assert_close(batch.neighbor_matrix_shifts, first[2])
@@ -329,6 +324,7 @@ def main() -> None:
     }
     results["unsupported_requests"] = _unsupported_requests(data)
     results["repeated_hook"] = _repeat_hook(data)
+    results["repeated_skin_hook"] = _repeat_hook(data, skin=0.5)
     torch.cuda.synchronize()
     print(
         json.dumps(

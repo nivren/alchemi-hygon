@@ -94,7 +94,7 @@ import torch
 from tensordict import TensorDict
 from torch import Tensor
 
-from nvalchemi.data.storage_backend import storage_kernel, current_storage_backend
+from nvalchemi.data.storage_backend import storage_kernel, storage_policy
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -1985,34 +1985,7 @@ class SegmentedLevelStorage(BaseLevelStorage):
                         )
 
         seg_idx = self._normalize_segment_index(idx)
-        if self.device.type == "cuda" and current_storage_backend().family == "warp":
-            self._lazy_init_batch_ptr()
-            return _expand_segments_warp(seg_idx, self._batch_ptr, torch.int64)
-
-        else:
-            starts = self.batch_ptr[seg_idx].to(torch.int64)
-            ends = self.batch_ptr[seg_idx + 1].to(torch.int64)
-            lengths = ends - starts
-            total = int(torch.sum(lengths, dtype=torch.int64).item())
-            if total < 0 or total > _INT32_MAX:
-                raise OverflowError(
-                    f"Selected element count {total} is outside the supported int32 range "
-                    f"({_INT32_MAX})"
-                )
-            if total == 0:
-                return torch.empty(0, device=self.device, dtype=torch.int64)
-
-            repeated_starts = torch.repeat_interleave(
-                starts, lengths, output_size=total
-            )
-            cum_lengths = torch.cumsum(lengths, 0, dtype=torch.int64)
-            prefix = torch.repeat_interleave(
-                cum_lengths - lengths,
-                lengths,
-                output_size=total,
-            )
-            local = torch.arange(total, device=self.device, dtype=torch.int64) - prefix
-            return repeated_starts + local
+        return storage_kernel("expand_segments")(seg_idx, self.batch_ptr)
 
     def _select_segment_lengths(self, idx: IndexType) -> Tensor:
         """Return segment_lengths for the selected segments."""
@@ -2427,7 +2400,7 @@ class SegmentedLevelStorage(BaseLevelStorage):
         # A buffer source keeps spare pointer slots past its n_seg segments.
         # The kernels size their launch from the pointer they are given, so
         # pass only the occupied boundaries to match the n_seg-long mask.
-        if num_selected is None and current_storage_backend().family == "torch_reference":
+        if num_selected is None and storage_policy().prefilter_segmented_put:
             fit = torch.empty_like(mask)
             self.compute_put_per_system_fit_mask(src, mask, fit)
             mask = fit

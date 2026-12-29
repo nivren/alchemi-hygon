@@ -110,9 +110,10 @@ dtype、梯度等级和实际 benchmark。
 `auto_enabled` 是单独的自动准入标记。HIP neighbor 的标记为 False，显式 family 和精确
 implementation ID 均可选择它，但 `auto` 不选择它。新 capability 验证不自动等于性能准入。
 
-数据层例外：`LevelStorage` 默认使用 `TorchStorageBackend`，以保证基础数据导入不初始化
-Warp；`WarpStorageBackend` 必须显式传入并作为 NVIDIA 对照。完整宽度矩阵和 Warp-only
-白名单见 [BACKEND_CAPABILITY_MATRIX.md](BACKEND_CAPABILITY_MATRIX.md)。
+存储未指定时按 Torch 构建标志选择。海光默认 torch_reference，其他构建保持上游。
+显式 `storage_backend(None)` 或 `storage_backend("warp")` 进入上游，显式
+`storage_backend("hip")` 在 gfx936 上加载原生扩展。该作用域内所有相关输入需位于同一
+海光设备。布局、登记和流要求见 [S32](S32_STORAGE_CONTRACT.md)。
 
 ### 3.2 Torch reference
 
