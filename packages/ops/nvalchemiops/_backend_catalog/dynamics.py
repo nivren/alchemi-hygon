@@ -19,6 +19,18 @@ from nvalchemiops._backend_types import Implementation
 
 IMPLEMENTATIONS: tuple[Implementation, ...] = (
     Implementation(
+        implementation_id="torch_reference.lbfgs-prepare-state-v1",
+        operation="lbfgs_prepare_state",
+        family="torch_reference",
+        executor="nvalchemiops.lbfgs_reference",
+        entrypoints=("lbfgs_prepare_state",),
+        executor_owner="ops",
+        features=frozenset({"fixed_cell", "batch", "heterogeneous"}),
+        default_strategy=True,
+        auto_enabled=False,
+        evidence="docs/S9_LBFGS_CONTRACT.md",
+    ),
+    Implementation(
         implementation_id="torch_reference.bfgs-ase-v1",
         operation="bfgs_ase_compat",
         family="torch_reference",

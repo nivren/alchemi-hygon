@@ -62,6 +62,8 @@ from nvalchemi.dynamics.hooks.cell_align import AlignCellHook, _aligned_periodic
 from nvalchemi.hooks.periodic import WrapPeriodicHook
 
 if TYPE_CHECKING:
+    from nvalchemiops.backend import BackendSelection
+
     from nvalchemi.dynamics._ops.lbfgs import LBFGSCellState, LBFGSState
     from nvalchemi.dynamics.base import ConvergenceHook
     from nvalchemi.hooks import Hook
@@ -200,11 +202,19 @@ def _build_state(
     dtype: torch.dtype,
     dev: torch.device,
     *,
+    selection: BackendSelection | None = None,
     cell: torch.Tensor | None = None,
     cell_force_scale: float = 1.0,
 ) -> Batch:
-    from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_cell_state
     from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_state
+
+    if selection is not None:
+        if cell is not None:
+            raise NotImplementedError("L-BFGS backend selection supports fixed cells only")
+        if atoms_per_system.ndim != 1 or atoms_per_system.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected a vector of integer atom counts")
+        if ((atoms_per_system < 0) | (atoms_per_system > torch.iinfo(torch.int32).max)).any():
+            raise ValueError("system counts must fit non-negative int32 segments")
 
     segments = atoms_per_system.to(torch.int32) + (0 if cell is None else 2)
     opt = lbfgs_prepare_state(
@@ -213,10 +223,13 @@ def _build_state(
         dtype=dtype,
         device=dev,
         history_size=history_size,
+        selection=selection,
     )
     system = {k: getattr(opt, k) for k in _PER_SYSTEM}
     dofs = {k: getattr(opt, k) for k in _PER_DOF}
     if cell is not None:
+        from nvalchemi.dynamics._ops.lbfgs import lbfgs_prepare_cell_state
+
         atom_ptr = torch.nn.functional.pad(
             atoms_per_system.cumsum(0, dtype=torch.int32), (1, 0)
         )

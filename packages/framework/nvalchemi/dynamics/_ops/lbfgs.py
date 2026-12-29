@@ -15,16 +15,9 @@
 """
 PyTorch bindings for the L-BFGS optimizer.
 
-Delegates to :mod:`nvalchemiops.torch.lbfgs`, which registers its own
-``torch.library`` custom ops (``nvalchemiops::lbfgs_step`` and friends
-self-register with their ``mutates_args``) — there is nothing to
-re-register here, the same pass-through shape :mod:`.fire`'s
-``fire2_step_coord``/``fire2_step_coord_cell`` use for FIRE2.  What this
-module earns its place for instead: it is the one place in the toolkit
-that imports from ``nvalchemiops.torch.lbfgs``, so it is where the
-docstrings live, where :class:`~nvalchemiops.torch.lbfgs.LBFGSState` and
-:class:`~nvalchemiops.torch.lbfgs.LBFGSCellState` get re-exported, and
-the patch point the tests use.
+Fixed-cell state preparation uses :mod:`nvalchemiops.lbfgs`. Pass
+``backend="torch_reference"`` to allocate without Warp. The default binding,
+variable-cell setup and both in-place steps still require upstream Warp.
 
 Functions
 ---------
@@ -36,19 +29,32 @@ lbfgs_step_coord_cell
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+from typing import TYPE_CHECKING
+
 import torch
-from nvalchemiops.torch.lbfgs import (
-    LBFGSCellState,
-    LBFGSState,
-    lbfgs_prepare_cell_state,
-    lbfgs_prepare_state,
-)
-from nvalchemiops.torch.lbfgs import (
-    lbfgs_step_coord as _lbfgs_coord,
-)
-from nvalchemiops.torch.lbfgs import (
-    lbfgs_step_coord_cell as _lbfgs_coord_cell,
-)
+from nvalchemiops.lbfgs import lbfgs_prepare_state
+
+if TYPE_CHECKING:
+    from nvalchemiops.torch.lbfgs import (
+        LBFGSCellState,
+        LBFGSState,
+        lbfgs_prepare_cell_state,
+    )
+
+
+def __getattr__(name: str):
+    """Preserve upstream state identity when Warp is installed."""
+    if name == "LBFGSState" and find_spec("warp") is None:
+        from nvalchemiops.lbfgs import LBFGSState
+
+        return LBFGSState
+    if name in {"LBFGSState", "LBFGSCellState", "lbfgs_prepare_cell_state"}:
+        import nvalchemiops.torch.lbfgs as lbfgs
+
+        return getattr(lbfgs, name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "LBFGSCellState",
@@ -58,6 +64,13 @@ __all__ = [
     "lbfgs_step_coord",
     "lbfgs_step_coord_cell",
 ]
+
+
+def _lbfgs_coord(*args, **kwargs) -> None:
+    """Keep the upstream patch point and defer Warp until execution."""
+    from nvalchemiops.torch.lbfgs import lbfgs_step_coord
+
+    lbfgs_step_coord(*args, **kwargs)
 
 
 def lbfgs_step_coord(
@@ -97,6 +110,13 @@ def lbfgs_step_coord(
         maxstep=maxstep,
         curvature_eps=curvature_eps,
     )
+
+
+def _lbfgs_coord_cell(*args, **kwargs) -> None:
+    """Keep the upstream patch point and defer Warp until execution."""
+    from nvalchemiops.torch.lbfgs import lbfgs_step_coord_cell
+
+    lbfgs_step_coord_cell(*args, **kwargs)
 
 
 def lbfgs_step_coord_cell(

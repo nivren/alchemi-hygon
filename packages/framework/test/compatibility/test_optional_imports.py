@@ -114,3 +114,62 @@ def test_public_batch_grouping():
     assert batch.positions.shape == (9, 3)
     assert batch.group_idx.tolist() == [0, 0, 1, 1, 1]
     assert batch.group_layout.graph_rank.tolist() == [0, 1, 0, 1, 2]
+
+
+def test_lbfgs_state_without_warp():
+    """Import and allocate through the actual framework bridge in isolation."""
+    run_isolated("""
+        import dataclasses
+        import sys
+        sys.modules["warp"] = None
+        import torch
+        from nvalchemi.dynamics._ops import lbfgs
+        from nvalchemiops.backend import resolve_backend
+
+        selection = resolve_backend(
+            "torch_reference", operation="lbfgs_prepare_state",
+            device="cpu", dtype=torch.float64, features={"fixed_cell", "batch"},
+        )
+        state = lbfgs.lbfgs_prepare_state(7, 3, selection=selection, device="cpu")
+        assert isinstance(state, lbfgs.LBFGSState)
+        assert state.num_systems == 3 and state.num_dofs == 7
+        from nvalchemi.dynamics.optimizers.lbfgs import _build_state, _DOF_LEVEL, _ops_state
+
+        for counts in ([1, 4, 2], [0, 3, 0], []):
+            packed = _build_state(
+                torch.tensor(counts, dtype=torch.int64), 2, torch.float64,
+                torch.device("cpu"), selection=selection,
+            )
+            groups = packed._storage.groups
+            assert set(groups) == {"system", _DOF_LEVEL}
+            assert groups[_DOF_LEVEL].segment_lengths.tolist() == counts
+            view = _ops_state(packed)
+            view.validate()
+            assert (view.num_dofs, view.num_systems) == (sum(counts), len(counts))
+            for f in dataclasses.fields(view):
+                assert getattr(view, f.name) is packed[f.name]
+
+        for bad in (torch.tensor([-1, 2]), torch.tensor([1.5]), torch.tensor([2**32])):
+            try:
+                _build_state(bad, 2, torch.float64, torch.device("cpu"), selection=selection)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid segment count was accepted")
+        try:
+            _build_state(torch.tensor([1]), 2, torch.float64, torch.device("cpu"),
+                         selection=selection, cell=torch.eye(3)[None])
+        except NotImplementedError:
+            pass
+        else:
+            raise AssertionError("fixed-cell selection accepted cell state")
+        assert "nvalchemiops.torch.lbfgs" not in sys.modules
+        assert "nvalchemiops.dynamics.optimizers.lbfgs" not in sys.modules
+        for prepare in (lambda: lbfgs.lbfgs_prepare_state(7, 3), lambda: lbfgs.lbfgs_prepare_cell_state):
+            try:
+                prepare()
+            except ModuleNotFoundError as exc:
+                assert exc.name == "warp"
+            else:
+                raise AssertionError("Warp dependency was silently bypassed")
+    """)
