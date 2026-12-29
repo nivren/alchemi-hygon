@@ -594,7 +594,7 @@
         "scope": "CPU grouping, masking, hooks, permutation, restart, native admission, fused transitions. Single DCU FP32/FP64 harmonic relaxation and CPU trajectory parity, FP64 six-system refill.",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Variable cell, Warp parity, real-model long runs and performance pending.",
+      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Public variable-cell integration, Warp parity, real-model long runs and performance pending. See S9-LBFGS-CELL-001 for the Ops step.",
       "release_stage": "S9 M1"
     },
     {
@@ -656,8 +656,41 @@
         "scope": "CPU FP32/FP64 dense inverse comparison and edge cases, single DCU non-default stream for seven ragged steps at history size two",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Eager only. Batch validation synchronizes one scalar. See S9-LBFGS-001 for the public optimizer lifecycle. Warp parity, variable cell and performance pending.",
+      "limitations": "Eager only. Batch validation synchronizes one scalar. See S9-LBFGS-001 for the public optimizer lifecycle. See S9-LBFGS-CELL-001 for coupled steps. Warp parity and performance pending.",
       "release_stage": "S9 M1"
+    },
+    {
+      "id": "S9-LBFGS-CELL-001",
+      "scenario": "Variable-cell L-BFGS on aligned column cells with heterogeneous packed segments",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemiops.lbfgs.LBFGSCellState",
+        "nvalchemiops.lbfgs.lbfgs_prepare_cell_state",
+        "nvalchemiops.lbfgs.lbfgs_step_coord_cell",
+        "nvalchemi.dynamics._ops.lbfgs.lbfgs_step_coord_cell"
+      ],
+      "contract": "docs/S9_LBFGS_CONTRACT.md",
+      "dependencies": "Torch FP32/FP64 on CPU or CUDA/HIP. Warp required on legacy path.",
+      "backend": "Explicit torch_reference.lbfgs-prepare-cell-state-v1 and torch_reference.lbfgs-step-coord-cell-v1 with shared history allocator. Legacy Warp default.",
+      "gradient": "Eager forward only, mutates positions, cells, scratch and history",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_lbfgs_cell.py",
+        "packages/ops/test/torch/test_lbfgs_oracle.py",
+        "packages/ops/test/torch/test_backend_registry.py",
+        "packages/framework/test/compatibility/test_optional_imports.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU virtual work, analytic cancellation, failure atomicity and dispatch. FP32/FP64 CPU and single DCU non-default stream versus dense FP64 inverse on two skew cells for seven steps.",
+        "evidence": "docs/STATUS.md"
+      },
+      "limitations": "Each system requires atoms and an aligned invertible cell. Topology, scale and reference must stay fixed. Public LBFGSVariableCell and FIRE2 handoff pending S9.5. Warp parity and application convergence pending.",
+      "release_stage": "S9 M2"
     }
   ],
   "features": [

@@ -115,3 +115,17 @@ optimizer.run(batch, n_steps=20)
 ```
 
 示例使用已提供的力模型与定胞 Batch。这里的 20 是步数预算。需要按力退出时配置 Framework 收敛钩子，见[公开入口测试](../packages/framework/test/compatibility/test_lbfgs_reference.py)。连续轨迹中同一体系的原子顺序固定。环指针和历史数组随体系一起保存，使用不同的设备或精度恢复时须按目标批次重新初始化并核对支持精度。独立变胞接口见 S9.4–5。
+
+## S9.4 变胞状态与原位步进
+
+沿用上文变胞单位、列向量和参考系。以锁定 Ops 的 `_lbfgs_cell_chart_kernel`、`_lbfgs_pack_kernel`、`_lbfgs_cell_trust_region_kernel` 和 `_lbfgs_unpack_cell_kernel` 为准。显式 `torch_reference` 在 CPU 或 CUDA/HIP 的当前 Torch 流上用同一 FP32/FP64 精度执行。两项操作各自解析，支持预解析选择，默认与显式 Warp 延迟调用上游 Torch 绑定。仅 eager 前向，拒绝梯度、auto 和未登记能力。邻居表与周期折回由调用方负责。
+
+- `lbfgs_prepare_cell_state(atom_ptr, cell, *, cell_force_scale=1.0, dtype=torch.float64, device=None, alignment_atol=None, backend=None, selection=None)` 接收从零严格递增的 int32 [B+1] 指针和有限、可逆、对齐的晶胞。B≥1，P=N+2B 须能用 int32 索引。按上游字段顺序保存独立参考晶胞、逆、正有限 kappa、扩展索引与指针，以及 9 个工作区。体系 s 的扩展区间从 atom_ptr[s]+2s 起，原子后按 (00,10,20)、(11,21,22) 追加两行。用 `lbfgs_prepare_state(P,B,...)` 独立分配同精度历史。
+- `lbfgs_step_coord_cell(positions, cell, forces, stress, state, cell_state, batch_idx, *, maxstep=0.2, curvature_eps=None, backend=None, selection=None)` 返回 None。位置和力为 [N,3]，晶胞和应力为 [B,3,3]，batch_idx 为 int32 [N]。全部张量同设备、连续、存储区间互斥。每次步进前检查历史、扩展拓扑与实际归属。力、应力、索引及前五项晶胞配置只读。原位更新坐标、晶胞、历史与工作区。对齐由调用方保证，输入晶胞须保持可逆。改变拓扑、参考或缩放须重建状态。通用历史与定胞共用。
+- 对每体系的每个原子分别求一阶项 `Phi du + dPhi u` 和二阶项 `dPhi du`。取各自最大范数 a、b，选 [0,1] 内满足 `a α + b α² ≤ maxstep` 的最大系数。非正 maxstep 关闭限幅。控制量逐体系独立，浮点归约沿用 S9.2 约定。用独立 FP64 稠密逆、非对角晶胞和解析抵消例查验。[变胞对照](../packages/ops/test/torch/test_lbfgs_cell.py)逐步比较坐标、晶胞、缩放后的位移、步长系数、打包坐标和共轭力，并以实际保存的基点另建一份 FP64 稠密逆核对双循环。上述量沿用 S9.2 误差界。FP32 与独立 FP64 变形映射的连续基点相减时，差分会放大舍入误差。仅对这种对照下的未限幅方向和一、二阶最大范数使用 atol=3e-5、rtol=2e-5。FP64 各量取 atol=1e-12、rtol=1e-11。历史计数和环指针须完全一致。
+
+### 分发与执行限制
+
+注册表分别绑定 `torch_reference.lbfgs-prepare-cell-state-v1` 和 `torch_reference.lbfgs-step-coord-cell-v1`。两者的 Framework 私有桥接接受各自的选择，通用历史构造器增加 `variable_cell` 能力。定胞步进仍只接受 `fixed_cell`。默认、显式 Warp 和显式 Torch 的使用约定见 S9.1。公开 `LBFGSVariableCell` 的变胞选择、行列转换、阶段切换及补位由 S9.5 接入。
+
+构造时按批读取合法性和分配长度，步进按批读取一次合法性标量。矩阵逆用设备上三维叉积和行列式求解，非有限或奇异的参考晶胞报错。步前检查当前变形、体积、原子位置、力、应力、环游标及拓扑。调用方保持张量精度，变胞步进拒绝自动混合精度。手工改写只读参考、极度病态晶胞、更新后晶胞的物理合理性、图捕获及跨卡同步超出本次验收。

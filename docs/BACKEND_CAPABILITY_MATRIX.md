@@ -11,8 +11,10 @@
 | `fire2` | 固定晶胞 reference；M3 原生下三角六项变胞 | 固定晶胞一阶；变胞 forward-only | `torch_reference` | 固定晶胞历史证据；M3 HCU4 单步/解析势，目标 MPA-0 HCU 未运行 |
 | `fire_cell` | fork 完整3×3 FIRE pre/post、联合控制、共同位移限制 | forward-only | `torch_reference` | M3 HCU4 单步/解析势；CPU MPA-0 三步；见 [报告](../reports/g2-variable-cell-fire-m3.md) |
 | `nose_hoover` | 固定晶胞 NHC，C1–8、Yoshida3/5、FP32/64 | 原地 MD forward-only；functional v输入CPU一二阶已验证 | `torch_reference` | HCU4 12组CPU/HCU对照、短真实MACE；见NHC报告 |
-| `lbfgs_prepare_state` | [S9.1 定胞状态](S9_LBFGS_CONTRACT.md)，显式请求、异构批次、空段、FP32/FP64 | 仅初始化 | 拒绝 | 单卡非默认流检查 19 个缓冲区，变胞待验 |
+| `lbfgs_prepare_state` | [S9.1 通用历史](S9_LBFGS_CONTRACT.md)，显式请求、异构批次、空段、FP32/FP64 | 仅初始化 | 拒绝 | 单卡非默认流检查 19 个缓冲区，变胞按 N+2B 分配 |
 | `lbfgs_step_coord` | [S9.2 定胞步进](S9_LBFGS_CONTRACT.md)，显式请求、异构批次、环形历史、FP32/FP64 | 仅前向原位 | 拒绝 | 单卡非默认流、历史容量 2、7 步，逐步对照稠密逆 BFGS |
+| `lbfgs_prepare_cell_state` | [S9.4 变胞状态](S9_LBFGS_CONTRACT.md)，显式请求、严格递增 int32 分段、非正交下三角参考晶胞 | 仅初始化 | 拒绝 | 非默认流 FP32/FP64，1 和 3 原子的两个体系 |
+| `lbfgs_step_coord_cell` | [S9.4 变胞步进](S9_LBFGS_CONTRACT.md)，显式请求、六个晶胞分量、原子和晶胞联合限幅 | 仅前向原位 | 拒绝 | 非默认流 FP32/FP64，逐步对照独立稠密逆 BFGS，7 步 |
 | Framework `LBFGS` | [S9.3 定胞](S9_LBFGS_CONTRACT.md)，显式 `torch_reference`，按体系或组保存历史，支持退出、重排、恢复与补位 | 仅前向原位 | 拒绝 | 单卡 FP32/64 解析势弛豫及 7 步 CPU 对照，FP64 六体系连续补位对照单独运行 |
 | `bfgs_ase_compat` | 本地M1–M4及M5-4，FP64固定/ASE UnitCellFilter 3N+9异构Batch；独立ID/共享模型/冻结/重排/补位/配对restart；已纳入本地develop；本次未推送 | eager forward-only；模型求力/应力沿既有autograd；fake元数据已验，compile未验收 | 默认torch_reference；hip仍rocSOLVER Jacobi；新ID hip.bfgs-ase-jacobi-streams-v1显式单宽batched/多宽双stream，无经验n/B门；仅已准入gfx936构建，None/warp/auto不支持 | 最终审阅CPU669/5skip，最终HCU Framework24/native7，原rocSOLVER39；32矩阵/9真实组/11体系10步ASE门；真实CSP及profiler见[M5-4报告](../reports/g2-ase-bfgs-m5-4.md)、[本地交付](ASE_BFGS_DELIVERY_PLAN.md)。稠密内存/主机标量等待保留；其他构建/NVIDIA/生产全目录未验收；性能随输入分化 |
 | `stress_to_cell_force` | row-cell `[B,3,3]`、FP32/64、完整/下三角投影、strided/empty | 一阶/二阶；CPU gradcheck/gradgradcheck；HCU 一阶 | `torch_reference` | HCU4 转换/stream、周期非正交真实 MACE；FP64 有限差分；见 [报告](../reports/g2-torch-cell-stress-force.md) |

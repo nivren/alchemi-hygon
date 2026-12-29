@@ -1,5 +1,35 @@
 # 当前开发状态
 
+## S9.4 · 变胞 L-BFGS 底层状态与步进
+
+代码基线 `74c06b4`。显式 `torch_reference` 通过 Ops 注册表调用 [晶胞状态构造和步进](../packages/ops/nvalchemiops/lbfgs_cell_reference.py)，Framework 私有桥接已验证预解析选择。按体系保存参考晶胞，打包原子和晶胞，转换力和应力，共用定胞历史，按笛卡尔一、二阶位移共同限幅。入口、单位、布局、允许的写入和同步见[契约](S9_LBFGS_CONTRACT.md#s94-变胞状态与原位步进)。
+
+- CPU 运行 `scripts/check_cpu_reference.sh` 退出码 0。Ops 通过 522 项、跳过 58 项，Framework 兼容性与 LJ 通过 343 项、跳过 74 项，生命周期选集通过 52 项、跳过 18 项。变胞专项 CPU 通过 51 项。含能量虚功有限差分核对六个共轭力、零力往返、一阶位移精确抵消时的二阶限幅、无效拓扑和存储冲突在写入前拒绝、可替换执行器、无 Warp 桥接。
+- [七步逐体系对照](../packages/ops/test/torch/test_lbfgs_cell.py)使用两个非正交参考晶胞及非单位初始形变，原子数 [1,3]，缩放 1.3，历史容量 2，单步上限 0.05 Å。对同一次力和应力评估，NumPy FP64 独立求解变形、重建稠密逆 BFGS 并二分求限幅系数。每一步对照坐标、晶胞、方向、打包量、限幅、历史计数与环指针。下表为所有体系所有步的最大绝对误差，历史计数及环指针完全一致。
+
+| 设备 | 精度 | 坐标 Å | 晶胞 Å | 步长系数 | 同一打包基点的方向差 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU | FP32 | 4.46e-7 | 9.81e-7 | 1.42e-7 | 3.67e-7 |
+| DCU | FP32 | 5.60e-7 | 9.79e-7 | 1.01e-7 | 2.96e-7 |
+| CPU | FP64 | 1.12e-15 | 1.78e-15 | 4.06e-16 | 1.34e-15 |
+| DCU | FP64 | 8.89e-16 | 1.78e-15 | 3.41e-16 | 8.89e-16 |
+
+- 首次 FP32 对照的未限幅方向超出定胞初始容差。分别从 FP64 几何和实际保存的打包基点构造稠密逆，单卡方向差从 2.46e-5 降至 2.96e-7。对独立变形映射下的 FP32 原始方向和一、二阶位移上界单设绝对容差 3e-5。坐标、晶胞、实际打包步长及同基点方向保持原界。单卡 FP32 和 FP64 实际打包步长最大差分别为 4.09e-7 和 4.45e-16。
+- 项目环境 DTK 26.10，Torch 2.13.0，HIP 7.2，BW1000 64G gfx936，未安装 Warp。首次只读巡检物理 4 号卡为空闲，无 KFD 进程。复测前利用率为 0，显存 2 MiB，仅项目 CPU 测试进程在 KFD 列表中，显存用量 0 MiB。限定物理 4 映射到逻辑 0。专项文件共 53 项通过，含两项 DCU 非默认流测试，其余使用 CPU。按步读回，无预热、无性能计时。复测命令如下，返回后显式同步，退出码 0。
+
+```bash
+source scripts/activate_hygon_env.sh project
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout 110 .venv/bin/python - <<'PY'
+import torch, pytest
+assert torch.cuda.device_count() == 1 and torch.version.hip
+rc = pytest.main(["-s", "-q", "--tb=short", "packages/ops/test/torch/test_lbfgs_cell.py"])
+torch.cuda.synchronize()
+raise SystemExit(rc)
+PY
+```
+
+S9.4 覆盖显式 Torch 的变胞底层前向路径。上游 Warp 运行对照仍待补。下一步 S9.5 在 Framework 公开 `LBFGSVariableCell` 接入后端选择、行列变换及 FIRE2 交接。真实晶体长步收敛按 S9.6 验收。
+
 ## S9.3 · 定胞 L-BFGS 公开优化器与批次生命周期
 
 代码基线 `53926d6`。[定胞公开入口](../packages/framework/nvalchemi/dynamics/optimizers/lbfgs.py)通过 `LBFGS(model, backend="torch_reference")` 使用 Ops 注册表。首次分配时按实际数据解析构造与步进，补位沿用构造选择。按体系或连续组分段，`redistribute_state` 随体系行一起重排原子历史。定胞默认及显式 Warp 遵循上游绑定。详见[调用与重启约定](S9_LBFGS_CONTRACT.md#s93-定胞公开优化器和批次生命周期)。
