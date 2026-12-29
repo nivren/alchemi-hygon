@@ -22,15 +22,10 @@ region.  One force evaluation per step; no energy.
 * ``LBFGS``             — fixed-cell coordinate optimizer.
 * ``LBFGSVariableCell`` — variable-cell optimizer.
 
-Both classes delegate to ``lbfgs_step_coord`` and ``lbfgs_step_coord_cell``
-from :mod:`nvalchemiops.torch.lbfgs`.  The step is placed entirely in
-``pre_update``; ``post_update`` is a no-op.
-
-The two-loop recursion iterates over ``history_size`` in Python, so each
-step launches noticeably more Warp kernels than a FIRE2 step.  Fewer total
-steps usually still wins on wall-clock time once the model forward pass
-dominates, but with a cheap model this per-step launch overhead can make
-L-BFGS slower than FIRE2 despite converging in fewer steps.
+Fixed-cell steps use :mod:`nvalchemiops.lbfgs` for backend dispatch. Select
+``backend="torch_reference"`` for the device-local Torch implementation.
+Variable-cell steps and the default fixed-cell path use the upstream Warp
+bindings. Both optimizers update in ``pre_update`` and leave ``post_update`` empty.
 
 Hyperparameters:
 
@@ -54,6 +49,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
+from nvalchemi._backend import resolve_compute_backend
 from nvalchemi.data import Batch
 from nvalchemi.dynamics._ops._bridge import _make_two_level_state_batch
 from nvalchemi.dynamics._ops.cell_align import cell_alignment_offenders
@@ -276,8 +272,12 @@ def _warn_if_wraps_positions(dynamics: BaseDynamics) -> None:
         )
 
 
-def _ops_state(state: Batch) -> LBFGSState:
-    from nvalchemi.dynamics._ops.lbfgs import LBFGSState
+def _ops_state(state: Batch, selection: BackendSelection | None = None) -> LBFGSState:
+    # The selected state ABI must also work on hosts where Warp is installed.
+    if selection is not None and selection.family != "warp":
+        from nvalchemiops.lbfgs import LBFGSState
+    else:
+        from nvalchemi.dynamics._ops.lbfgs import LBFGSState
 
     return LBFGSState(**{k: state[k] for k in _PER_DOF + _PER_SYSTEM})
 
@@ -325,6 +325,8 @@ class _LBFGSMixin:
         n_steps: int | None = None,
         hooks: list[Hook] | None = None,
         convergence_hook: ConvergenceHook | dict | None = None,
+        *,
+        backend: str | None = None,
         **kwargs: Any,
     ) -> None:
         if (
@@ -344,6 +346,7 @@ class _LBFGSMixin:
         )
         self._history_size = history_size
         self.curvature_eps = curvature_eps
+        self.backend = backend
         self.maxstep = maxstep
 
     @property
@@ -444,6 +447,10 @@ class LBFGS(_LBFGSMixin, BaseDynamics):
         Default False.
         Forwarded through ``**kwargs`` to
         :class:`~nvalchemi.dynamics.base.BaseDynamics`.
+    backend : str or None, optional
+        Explicit ``"torch_reference"`` enables the fixed-cell Torch path.
+        ``None`` and ``"warp"`` use the upstream binding. Initialization pins
+        the state and step selections for subsequent steps and admissions.
     **kwargs
         Forwarded to :class:`~nvalchemi.dynamics.base.BaseDynamics`.
 
@@ -460,6 +467,45 @@ class LBFGS(_LBFGSMixin, BaseDynamics):
     samples_equilibrium: ClassVar[bool] = False
     """A relaxation descends to a minimum rather than sampling an ensemble."""
 
+    def _init_state(self, batch: Batch) -> None:
+        """Resolve the step and matching state allocator for this batch."""
+
+        def select(backend: str | None, operation: str) -> BackendSelection:
+            return resolve_compute_backend(
+                backend,
+                operation=operation,
+                device=batch.positions.device,
+                dtype=batch.positions.dtype,
+                features={"fixed_cell", "batch", "heterogeneous"},
+            )
+
+        self._backend_selection = select(self.backend, "lbfgs_step_coord")
+        self._prepare_selection = select(
+            self._backend_selection.family, "lbfgs_prepare_state"
+        )
+        super()._init_state(batch)
+
+    def _extra_state_kwargs(self, batch: Batch, n: int) -> dict[str, Any]:
+        """Use the same allocator for the initial batch and all arrivals."""
+        return {"selection": self._prepare_selection}
+
+    def redistribute_state(self, walker_ids: torch.Tensor) -> None:
+        """Permute whole update units, including their packed atom histories.
+
+        Each new row selects an old system (or group when ``by_group=True``).
+        Apply the same permutation to the batch before resuming.
+        """
+        state = getattr(self, "_state", None)
+        if state is None:
+            raise RuntimeError("LBFGS.redistribute_state requires initialized state")
+        order = walker_ids.reshape(-1).to(device=state.device)
+        if order.dtype not in (torch.int32, torch.int64) or not torch.equal(
+            order.sort().values,
+            torch.arange(state.num_graphs, device=state.device, dtype=order.dtype),
+        ):
+            raise ValueError("walker_ids must be a permutation of the update units")
+        self._state = state.index_select(order.long())
+
     def pre_update(self, batch: Batch) -> None:
         """Full L-BFGS step using current forces.
 
@@ -475,10 +521,11 @@ class LBFGS(_LBFGSMixin, BaseDynamics):
         lbfgs_step_coord(
             batch.positions.detach(),
             batch.forces,
-            _ops_state(self._state),
+            _ops_state(self._state, self._backend_selection),
             self._update_idx(batch),
             maxstep=self.maxstep,
             curvature_eps=self.curvature_eps,
+            selection=self._backend_selection,
         )
 
 
@@ -551,6 +598,10 @@ class LBFGSVariableCell(_LBFGSMixin, BaseDynamics):
         if not math.isfinite(cell_force_scale) or cell_force_scale <= 0:
             raise ValueError(
                 f"cell_force_scale must be finite and positive; got {cell_force_scale}"
+            )
+        if kwargs.get("backend") not in (None, "warp"):
+            raise NotImplementedError(
+                "L-BFGS backend selection supports fixed cells only"
             )
         super().__init__(
             model=model,
