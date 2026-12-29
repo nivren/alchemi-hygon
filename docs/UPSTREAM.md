@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## S9.5 · 变胞 L-BFGS 与 FIRE2 交接
+
+Framework `dynamics/optimizers/lbfgs.py` 为 `LBFGSVariableCell` 接入关键字参数 `backend`，与定胞共用执行器选择和整段重排，沿用默认 Warp 入口。`dynamics/hooks/cell_align.py` 的对齐预览与实际旋转共用执行器，兼容外层 `FusedStage`。这两处为本地后端适配。同步上游时核对行晶胞与列晶胞变换、首次入批和补位的参考晶胞、阶段掩码及历史分段，复跑[交接与补位](../packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py)和[定胞回归](../packages/framework/test/compatibility/test_lbfgs_reference.py)。
+
 ## S9.3 · 定胞 L-BFGS 公开入口
 
 Framework `dynamics/optimizers/lbfgs.py` 为 `LBFGS` 添加关键字参数 `backend`。首次分配时选择构造与步进执行器，补位复用构造选择，状态类型跟随执行器。重排由两层 Batch 整段执行。同步上游时检查共享构造参数位置、变胞初始化、`redistribute_state` 对分段层的处理、分组掩码和补位时模型力的更新时序。复跑[公开入口与生命周期测试](../packages/framework/test/compatibility/test_lbfgs_reference.py)和[隔离导入](../packages/framework/test/compatibility/test_optional_imports.py)。上游锁沿用 S9.2。

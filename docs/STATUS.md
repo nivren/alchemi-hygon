@@ -1,5 +1,37 @@
 # 当前开发状态
 
+## S9.5 · 变胞 L-BFGS 公开入口与 FIRE2 交接
+
+代码基线 `b6acf07`。显式 `LBFGSVariableCell(backend="torch_reference")` 通过 Ops 注册表选择通用历史构造、变胞状态构造和联合步进。首次入批确定执行器，后续补位复用选择。默认和显式 `warp` 保留上游绑定。[调用示例和状态约定](S9_LBFGS_CONTRACT.md)涵盖行晶胞转换、预览对齐、参考晶胞和按体系保存的历史。
+
+- CPU 运行 `scripts/check_cpu_reference.sh`，Ops 通过 522 项、跳过 58 项，Framework 兼容性与 LJ 通过 361 项、跳过 80 项，生命周期选集通过 52 项、跳过 18 项。[变胞专项](../packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py)在 CPU 环境通过 18 项，另 6 项需单卡。CPU 核对能量独立求导得到的六个晶胞共轭力、初批和后续到达体系的对齐、混合阶段掩码、状态恢复、异构重排与采样器补位。文档示例以同一解析模型在 CPU 跑完 8 步，两体系均到达状态 2。
+- 物理 4 号卡在巡检时利用率为 0，显存占用 2 MiB，未见 KFD 进程。项目环境 Torch 2.13.0、HIP 7.2、无 Warp，限制一张可见卡。专项共 24 项通过，其中单卡 6 项，退出码 0。FP32、FP64 各覆盖非默认流交接、解析势联合收敛和非默认流跨设备逐步对照。
+- 两个非正交晶胞分别含 2 和 3 个原子。FIRE2 预弛豫 3 步后，L-BFGS 保留入批参考晶胞，取交接时的位置、晶胞、力和应力，历史从零开始。再执行 5 步，历史容量为 3。组合工作流与同设备分段重放的坐标、晶胞、力和应力逐步最大差均为 0。跨设备阶段状态、迭代、环指针和历史计数逐步一致。下表为 CPU 与单卡 8 步内最大绝对差。
+
+| 精度 | 坐标 Å | 晶胞 Å | 力 eV/Å | 应力 eV/Å³ |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 | 4.17e-7 | 7.15e-7 | 4.17e-7 | 2.68e-7 |
+| FP64 | 1.33e-15 | 2.22e-15 | 1.33e-15 | 7.77e-16 |
+
+- 另以解析能量 `E = (∑ᵢ ‖xᵢ‖² + ‖H‖²_F)/2 − 4 log |det H|` 运行 50 步预算。CPU 与单卡两种精度均在第 20 步达到联合阈值。单卡 FP32、FP64 的最大原子力分别为 3.377e-5、3.375e-5 eV/Å，最大应力分量均约为 2.602e-5 eV/Å³。两体系晶胞均在绝对容差 3e-4 Å 内逼近 `2I`。
+- 复测前先核对空闲设备。下例使用物理 4 号卡。
+
+```bash
+source scripts/activate_hygon_env.sh project
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout 145 .venv/bin/python - <<'PY'
+import torch, pytest, importlib.util
+from nvalchemi.data.storage_backend import current_storage_backend
+assert torch.cuda.device_count() == 1 and torch.version.hip
+print(torch.__version__, torch.version.hip, torch.cuda.get_device_properties(0), 'Warp:', importlib.util.find_spec("warp"), flush=True)
+assert current_storage_backend().family == "torch_reference"
+rc = pytest.main(["-s", "-q", "--tb=short", "packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py"])
+torch.cuda.synchronize()
+raise SystemExit(rc)
+PY
+```
+
+S9.5 的收敛证据限于解析势。Warp 实机对照待补。S9.6 将使用 MACE 真实晶体核对长步收敛、重启、持续补位和逐体系退出原因。
+
 ## S9.4 · 变胞 L-BFGS 底层状态与步进
 
 代码基线 `74c06b4`。显式 `torch_reference` 通过 Ops 注册表调用 [晶胞状态构造和步进](../packages/ops/nvalchemiops/lbfgs_cell_reference.py)，Framework 私有桥接已验证预解析选择。按体系保存参考晶胞，打包原子和晶胞，转换力和应力，共用定胞历史，按笛卡尔一、二阶位移共同限幅。入口、单位、布局、允许的写入和同步见[契约](S9_LBFGS_CONTRACT.md#s94-变胞状态与原位步进)。
@@ -28,7 +60,7 @@ raise SystemExit(rc)
 PY
 ```
 
-S9.4 覆盖显式 Torch 的变胞底层前向路径。上游 Warp 运行对照仍待补。下一步 S9.5 在 Framework 公开 `LBFGSVariableCell` 接入后端选择、行列变换及 FIRE2 交接。真实晶体长步收敛按 S9.6 验收。
+S9.4 覆盖显式 Torch 的变胞底层前向路径。上游 Warp 运行对照仍待补。Framework 公开入口与阶段交接见上文 S9.5。真实晶体长步收敛按 S9.6 验收。
 
 ## S9.3 · 定胞 L-BFGS 公开优化器与批次生命周期
 

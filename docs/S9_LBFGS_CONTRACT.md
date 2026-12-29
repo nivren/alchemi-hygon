@@ -7,11 +7,11 @@ S9.0 基线为本地 develop `3925299`。框架与 Ops 分别以 [上游锁](UPS
 | 层级 | 来源、符号和责任 |
 |---|---|
 | Framework | [优化器](../packages/framework/nvalchemi/dynamics/optimizers/lbfgs.py) 中的 `LBFGS`、`LBFGSVariableCell`，负责状态分层、分组、Hook 兼容性和原位更新。定胞按体系或组维护历史。变胞按体系处理，拒绝分组。 |
-| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，定胞构造与步进走 Ops 分发。上游步进和变胞绑定延迟加载。 |
+| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，定胞和变胞的构造与步进均走 Ops 分发。上游 Warp 绑定延迟加载。 |
 | 绑定 | [Ops Torch](../packages/ops/nvalchemiops/torch/lbfgs.py) 定义 `lbfgs_prepare_state`、`lbfgs_prepare_cell_state` 和两种步进、校验及可写参数。上游绑定直接导入 Warp、流辅助函数和 Warp 状态。 |
 | 算法 | [Ops 源码](../packages/ops/nvalchemiops/dynamics/optimizers/lbfgs.py) 的 `LBFGSState`、`LBFGSCellState`、归约、更新、步长、应用与变胞映射。依赖 Warp、分段归约、批索引和晶胞工具。分解见[计划](S9_AND_BEYOND_PLAN.md#底层计算拆分)。 |
 
-保留上游默认调用语义。S9.1 经 Ops 注册表显式选择 `torch_reference`，状态和步进使用一致的后端。无 Warp 时显式 Torch 路径须能独立构造状态。缺依赖的上游路径、未知后端、未准入的 auto、HIP、Triton 及未支持的变胞请求须明确失败。禁止隐式拷回 CPU、变更精度或重置优化历史来继续计算。S9 限前向原位优化，梯度、高阶反传、JAX、编译与图捕获另行验收。
+保留上游默认调用语义。S9.1 经 Ops 注册表显式选择 `torch_reference`，状态和步进使用一致的后端。无 Warp 时显式 Torch 路径须能独立构造状态。缺依赖的上游路径、未知后端、未准入的 auto、HIP、Triton 及未支持的分组变胞请求须明确失败。禁止隐式拷回 CPU、变更精度或重置优化历史来继续计算。S9 限前向原位优化，梯度、高阶反传、JAX、编译与图捕获另行验收。
 
 ## 定胞输入与状态
 
@@ -126,6 +126,38 @@ optimizer.run(batch, n_steps=20)
 
 ### 分发与执行限制
 
-注册表分别绑定 `torch_reference.lbfgs-prepare-cell-state-v1` 和 `torch_reference.lbfgs-step-coord-cell-v1`。两者的 Framework 私有桥接接受各自的选择，通用历史构造器增加 `variable_cell` 能力。定胞步进仍只接受 `fixed_cell`。默认、显式 Warp 和显式 Torch 的使用约定见 S9.1。公开 `LBFGSVariableCell` 的变胞选择、行列转换、阶段切换及补位由 S9.5 接入。
+注册表分别绑定 `torch_reference.lbfgs-prepare-cell-state-v1` 和 `torch_reference.lbfgs-step-coord-cell-v1`。两者的 Framework 私有桥接接受各自的选择，通用历史构造器增加 `variable_cell` 能力。定胞步进仍只接受 `fixed_cell`。默认、显式 Warp 和显式 Torch 的使用约定见 S9.1。公开 `LBFGSVariableCell` 的变胞选择、行列转换、阶段切换及补位见下文 S9.5。
 
 构造时按批读取合法性和分配长度，步进按批读取一次合法性标量。矩阵逆用设备上三维叉积和行列式求解，非有限或奇异的参考晶胞报错。步前检查当前变形、体积、原子位置、力、应力、环游标及拓扑。调用方保持张量精度，变胞步进拒绝自动混合精度。手工改写只读参考、极度病态晶胞、更新后晶胞的物理合理性、图捕获及跨卡同步超出本次验收。
+
+## S9.5 变胞公开优化器与 FIRE2 交接
+
+`LBFGSVariableCell(model, *, backend="torch_reference", cell_force_scale=1.0, ...)` 使用 S9.4 的两项晶胞操作与共用历史分配器。按真实坐标设备和精度在首次分配时解析三个操作并在后续步进、补位时复用。保留默认及显式 Warp 的上游行为。变胞按图独立处理，每个体系至少一个原子，拒绝按组共享晶胞。接受 FP32/FP64 eager 前向。各量沿用上文单位。框架输入为 [N,3] 的坐标与力、[B,3,3] 的行晶胞与应力，位置和晶胞原位写回，力和应力由模型在新构型重新评估。用户应保持原子编号，不在历史间折回坐标。邻居和 PBC 由模型与已有 Hook 管理。
+
+- 右手下三角行晶胞可以直接使用。周期体系还可配置每步执行的 `AlignCellHook`。入批预览对齐结果时保持原批次只读，真正执行时同步旋转位置、力、速度与应力。采用反对角转置 `J Hᵀ J`、向量反轴与 `J stress J` 调用 Ops。用非对角形变和解析应力验证行列约定。
+- `FusedStage` 在入批时建立参考晶胞。FIRE2 可以在交接前改变当前晶胞。L-BFGS 首个有效更新保留参考，使用交接点的几何与力学输出，从空历史开始。阶段未激活时保存该段全部历史和晶胞字段。交接后的 FIRE2 状态保持冻结。按原子位移上限核对实际步幅。
+- 变胞分段长度为原子数加二。按同一置换重排批次和状态。补位者用本体系的参考、缩放及新历史，留存者保留原历史。常规恢复假定同精度、同拓扑及同参数。验收范围为解析模型的前向调用与阶段组合。
+
+### 组合调用示例
+
+[阶段组合测试](../packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py)中的模型按当前几何返回能量、力和拉伸为正的应力。下例假定 `model` 已就绪，`batch` 含周期标记、晶胞和初速度，模型与批次位于同一设备。为便于逐步复核，两个阶段分别执行 3 步和 5 步。
+
+```python
+from nvalchemi.dynamics import FIRE2VariableCell, FusedStage, LBFGSVariableCell
+from nvalchemi.dynamics.hooks.cell_align import AlignCellHook
+
+device = batch.positions.device.type
+warm = FIRE2VariableCell(
+    model, dt=0.05, n_steps=3, backend="torch_reference", device_type=device
+)
+refine = LBFGSVariableCell(
+    model, history_size=3, maxstep=0.09, n_steps=5,
+    backend="torch_reference", device_type=device,
+)
+stage = FusedStage(
+    [(0, warm), (1, refine)], hooks=[AlignCellHook()], device_type=device
+)
+result = stage.run(batch, n_steps=8)
+```
+
+外层 `AlignCellHook()` 在 L-BFGS 入批预览时绑定晶胞工具的执行器。即使初批已对齐，后续需要旋转的新体系也复用该选择。若需按最大力和应力退出，在精修阶段设置 `convergence_hook`，并为 `run` 提供足够的步数预算。

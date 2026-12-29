@@ -594,7 +594,7 @@
         "scope": "CPU grouping, masking, hooks, permutation, restart, native admission, fused transitions. Single DCU FP32/FP64 harmonic relaxation and CPU trajectory parity, FP64 six-system refill.",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Public variable-cell integration, Warp parity, real-model long runs and performance pending. See S9-LBFGS-CELL-001 for the Ops step.",
+      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Warp parity, real-model long runs and performance pending. See S9-LBFGS-CELL-WORKFLOW-001 for the public variable-cell workflow.",
       "release_stage": "S9 M1"
     },
     {
@@ -689,7 +689,38 @@
         "scope": "CPU virtual work, analytic cancellation, failure atomicity and dispatch. FP32/FP64 CPU and single DCU non-default stream versus dense FP64 inverse on two skew cells for seven steps.",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Each system requires atoms and an aligned invertible cell. Topology, scale and reference must stay fixed. Public LBFGSVariableCell and FIRE2 handoff pending S9.5. Warp parity and application convergence pending.",
+      "limitations": "Each system requires atoms and an aligned invertible cell. Topology, scale and reference must stay fixed. Warp parity and application convergence pending. See S9-LBFGS-CELL-WORKFLOW-001 for the public variable-cell workflow.",
+      "release_stage": "S9 M2"
+    },
+    {
+      "id": "S9-LBFGS-CELL-WORKFLOW-001",
+      "scenario": "Batched variable-cell relaxation with FIRE2 warm-up and per-system L-BFGS history",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.LBFGSVariableCell",
+        "nvalchemi.dynamics.FIRE2VariableCell",
+        "nvalchemi.dynamics.FusedStage",
+        "nvalchemi.dynamics.hooks.cell_align.AlignCellHook"
+      ],
+      "contract": "docs/S9_LBFGS_CONTRACT.md",
+      "dependencies": "Torch FP32/FP64 on CPU or CUDA/HIP. Warp required on legacy path.",
+      "backend": "Explicit torch_reference pins prepare_state, prepare_cell_state and step_coord_cell through the Ops registry. Omitted backend and warp use upstream Warp.",
+      "gradient": "Eager forward only, mutates positions, cells, scratch and history",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py",
+        "packages/framework/test/compatibility/test_optional_imports.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU analytic energy derivative, alignment, mixed stages, restore, permutation and refill. CPU and single DCU FP32/FP64 analytic relaxation and eight-step trajectory comparison with a non-default DCU stream.",
+        "evidence": "docs/STATUS.md"
+      },
+      "limitations": "Per system only. Requires aligned cells or a per-step AlignCellHook on periodic systems. Resume with matching topology and settings. Real crystals, sustained refill, Warp parity and performance pending.",
       "release_stage": "S9 M2"
     }
   ],
