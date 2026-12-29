@@ -1,5 +1,20 @@
 # 当前开发状态
 
+## S9.0 · 定胞 L-BFGS 契约和 CPU 对照
+
+S8 与[计划稿](S9_AND_BEYOND_PLAN.md)已合入 develop，Gitee 和 GitHub 的 develop 均在合入后核对到 `3925299`。合入前的 CPU 回归中，Ops、Framework 兼容性与 LJ、生命周期三组分别通过 406、327、52 项，跳过 52、69、18 项。合并树与测试分支树一致。
+
+[算子契约](S9_LBFGS_CONTRACT.md)记录上游依赖、状态布局、环形历史、步长、退出和补位规则。[CPU FP64 样例](../packages/ops/test/torch/test_lbfgs_oracle.py)用 NumPy 稠密矩阵独立计算小体系，覆盖首步归一化、逐原子限幅、两对历史、拒绝覆盖、曲率等号、零力重启、空输入和错误。项目环境隐藏设备后执行以下命令，7 项通过。
+
+```bash
+source scripts/activate_hygon_env.sh project
+HIP_VISIBLE_DEVICES='' CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/python -m pytest -q packages/ops/test/torch/test_lbfgs_oracle.py
+```
+
+耦合二次势从原点起步，关闭位移上限，历史长度 2。三步依次达到 (1, 0, 0)、(1.5, −0.5, 0)、(4/3, −1/3, 0)，与解析极小点的最大坐标绝对误差为 5.55e-17。双原子首步最大位移为 0.2 Å。
+
+项目环境中优化器模块可导入。无 Warp 时桥接和 Ops Torch 导入失败。上游 Ops 数值与 Torch 绑定测试收集在 dynamics/conftest.py 导入 Warp 处阻塞，Framework 测试收集在 Ops Torch 顶层导入 Warp 处阻塞。当前产品 L-BFGS 保持 planned，尚无 Torch 步进、Warp 对照或 DCU 验证结果。下一个验收点为 S9.1 的无 Warp 状态构造、显式 Torch 登记和非法请求测试。
+
 ## 2026-12-29 · S8.5、S8.6、S8.8 / M2
 
 存储源码基线 fd4a531。单卡 gfx936 显式 `storage_backend("hip")` 已登记，分段写入、压紧、邻居重定位、展开使用原生内核，体系级三入口复用设备 Torch。海光无作用域默认 Torch。两包独立构建、无 Warp 成对安装通过，63 组逐元素对照通过，128 体系连续补位由 50.00 降至 35.14 ms。MACE 变胞核对中存储只占极小比例。auto 保持拒绝。[M2 准入与边界](../reports/s8-m2.md) · [七入口实测](../reports/s8-5-storage.md)
