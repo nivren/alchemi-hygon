@@ -168,7 +168,7 @@ def test_lbfgs_state_without_warp():
         try:
             _build_state(torch.tensor([1]), 2, torch.float64, torch.device("cpu"),
                          selection=selection, cell=torch.eye(3)[None])
-        except NotImplementedError:
+        except ValueError:
             pass
         else:
             raise AssertionError("fixed-cell selection accepted cell state")

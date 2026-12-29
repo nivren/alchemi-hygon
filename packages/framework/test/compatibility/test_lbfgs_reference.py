@@ -21,7 +21,7 @@ import torch
 from nvalchemiops.backend import BackendUnavailableError
 
 from nvalchemi.data import AtomicData, Batch
-from nvalchemi.dynamics import LBFGS, FusedStage, LBFGSVariableCell
+from nvalchemi.dynamics import LBFGS, FusedStage
 from nvalchemi.dynamics.base import ConvergenceHook
 from nvalchemi.dynamics.hooks import FreezeAtomsHook
 from nvalchemi.dynamics.optimizers.lbfgs import _DOF_LEVEL
@@ -137,12 +137,10 @@ def test_explicit_failure_precedes_allocation(backend):
 
 
 @pytest.mark.parametrize("backend", [None, "warp"])
-def test_legacy_and_variable_cell_boundary(backend):
+def test_legacy_binding_requires_warp(backend):
     if importlib.util.find_spec("warp") is None:
         with pytest.raises(ModuleNotFoundError, match="warp"):
             LBFGS(Harmonic(), backend=backend).step(geometry())
-    with pytest.raises(NotImplementedError, match="fixed"):
-        LBFGSVariableCell(Harmonic(), backend="torch_reference")
 
 
 def test_grouped_trajectory_matches_joined_atoms_and_freezes_whole_group():

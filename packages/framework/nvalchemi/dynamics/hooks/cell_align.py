@@ -17,7 +17,7 @@ Cell alignment hook for variable-cell optimization.
 
 Provides :class:`AlignCellHook`, which aligns periodic simulation cells to
 lower-triangular (right-handed) form before the first optimizer step, and
-:func:`_aligned_periodic`, the standalone alignment implementation it shares
+:func:`_aligned_periodic`, the upstream alignment implementation it shares
 with :meth:`~nvalchemi.dynamics.optimizers.lbfgs.LBFGSVariableCell._reference_cells`.
 """
 
@@ -93,14 +93,59 @@ class AlignCellHook:
         del stage
         batch = ctx.batch
         workflow = getattr(ctx, "workflow", None)
-        if self.backend is None and getattr(workflow, "backend", None) in (None, "warp"):
+        # A fused parent may have no backend of its own. Its L-BFGS child
+        # can already have pinned this hook when capturing the reference.
+        if (
+            self.backend is None
+            and getattr(workflow, "backend", None) in (None, "warp")
+            and self._selection is None
+        ):
             self._legacy_align(ctx)
             return
 
+        # The fork's newer context carries active_graph_mask. Keep the locked
+        # context/schema: derive its equivalent from existing status/exit_status.
+        active = getattr(ctx, "active_graph_mask", None)
+        status = getattr(batch, "status", None)
+        exit_status = getattr(workflow, "exit_status", None)
+        if active is None and status is not None and exit_status is not None:
+            active = status.reshape(-1) < exit_status
+        self._align(batch, workflow, active, preview=False)
+
+    def _bind(self, batch, workflow) -> None:
+        """Resolve cell tools lazily and reuse the request across live updates."""
+        if self._selection is not None:
+            return
+        inherited = getattr(workflow, "_cell_tools_selection", None)
+        request = self.backend
+        if request is None:
+            request = getattr(workflow, "backend", None)
+        self._selection = resolve_compute_backend(
+            request,
+            operation="cell_tools",
+            device=batch.positions.device,
+            dtype=batch.positions.dtype,
+            gradient_order=0,
+            features={"row_cell"},
+            selection=inherited if self.backend is None else None,
+        )
+
+    def _align(self, batch, workflow, active, *, preview: bool) -> torch.Tensor | None:
+        """Apply a live rotation or preview just its cells for optimizer admission.
+
+        Both paths use the same periodic subset, coordinate precision and
+        selected executor. Preview never changes the batch or cached outputs.
+        """
         if not hasattr(batch, "cell") or batch.cell is None:
-            return
+            return None
         if not hasattr(batch, "pbc") or batch.pbc is None:
-            return
+            return None
+
+        # Pin an inherited executor during admission, even when only a
+        # future replacement will need a rotation. The enclosing FusedStage
+        # has no optimizer backend to inherit when the live hook runs.
+        if preview:
+            self._bind(batch, workflow)
 
         # Determine which systems are periodic
         pbc = batch.pbc
@@ -111,17 +156,10 @@ class AlignCellHook:
                 periodic_mask = pbc.unsqueeze(0).any(dim=-1)
         else:
             periodic_mask = pbc.any(dim=-1)
-        # The fork's newer context carries active_graph_mask. Keep the locked
-        # context/schema: derive its equivalent from existing status/exit_status.
-        active = getattr(ctx, "active_graph_mask", None)
-        status = getattr(batch, "status", None)
-        exit_status = getattr(ctx.workflow, "exit_status", None)
-        if active is None and status is not None and exit_status is not None:
-            active = status.reshape(-1) < exit_status
         if active is not None:
             periodic_mask = periodic_mask & active
         if not periodic_mask.any():
-            return
+            return None
         # UBF-014: fork b12b54c protects the periodic/active subset. Also
         # rotate cached vectors/tensors, which the fork still leaves unchanged.
         # Alignment is a preprocessing operation, not a repeated optimizer step.
@@ -129,7 +167,7 @@ class AlignCellHook:
         nonpositive = (batch.cell.diagonal(dim1=-2, dim2=-1) <= 0).any(-1)
         selected_systems = periodic_mask & (nonlower | nonpositive)
         if not selected_systems.any():
-            return
+            return None
         atom_mask = selected_systems[batch.batch_idx.long()]
         positions = batch.positions[atom_mask].clone()
         cell = batch.cell[selected_systems].clone()
@@ -138,22 +176,8 @@ class AlignCellHook:
                 "Cell alignment only supports float32/float64 positions, got "
                 f"{positions.dtype}."
             )
-        if self._selection is None:
-            inherited = getattr(workflow, "_cell_tools_selection", None)
-            request = (
-                self.backend
-                if self.backend is not None
-                else getattr(workflow, "backend", None)
-            )
-            self._selection = resolve_compute_backend(
-                request,
-                operation="cell_tools",
-                device=positions.device,
-                dtype=positions.dtype,
-                gradient_order=0,
-                features={"row_cell"},
-                selection=inherited if self.backend is None else None,
-            )
+        if not preview:
+            self._bind(batch, workflow)
         if cell.dtype != positions.dtype:
             if self._selection.family != "warp":
                 raise TypeError("cell must share positions dtype")
@@ -171,6 +195,11 @@ class AlignCellHook:
         )
         batch_idx = systems[batch.batch_idx.long()[atom_mask]].int()
         transform = align_cell(positions, cell, batch_idx, selection=self._selection)
+        if preview:
+            reference = batch.cell.detach().clone()
+            reference[selected_systems] = cell
+            return reference
+
         with torch.no_grad():
             batch.positions[atom_mask] = positions
             batch.cell[selected_systems] = cell
@@ -185,6 +214,8 @@ class AlignCellHook:
                 stress[selected_systems] = (
                     transform @ stress[selected_systems] @ transform.mT
                 )
+
+        return None
 
     @staticmethod
     def _legacy_align(ctx: DynamicsContext) -> None:
