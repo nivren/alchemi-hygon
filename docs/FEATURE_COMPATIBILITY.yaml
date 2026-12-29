@@ -573,25 +573,28 @@
       "symbols": [
         "nvalchemi.dynamics.optimizers.LBFGS",
         "nvalchemiops.torch.lbfgs.lbfgs_prepare_state",
-        "nvalchemiops.torch.lbfgs.lbfgs_step_coord"
+        "nvalchemiops.torch.lbfgs.lbfgs_step_coord",
+        "nvalchemiops.lbfgs.lbfgs_prepare_state",
+        "nvalchemiops.lbfgs.lbfgs_step_coord"
       ],
       "contract": "docs/S9_LBFGS_CONTRACT.md",
       "dependencies": "NumPy for the CPU oracle. Upstream Torch bindings require Warp. Target is Hygon Torch without Warp.",
-      "backend": "Explicit torch_reference for fixed-cell Ops. Framework public selection planned. Upstream Warp default.",
+      "backend": "LBFGS(backend=\"torch_reference\") pins fixed-cell prepare and step selections. Omitted and warp use upstream Warp.",
       "gradient": "Forward only, in-place",
-      "status": "planned",
+      "status": "implemented",
       "tests": [
         "packages/ops/test/torch/test_lbfgs_oracle.py",
+        "packages/framework/test/compatibility/test_lbfgs_reference.py",
         "packages/ops/test/dynamics/test_lbfgs.py",
         "packages/ops/test/dynamics/bindings/torch/test_lbfgs.py",
         "packages/framework/test/dynamics/test_lbfgs.py"
       ],
       "verification": {
-        "dcu_status": "unverified",
-        "scope": "S9.0 CPU FP64 mathematical examples and import boundary only",
+        "dcu_status": "partial",
+        "scope": "CPU grouping, masking, hooks, permutation, restart, native admission, fused transitions. Single DCU FP32/FP64 harmonic relaxation and CPU trajectory parity, FP64 six-system refill.",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Public optimizer and batch lifecycle pending S9.3. Variable cell belongs to S9.4–5. Forward only.",
+      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Variable cell, Warp parity, real-model long runs and performance pending.",
       "release_stage": "S9 M1"
     },
     {
@@ -653,7 +656,7 @@
         "scope": "CPU FP32/FP64 dense inverse comparison and edge cases, single DCU non-default stream for seven ragged steps at history size two",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "Eager only. Batch validation synchronizes one scalar. Warp parity, public optimizer lifecycle, variable cell and performance pending.",
+      "limitations": "Eager only. Batch validation synchronizes one scalar. See S9-LBFGS-001 for the public optimizer lifecycle. Warp parity, variable cell and performance pending.",
       "release_stage": "S9 M1"
     }
   ],

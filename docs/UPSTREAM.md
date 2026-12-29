@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## S9.3 · 定胞 L-BFGS 公开入口
+
+Framework `dynamics/optimizers/lbfgs.py` 为 `LBFGS` 添加关键字参数 `backend`。首次分配时选择构造与步进执行器，补位复用构造选择，状态类型跟随执行器。重排由两层 Batch 整段执行。同步上游时检查共享构造参数位置、变胞初始化、`redistribute_state` 对分段层的处理、分组掩码和补位时模型力的更新时序。复跑[公开入口与生命周期测试](../packages/framework/test/compatibility/test_lbfgs_reference.py)和[隔离导入](../packages/framework/test/compatibility/test_optional_imports.py)。上游锁沿用 S9.2。
+
 ## S9.2 · 定胞 L-BFGS 原位步进
 
 Ops 在 S9.1 的分发器与 Torch 执行器中增加 `lbfgs_step_coord`，独立登记步进能力。Framework 的 `dynamics/_ops/lbfgs.py` 将已解析的步进选择传到 Ops。升级时按[定胞契约](S9_LBFGS_CONTRACT.md)复核原始绑定参数、曲率阈值、满环拒绝后的历史长度和非下降重启顺序，复跑[逐步对照](../packages/ops/test/torch/test_lbfgs_step.py)。

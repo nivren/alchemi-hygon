@@ -1,5 +1,28 @@
 # 当前开发状态
 
+## S9.3 · 定胞 L-BFGS 公开优化器与批次生命周期
+
+代码基线 `53926d6`。[定胞公开入口](../packages/framework/nvalchemi/dynamics/optimizers/lbfgs.py)通过 `LBFGS(model, backend="torch_reference")` 使用 Ops 注册表。首次分配时按实际数据解析构造与步进，补位沿用构造选择。按体系或连续组分段，`redistribute_state` 随体系行一起重排原子历史。定胞默认及显式 Warp 遵循上游绑定。详见[调用与重启约定](S9_LBFGS_CONTRACT.md#s93-定胞公开优化器和批次生命周期)。
+
+- CPU 在项目环境隐藏设备后运行 `scripts/check_cpu_reference.sh`，退出码 0。Ops、Framework 兼容性与 LJ、生命周期分别通过 471、343、52 项，跳过 56、73、18 项。之后将连续补位增加为跨设备用例，单独复跑[公开入口回归](../packages/framework/test/compatibility/test_lbfgs_reference.py)，CPU 15 项通过，5 项单卡用例在下述运行中通过。
+- CPU 覆盖按组与拼接轨迹、原子冻结、已退出行的坐标及两层状态逐字段冻结、恢复后按来源置换及续跑、阶段交接、采样器与历史隔离。退出后核对留存者全部 19 个字段，补位者的迭代号为 −1、有效历史数为 0。首个有效步与该体系单独运行对齐。阶段切换分别执行 3 步和 2 步，与两个独立优化器依次运行的结果对照。
+- 定胞、解析势 `E=Σ(x²+2y²+3z²)/2`，原子数为 1、4、2 的三个体系同批，历史容量 3，单步上限 0.2 Å。收敛钩子以最大原子力范数 1e-4 eV/Å 为阈值，预算 60 步。CPU 和单卡各两种精度均在 11 步内全部退出，晶胞逐项相等。下表另列独立 7 步 CPU 对 DCU 逐步对照的最大绝对误差，非默认流上核对环指针、迭代号、有效对数及循环控制值，整数逐项一致。
+
+| 精度 | CPU 末态最大力 eV/Å | DCU 末态最大力 eV/Å | 坐标误差 Å | 力误差 eV/Å | 方向误差 |
+|---|---:|---:|---:|---:|---:|
+| FP32 | 7.78477e-5 | 7.78498e-5 | 5.96e-8 | 2.38e-7 | 3.58e-7 |
+| FP64 | 7.78512e-5 | 7.78512e-5 | 2.22e-16 | 4.44e-16 | 7.77e-16 |
+
+- 另用 FP64 和原生采样器连续补位，6 个体系每批至多 2 个体系、7 个原子。按每体系 4 步预算退出。核对来源索引恰好覆盖 0–5，体系 ID 无重复。CPU 和 DCU 写出的末态逐一对照每个来源的独立 CPU 运行，坐标取 atol=1e-12、rtol=1e-11。
+- DTK 26.10，Torch 2.13.0，HIP 7.2，BW1000 64G、gfx936。两次均在启动前只读检查物理 4 号卡。首次利用率和显存占用为 0，无 KFD 任务。复测时利用率 0、显存 2 MiB，KFD 列表中的项目 CPU 回归进程占用设备内存 0 MiB。限定物理 4 映射到逻辑 0。首轮选中 6 项通过，加入补位后复测 8 项通过，含 CPU 3 项和单卡 5 项。使用下列命令复现，实际运行由同一项目 Python 调用 `pytest.main`，检查单卡可见并在返回后执行 `torch.cuda.synchronize()`，退出码 0。数值验证按步读回，无预热及性能计时。
+
+```bash
+source scripts/activate_hygon_env.sh project
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout 110 .venv/bin/python -m pytest -s -q --tb=short packages/framework/test/compatibility/test_lbfgs_reference.py -k 'batched_relaxation or single_card_trajectory or repeated_admission'
+```
+
+S9 M1 的验收范围为上述定胞前向路径。环境缺少 Warp，上游实机对照仍待补。真实晶体长程弛豫及性能按 S9.6–7 验收。下一步 S9.4 处理变胞自由度、应力与晶胞力转换、信赖域和非正交晶胞往返。
+
 ## S9.2 · 定胞 L-BFGS 坐标步进
 
 代码基线 `8045e5c`。显式选择 `torch_reference` 后，[Ops 步进](../packages/ops/nvalchemiops/lbfgs_reference.py)在原设备更新基点、曲率环、方向、限幅和坐标。状态与步进分别登记，Framework 的私有桥接传递预解析的步进选择。[算子契约](S9_LBFGS_CONTRACT.md)记录默认 Warp、张量校验及外部归约的行为。S9.3 将接入公开优化器、分组和冻结、退出与补位，并验收单卡批量弛豫。

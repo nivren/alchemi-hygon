@@ -78,7 +78,7 @@ state.validate()
 
 按 [ADR 0007](../adr/0007-declarative-executor-binding.md) 使用独立构造操作，专项注册限制了可调用的执行器入口。定胞和变胞步进的能力准入互相独立。后续算子逐项登记，步进须复用已选后端并验证实际状态。设备上的 FP32、FP64 分配均用 Torch 的当前流。Framework 构造分段表时会读取原子总数及段长合法性，可能产生主机同步。张量存储校验只读取元数据，接受同一底层存储的互不相交连续视图，拒绝重叠的非空可写范围。
 
-`nvalchemiops.torch.lbfgs` 保留为上游 Warp 绑定。无 Warp 的状态类型在 `nvalchemiops.lbfgs` 中定义，19 个字段顺序与上游一致。Framework 私有构造器只在显式传入选择时启用上述定胞路径。公开优化器的参数传递、坐标更新和变胞状态分别按 S9.3、S9.2 和 S9.4–5 验收。
+`nvalchemiops.torch.lbfgs` 保留为上游 Warp 绑定。无 Warp 的状态类型在 `nvalchemiops.lbfgs` 中定义，19 个字段顺序与上游一致。Framework 私有构造器只在显式传入选择时启用上述定胞路径。公开优化器在 S9.3 传递定胞步进选择。变胞状态按 S9.4–5 验收。
 
 
 ### 选择与验收边界
@@ -98,3 +98,20 @@ state.validate()
 输入检查合并索引和环指针的合法性，在非空批次开始时读取一个布尔标量。DCU 因此每批有一次主机同步。多原子内积按体系在设备上累加，浮点加法顺序可能变化。当前仅验收 eager 前向。在调用前发现索引或环指针越界时原位缓冲区保持调用前的值。
 
 [步进回归](../packages/ops/test/torch/test_lbfgs_step.py)以单体系稠密逆 BFGS 逐段核对位置、位移、方向、斜率、步长和各有效槽。用同一批次中接受、拒绝和零力重启的不同体系验证历史隔离。单卡证据见[状态记录](STATUS.md)。
+
+## S9.3 定胞公开优化器和批次生命周期
+
+`LBFGS(model, ..., backend="torch_reference")` 是显式、前向、原位的定胞入口。沿用公开构造参数和位置顺序，`backend=None` 及 `warp` 沿用上游。第一次接收批次时按坐标的实际设备与精度分别解析步进和同系列状态构造，补位与步进复用已解析的选择。显式 Torch 状态视图与 Ops 共享存储，即使环境能发现 Warp 也使用 Torch 类型。变胞的显式 Torch 选择由 S9.4–5 验收。
+
+- 普通批次按图、`by_group=True` 按连续图组共享一个历史环和一套限幅系数。当前组内图作为整体激活或退出。框架使用 S9.2 的连续坐标和力约定，模型负责步前力和移动后的新力。冻结原子沿用 FreezeAtomsHook。
+- 冻结体系须逐字段保持坐标及两层历史。压紧、重排和补位按更新单元搬移体系行及关联的整段原子历史。新体系迭代号从 −1 开始，首个有效步只用新力。按来源和体系 ID 对照留存者与新体系。采样器和状态按相同顺序更新。
+- 恢复使用 Framework 的 `state_dict`、`load_state_dict`。调用者恢复模型、坐标、力、体系顺序、分段和相同优化器配置，先按原顺序初始化再加载。重排时给 `redistribute_state` 传入新行对应的原行号，同时对批次执行相同的整体系或整组置换。单卡以解析势的逐步轨迹和收敛为验收依据。
+
+```python
+from nvalchemi.dynamics import LBFGS
+
+optimizer = LBFGS(model=model, backend="torch_reference", history_size=6, maxstep=0.2)
+optimizer.run(batch, n_steps=20)
+```
+
+示例使用已提供的力模型与定胞 Batch。这里的 20 是步数预算。需要按力退出时配置 Framework 收敛钩子，见[公开入口测试](../packages/framework/test/compatibility/test_lbfgs_reference.py)。连续轨迹中同一体系的原子顺序固定。环指针和历史数组随体系一起保存，使用不同的设备或精度恢复时须按目标批次重新初始化并核对支持精度。独立变胞接口见 S9.4–5。
