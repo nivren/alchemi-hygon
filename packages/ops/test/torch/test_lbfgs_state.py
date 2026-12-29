@@ -119,7 +119,10 @@ def test_invalid_allocation(kwargs):
 
 def test_selection_contract():
     """Reject mismatches and unregistered capabilities."""
-    for kwargs in ({"features": {"variable_cell"}}, {"gradient_order": 1}):
+    resolve_backend("torch_reference", operation="lbfgs_prepare_state", features={"variable_cell"})
+    with pytest.raises(BackendUnavailableError):
+        resolve_backend("torch_reference", operation="lbfgs_step_coord", features={"variable_cell"})
+    for kwargs in ({"features": {"line_search"}}, {"gradient_order": 1}):
         with pytest.raises(BackendUnavailableError):
             resolve_backend(
                 "torch_reference", operation="lbfgs_prepare_state", **kwargs

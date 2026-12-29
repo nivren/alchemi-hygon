@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Backend selection and Torch storage for fixed-cell L-BFGS."""
+"""Backend selection and Torch storage for fixed- and variable-cell L-BFGS."""
 
 from __future__ import annotations
 
@@ -16,6 +16,85 @@ from nvalchemiops.backend import (
 from nvalchemiops.executor import execute_selected
 
 _FEATURES = frozenset({"fixed_cell", "batch", "heterogeneous"})
+_CELL_FEATURES = frozenset({"variable_cell", "batch", "heterogeneous"})
+
+
+@dataclass(eq=False)
+class LBFGSCellState:
+    """Reference chart, extended topology and scratch in upstream buffer order."""
+
+    ref_cell: torch.Tensor
+    ref_cell_inv: torch.Tensor
+    kappa: torch.Tensor
+    ext_batch_idx: torch.Tensor
+    ext_atom_ptr: torch.Tensor
+    phi: torch.Tensor
+    phi_inv: torch.Tensor
+    d_phi: torch.Tensor
+    cell_dof_a: torch.Tensor
+    cell_dof_b: torch.Tensor
+    cell_force_a: torch.Tensor
+    cell_force_b: torch.Tensor
+    ext_positions: torch.Tensor
+    ext_forces: torch.Tensor
+
+    @property
+    def num_systems(self) -> int:
+        """Number of independent reference cells."""
+        return self.ref_cell.shape[0]
+
+    @property
+    def num_packed_dofs(self) -> int:
+        """Atoms plus two three-vector rows per cell."""
+        return self.ext_positions.shape[0]
+
+    def validate(self, num_atoms: int | None = None) -> None:
+        """Check buffer metadata. The step checks topology values before use."""
+        if self.ref_cell.ndim != 3 or self.ext_positions.ndim != 2:
+            raise ValueError("invalid cell or packed position rank")
+        b, p = self.num_systems, self.num_packed_dofs
+        if b < 1 or p < 3 * b or (num_atoms is not None and p != num_atoms + 2 * b):
+            raise ValueError("invalid packed size for variable-cell L-BFGS")
+        if self.ref_cell.dtype not in (torch.float32, torch.float64):
+            raise ValueError("expected float32 or float64 reference cell")
+        _check_buffers(
+            self,
+            self.ref_cell,
+            (b, 3, 3),
+            "ref_cell",
+            "ref_cell_inv",
+            "phi",
+            "phi_inv",
+            "d_phi",
+        )
+        _check_buffers(
+            self,
+            self.ref_cell,
+            (b, 3),
+            "cell_dof_a",
+            "cell_dof_b",
+            "cell_force_a",
+            "cell_force_b",
+        )
+        _check_buffers(self, self.ref_cell, (b,), "kappa")
+        _check_buffers(self, self.ref_cell, (p, 3), "ext_positions", "ext_forces")
+        _check_buffers(self, self.ref_cell, (p,), "ext_batch_idx", dtype=torch.int32)
+        _check_buffers(self, self.ref_cell, (b + 1,), "ext_atom_ptr", dtype=torch.int32)
+
+
+def _check_buffers(state, like, shape, *names, dtype=None):
+    dtype = dtype or like.dtype
+    for name in names:
+        value = getattr(state, name)
+        if (
+            value.shape != shape
+            or value.dtype != dtype
+            or value.device != like.device
+            or not value.is_contiguous()
+        ):
+            raise ValueError(
+                f"{type(state).__name__}.{name} expected contiguous {shape} {dtype} on {like.device}"
+            )
 
 
 @dataclass(eq=False)
@@ -75,18 +154,7 @@ class LBFGSState:
         def check(
             shape: tuple[int, ...], precision: torch.dtype, *buffers: str
         ) -> None:
-            for name in buffers:
-                value = getattr(self, name)
-                if (
-                    value.shape != shape
-                    or value.dtype != precision
-                    or value.device != self.x_base.device
-                    or not value.is_contiguous()
-                ):
-                    raise ValueError(
-                        f"LBFGSState.{name} expected contiguous {shape} "
-                        f"{precision} on {self.x_base.device}"
-                    )
+            _check_buffers(self, self.x_base, shape, *buffers, dtype=precision)
 
         check((p, 3), dtype, "x_base", "force_base", "direction")
         check((p, m, 3), dtype, "s_history", "y_history")
@@ -122,6 +190,7 @@ def _select(
     dtype: torch.dtype,
     backend: str | None,
     selection: BackendSelection | None,
+    features: frozenset[str] = _FEATURES,
 ) -> BackendSelection:
     """Validate a pre-resolved choice against this operation and actual tensors."""
     if selection is None:
@@ -130,7 +199,7 @@ def _select(
             operation=operation,
             dtype=dtype,
             device=target,
-            features=_FEATURES,
+            features=features,
         )
     else:
         impl = DEFAULT_IMPLEMENTATION_REGISTRY.get(selection.implementation_id)
@@ -155,7 +224,7 @@ def _select(
                     device=target.type,
                     dtype=precision,
                     gradient_order=0,
-                    features=_FEATURES | frozenset(selection.features),
+                    features=features | frozenset(selection.features),
                 )
             )
         ):
@@ -176,7 +245,7 @@ def lbfgs_prepare_state(
     backend: str | None = None,
     selection: BackendSelection | None = None,
 ) -> LBFGSState:
-    """Prepare fixed-cell storage, preserving the upstream default when omitted.
+    """Prepare history storage, preserving the upstream default when omitted.
 
     Pass backend="torch_reference" or a pre-resolved selection for Warp-free
     allocation. num_dofs counts vector rows, not Cartesian components.
@@ -234,4 +303,88 @@ def lbfgs_step_coord(
         maxstep=maxstep,
         curvature_eps=curvature_eps,
         compute_reductions=compute_reductions,
+    )
+
+
+def _legacy_prepare_cell(*args, **kwargs):
+    from nvalchemiops.torch.lbfgs import lbfgs_prepare_cell_state as prepare
+
+    return prepare(*args, **kwargs)
+
+
+def lbfgs_prepare_cell_state(
+    atom_ptr: torch.Tensor,
+    cell: torch.Tensor,
+    *,
+    cell_force_scale: float = 1.0,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str | None = None,
+    alignment_atol: float | None = None,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
+) -> LBFGSCellState:
+    """Capture aligned column cells and pack two extra rows per system."""
+    target = atom_ptr.device if device is None else torch.device(device)
+    selection = _select(
+        "lbfgs_prepare_cell_state", target, dtype, backend, selection, _CELL_FEATURES
+    )
+    return execute_selected(
+        selection,
+        "lbfgs_prepare_cell_state",
+        _legacy_prepare_cell,
+        atom_ptr,
+        cell,
+        cell_force_scale=cell_force_scale,
+        dtype=dtype,
+        device=device,
+        alignment_atol=alignment_atol,
+    )
+
+
+def _legacy_step_cell(*args, **kwargs):
+    from nvalchemiops.torch.lbfgs import lbfgs_step_coord_cell as step
+
+    step(*args, **kwargs)
+
+
+def lbfgs_step_coord_cell(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    forces: torch.Tensor,
+    stress: torch.Tensor,
+    state: LBFGSState,
+    cell_state: LBFGSCellState,
+    batch_idx: torch.Tensor,
+    *,
+    maxstep: float = 0.2,
+    curvature_eps: float | None = None,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
+) -> None:
+    """Update Cartesian positions, aligned column cells and both states in place.
+
+    Stress is tensile-positive Cauchy stress. Allocate history for N + 2B rows.
+    Use explicit torch_reference or its pre-resolved selection for Warp-free steps.
+    """
+    selection = _select(
+        "lbfgs_step_coord_cell",
+        positions.device,
+        positions.dtype,
+        backend,
+        selection,
+        _CELL_FEATURES,
+    )
+    execute_selected(
+        selection,
+        "lbfgs_step_coord_cell",
+        _legacy_step_cell,
+        positions,
+        cell,
+        forces,
+        stress,
+        state,
+        cell_state,
+        batch_idx,
+        maxstep=maxstep,
+        curvature_eps=curvature_eps,
     )

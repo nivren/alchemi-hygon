@@ -15,8 +15,8 @@
 """
 PyTorch bindings for the L-BFGS optimizer.
 
-Fixed-cell preparation and stepping accept explicit Torch selections through
-:mod:`nvalchemiops.lbfgs`. The default path and variable-cell bindings use Warp.
+Preparation and stepping accept explicit Torch selections through
+:mod:`nvalchemiops.lbfgs`. The default path uses Warp.
 
 Functions
 ---------
@@ -32,25 +32,23 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
-from nvalchemiops.lbfgs import lbfgs_prepare_state
+from nvalchemiops.lbfgs import lbfgs_prepare_cell_state, lbfgs_prepare_state
 
 if TYPE_CHECKING:
     from nvalchemiops.backend import BackendSelection
     from nvalchemiops.torch.lbfgs import (
         LBFGSCellState,
         LBFGSState,
-        lbfgs_prepare_cell_state,
     )
 
 
 def __getattr__(name: str):
     """Preserve upstream state identity when Warp is installed."""
-    if name == "LBFGSState" and find_spec("warp") is None:
-        from nvalchemiops.lbfgs import LBFGSState
-
-        return LBFGSState
-    if name in {"LBFGSState", "LBFGSCellState", "lbfgs_prepare_cell_state"}:
-        import nvalchemiops.torch.lbfgs as lbfgs
+    if name in {"LBFGSState", "LBFGSCellState"}:
+        if find_spec("warp") is None:
+            import nvalchemiops.lbfgs as lbfgs
+        else:
+            import nvalchemiops.torch.lbfgs as lbfgs
 
         return getattr(lbfgs, name)
     raise AttributeError(name)
@@ -118,7 +116,7 @@ def lbfgs_step_coord(
 
 def _lbfgs_coord_cell(*args, **kwargs) -> None:
     """Keep the upstream patch point and defer Warp until execution."""
-    from nvalchemiops.torch.lbfgs import lbfgs_step_coord_cell
+    from nvalchemiops.lbfgs import lbfgs_step_coord_cell
 
     lbfgs_step_coord_cell(*args, **kwargs)
 
@@ -134,10 +132,11 @@ def lbfgs_step_coord_cell(
     *,
     maxstep: float = 0.2,
     curvature_eps: float | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     """Full L-BFGS variable-cell step.
 
-    Delegates to :func:`nvalchemiops.torch.lbfgs.lbfgs_step_coord_cell`.
+    Delegates to :func:`nvalchemiops.lbfgs.lbfgs_step_coord_cell`.
     Modifies *positions*, *cell*, *state* and *cell_state* in-place.
 
     Parameters
@@ -158,6 +157,8 @@ def lbfgs_step_coord_cell(
         Per-atom system index ``[N]``, int32, non-decreasing.
     maxstep, curvature_eps
         As :func:`lbfgs_step_coord`.
+    selection : BackendSelection, optional
+        Pre-resolved variable-cell step backend. Omission preserves Warp.
     """
     _lbfgs_coord_cell(
         positions,
@@ -169,4 +170,5 @@ def lbfgs_step_coord_cell(
         batch_idx,
         maxstep=maxstep,
         curvature_eps=curvature_eps,
+        selection=selection,
     )

@@ -415,6 +415,7 @@ assert 'nvalchemiops.torch_reference' not in sys.modules
 assert 'nvalchemiops.stress_reference' not in sys.modules
 assert 'nvalchemiops.cell_reference' not in sys.modules
 assert 'nvalchemiops.bfgs_ase_reference' not in sys.modules
+assert 'nvalchemiops.lbfgs_cell_reference' not in sys.modules
 assert 'nvalchemiops.lbfgs_reference' not in sys.modules
 assert 'nvalchemiops.bfgs_ase_hip' not in sys.modules
 assert 'nvalchemiops._bfgs_eigh_hip' not in sys.modules
@@ -429,6 +430,8 @@ assert [item.implementation_id for item in catalog.default_implementations()] ==
     'torch_reference.lj_energy_forces-v1',
     'torch_reference.lbfgs-prepare-state-v1',
     'torch_reference.lbfgs-step-coord-v1',
+    'torch_reference.lbfgs-prepare-cell-state-v1',
+    'torch_reference.lbfgs-step-coord-cell-v1',
     'torch_reference.bfgs-ase-v1',
     'hip.bfgs-ase-rocsolver-v1',
     'hip.bfgs-ase-jacobi-streams-v1',

@@ -174,7 +174,22 @@ def test_lbfgs_state_without_warp():
             raise AssertionError("fixed-cell selection accepted cell state")
         assert "nvalchemiops.torch.lbfgs" not in sys.modules
         assert "nvalchemiops.dynamics.optimizers.lbfgs" not in sys.modules
-        for prepare in (lambda: lbfgs.lbfgs_prepare_state(7, 3), lambda: lbfgs.lbfgs_prepare_cell_state):
+        ptr = torch.tensor([0, 1], dtype=torch.int32)
+        h = torch.eye(3, dtype=torch.float64)[None]
+        setup = resolve_backend("torch_reference", operation="lbfgs_prepare_cell_state")
+        step = resolve_backend("torch_reference", operation="lbfgs_step_coord_cell")
+        chart = lbfgs.lbfgs_prepare_cell_state(ptr, h, selection=setup)
+        assert isinstance(chart, lbfgs.LBFGSCellState)
+        ring = lbfgs.lbfgs_prepare_state(3, 1, selection=selection, device="cpu")
+        x = torch.zeros(1, 3, dtype=h.dtype)
+        lbfgs.lbfgs_step_coord_cell(
+            x, h, torch.ones_like(x), torch.zeros_like(h), ring, chart,
+            ptr[:1], selection=step,
+        )
+        assert ring.iteration.item() == 0 and x.norm() > 0
+        assert "nvalchemiops.torch.lbfgs" not in sys.modules
+        for prepare in (lambda: lbfgs.lbfgs_prepare_state(7, 3),
+                        lambda: lbfgs.lbfgs_prepare_cell_state(ptr, h)):
             try:
                 prepare()
             except ModuleNotFoundError as exc:

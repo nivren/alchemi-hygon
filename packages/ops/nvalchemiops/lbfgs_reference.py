@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-local Torch allocation for the upstream fixed-cell state ABI."""
+"""Device-local Torch allocation for the upstream L-BFGS state ABI."""
 
 import math
 
@@ -83,13 +83,16 @@ def _check_inputs(positions, forces, state, batch_idx):
         valid = (batch_idx[0] >= 0) & (batch_idx[-1] < state.num_systems)
         valid &= (batch_idx[1:] >= batch_idx[:-1]).all()
         # One scalar check per batch. Reject a damaged cursor before device indexing.
-        m = state.history_size
-        ring = (state.end >= 0) & (state.end < m)
-        ring &= (state.history_count >= 0) & (state.history_count <= m)
-        if not (valid & ring.all()):
+        if not (valid & _valid_ring(state)):
             raise ValueError(
                 "invalid batch_idx ordering or range, or history ring bounds"
             )
+
+
+def _valid_ring(state):
+    ring = (state.end >= 0) & (state.end < state.history_size)
+    ring &= (state.history_count >= 0) & (state.history_count <= state.history_size)
+    return ring.all()
 
 
 def _dot(a, b, idx, systems):
@@ -181,6 +184,26 @@ def _two_loop(state, forces, idx):
     state.n_loop.copy_(torch.where(restart, -1, state.history_count + 1))
 
 
+def _step_parameters(dtype, maxstep, curvature_eps):
+    if curvature_eps is None:
+        curvature_eps = 1e-6 if dtype == torch.float32 else 1e-10
+    if not math.isfinite(curvature_eps) or curvature_eps < 0:
+        raise ValueError("curvature_eps must be finite and nonnegative")
+    if not math.isfinite(maxstep):
+        raise ValueError("maxstep must be finite")
+    return curvature_eps
+
+
+def _search_direction(
+    positions, forces, state, idx, curvature_eps, compute_reductions=True
+):
+    """Update the ring and direction on either Cartesian or packed chart rows."""
+    if compute_reductions:
+        state.gg.copy_(_dot(forces, forces, idx, state.num_systems))
+    _record(state, positions, forces, idx, curvature_eps)
+    _two_loop(state, forces, idx)
+
+
 def lbfgs_step_coord(
     positions: torch.Tensor,
     forces: torch.Tensor,
@@ -193,21 +216,13 @@ def lbfgs_step_coord(
 ) -> None:
     """Take one forward-only fixed-cell step on the caller's current stream."""
     _check_inputs(positions, forces, state, batch_idx)
-    if curvature_eps is None:
-        curvature_eps = 1e-6 if positions.dtype == torch.float32 else 1e-10
-    if not math.isfinite(curvature_eps) or curvature_eps < 0:
-        raise ValueError("curvature_eps must be finite and nonnegative")
-    if not math.isfinite(maxstep):
-        raise ValueError("maxstep must be finite")
+    curvature_eps = _step_parameters(positions.dtype, maxstep, curvature_eps)
     if not positions.numel():
         state.gg.zero_()
         return
 
     idx = batch_idx.long()
-    if compute_reductions:
-        state.gg.copy_(_dot(forces, forces, idx, state.num_systems))
-    _record(state, positions, forces, idx, curvature_eps)
-    _two_loop(state, forces, idx)
+    _search_direction(positions, forces, state, idx, curvature_eps, compute_reductions)
 
     # Cap the largest atom displacement with one shared multiplier per system.
     state.dquad.zero_()
