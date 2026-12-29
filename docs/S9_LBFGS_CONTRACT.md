@@ -7,8 +7,8 @@ S9.0 基线为本地 develop `3925299`。框架与 Ops 分别以 [上游锁](UPS
 | 层级 | 来源、符号和责任 |
 |---|---|
 | Framework | [优化器](../packages/framework/nvalchemi/dynamics/optimizers/lbfgs.py) 中的 `LBFGS`、`LBFGSVariableCell`，负责状态分层、分组、Hook 兼容性和原位更新。定胞按体系或组维护历史。变胞按体系处理，拒绝分组。 |
-| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，桥接顶层依赖 Ops Torch。 |
-| 绑定 | [Ops Torch](../packages/ops/nvalchemiops/torch/lbfgs.py) 定义 `lbfgs_prepare_state`、`lbfgs_prepare_cell_state` 和两种步进、校验及可写参数。当前直接导入 Warp、流辅助函数和 Warp 状态。 |
+| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，定胞构造走 Ops 分发。上游步进和变胞绑定延迟加载。 |
+| 绑定 | [Ops Torch](../packages/ops/nvalchemiops/torch/lbfgs.py) 定义 `lbfgs_prepare_state`、`lbfgs_prepare_cell_state` 和两种步进、校验及可写参数。上游绑定直接导入 Warp、流辅助函数和 Warp 状态。 |
 | 算法 | [Ops 源码](../packages/ops/nvalchemiops/dynamics/optimizers/lbfgs.py) 的 `LBFGSState`、`LBFGSCellState`、归约、更新、步长、应用与变胞映射。依赖 Warp、分段归约、批索引和晶胞工具。分解见[计划](S9_AND_BEYOND_PLAN.md#底层计算拆分)。 |
 
 保留上游默认调用语义。S9.1 经 Ops 注册表显式选择 `torch_reference`，状态和步进使用一致的后端。无 Warp 时显式 Torch 路径须能独立构造状态。缺依赖的上游路径、未知后端、未准入的 auto、HIP、Triton 及未支持的变胞请求须明确失败。禁止隐式拷回 CPU、变更精度或重置优化历史来继续计算。S9 限前向原位优化，梯度、高阶反传、JAX、编译与图捕获另行验收。
@@ -55,3 +55,34 @@ S9.0 基线为本地 develop `3925299`。框架与 Ops 分别以 [上游锁](UPS
 | [独立 CPU FP64](../packages/ops/test/torch/test_lbfgs_oracle.py) | 用稠密逆 BFGS 更新逐步重建小体系方向，避开 Warp 和生产双循环。仅供测试。 |
 
 S9.2 先核对每步方向、步长、位移、有效历史和环指针，再比较轨迹。小型良态定胞样例初始误差界为 FP64 方向与坐标 atol=1e-12、rtol=1e-11，FP32 为 2e-6、2e-5。阈值边界独立检查接受与拒绝。S9.3 单卡再验异构批次和连续补位，应用收敛另按[分层矩阵](S9_AND_BEYOND_PLAN.md#分层测试与应用矩阵)判断。
+
+## S9.1 定胞状态构造接口
+
+入口为 `nvalchemiops.lbfgs.lbfgs_prepare_state(num_dofs, num_systems, *, dtype=torch.float64, device=None, history_size=6, backend=None, selection=None)`。Framework 的 `dynamics._ops.lbfgs` 暴露相同入口。Framework 可传入已解析的选择，Ops 校验操作、精度和设备。默认与显式 Warp 调用沿用上游 Torch 绑定。无 Warp 时默认请求报告缺失依赖。显式 Torch 请求在本机默认 Torch 设备或指定设备分配，所有初始化操作使用同一设备的当前流。
+
+仅登记 `lbfgs_prepare_state`，实现 ID 为 `torch_reference.lbfgs-prepare-state-v1`，支持 `fixed_cell`、`batch` 和 `heterogeneous`。N、B 为非负整数，N 是三维向量行数。N>0 时 B 须大于零，B 可大于 N，空段合法。构造时不需要原子分段索引，后续步进提供。m 必须为正整数，三个计数都拒绝布尔值。各次分配、各体系和各历史槽独立，无输入写入。空批保留所有维度。请求设备不可用时在该设备上报错。仅分配状态，步进和变胞接口仍按各自的验收阶段开放。
+
+### 注册与兼容性决定
+
+分发路径为 Framework `_build_state(selection=...)` → Framework `dynamics._ops.lbfgs` → Ops `lbfgs.lbfgs_prepare_state` → `execute_selected` → [Torch 构造器](../packages/ops/nvalchemiops/lbfgs_reference.py)。已有选择直接传递。直接调用 Ops 时可以使用下面的显式入口。
+
+```python
+import torch
+from nvalchemiops.lbfgs import lbfgs_prepare_state
+
+state = lbfgs_prepare_state(
+    7, 3, history_size=2, dtype=torch.float64, device="cpu", backend="torch_reference"
+)
+state.validate()
+```
+
+按 [ADR 0007](../adr/0007-declarative-executor-binding.md) 使用独立构造操作，专项注册限制了可调用的执行器入口。定胞和变胞步进的能力准入互相独立。后续算子逐项登记，步进须复用已选后端并验证实际状态。设备上的 FP32、FP64 分配均用 Torch 的当前流。Framework 构造分段表时会读取原子总数及段长合法性，可能产生主机同步。张量存储校验只读取元数据，接受同一底层存储的互不相交连续视图，拒绝重叠的非空可写范围。
+
+`nvalchemiops.torch.lbfgs` 保留为上游 Warp 绑定。无 Warp 的状态类型在 `nvalchemiops.lbfgs` 中定义，19 个字段顺序与上游一致。Framework 私有构造器只在显式传入选择时启用上述定胞路径。公开优化器的参数传递、坐标更新和变胞状态分别按 S9.3、S9.2 和 S9.4–5 验收。
+
+
+### 选择与验收边界
+
+- 调用者同时提供显式后端和预解析选择时，两者必须指向同一系列或同一实现。Ops 复核请求的操作、精度、设备类型和梯度等级。设备序号由分配请求指定，注册表只匹配设备类型。
+- [状态布局测试](../packages/ops/test/torch/test_lbfgs_state.py)固定字段顺序、连续性、FP32/FP64、整数控制位、零长度、缓冲区独立性与非法请求。[注册表测试](../packages/ops/test/torch/test_backend_registry.py)检查惰性导入及精确登记清单。当前流测试在调用者提供的非默认流内分配并比对全部初值。
+- [Framework 隔离测试](../packages/framework/test/compatibility/test_optional_imports.py)屏蔽 Warp 导入，传入已解析的选择并检查两层状态。每体系段长取原子数，按原子打包向量与历史，按体系保留标量与控制位。负数、非整数、超过 int32 范围的段长和显式变胞请求在构造前报错。

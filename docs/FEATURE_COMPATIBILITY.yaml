@@ -593,6 +593,37 @@
       },
       "limitations": "No Warp-free product step yet. Variable cell belongs to S9.4–5. No HIP, auto, gradients or compile admission.",
       "release_stage": "S9 M1"
+    },
+    {
+      "id": "S9-LBFGS-STATE-001",
+      "scenario": "Allocate independent fixed-cell history buffers and build segmented Batch state without Warp",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemiops.lbfgs.lbfgs_prepare_state",
+        "nvalchemiops.lbfgs.LBFGSState",
+        "nvalchemi.dynamics.optimizers.lbfgs._build_state"
+      ],
+      "contract": "docs/S9_LBFGS_CONTRACT.md",
+      "dependencies": "Torch FP32/FP64 on CPU or CUDA/HIP. Warp required on legacy path.",
+      "backend": "torch_reference.lbfgs-prepare-state-v1 (explicit), upstream Warp default",
+      "gradient": "Fresh storage only, no gradients",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_lbfgs_state.py",
+        "packages/ops/test/torch/test_backend_registry.py",
+        "packages/framework/test/compatibility/test_optional_imports.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU and single DCU caller stream FP32/FP64 allocation and ragged, empty and mixed segment layouts",
+        "evidence": "docs/STATUS.md"
+      },
+      "limitations": "State construction only. No coordinate step, variable cell, end-to-end optimizer, Warp parity, or auto admission.",
+      "release_stage": "S9 M1"
     }
   ],
   "features": [

@@ -1,5 +1,13 @@
 # 当前开发状态
 
+## S9.1 · 定胞 L-BFGS 状态构造
+
+从 S9.0 的数学样例推进到[定胞状态构造](S9_LBFGS_CONTRACT.md)。显式 `torch_reference` 或已解析的 `BackendSelection` 经注册表与通用执行器分配 19 个张量。Framework 私有 `_build_state` 接受已解析的选择，沿用两层 Batch。默认及显式 Warp 路径保留上游依赖，原始 `nvalchemiops.torch.lbfgs` 绑定仍需 Warp。S9.2 将用独立 FP64 对照验收定胞坐标步进。完整优化器仍为 planned。
+
+- 代码基线 `3d3e9b4`。隐藏设备后执行 `scripts/check_cpu_reference.sh`。Ops、Framework 兼容性和 LJ、生命周期三组分别通过 452、328、52 项，跳过 54、69、18 项。定向回归覆盖[状态](../packages/ops/test/torch/test_lbfgs_state.py)、[登记清单](../packages/ops/test/torch/test_backend_registry.py)、[隔离导入和分段存储](../packages/framework/test/compatibility/test_optional_imports.py)。Ops 状态与注册表定向组通过 57 项，另有两个设备专用用例在 CPU 环境跳过，随后单卡通过。
+- 项目环境无 Warp，空闲物理 4 号卡映射为逻辑 0。用 `HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 timeout 75 .venv/bin/python -m pytest -q packages/ops/test/torch/test_lbfgs_state.py -k current_stream` 复测。FP32、FP64 两例通过，逐字段检查形状、精度、连续性、存储独立性和初值，初值容差均为零。调用方非默认流上另核对 Framework 异构分段 [1,4,2]、含空段 [0,3,0] 和空批 []，两种精度共 6 组，所有状态视图与 Batch 字段共享对应张量。
+- 以上范围仅为定胞状态初始化与选择边界。安装 Warp 的上游路径、真实步进、收敛和性能待验。未改变上游版本锁。
+
 ## S9.0 · 定胞 L-BFGS 契约和 CPU 对照
 
 S8 与[计划稿](S9_AND_BEYOND_PLAN.md)已合入 develop，Gitee 和 GitHub 的 develop 均在合入后核对到 `3925299`。合入前的 CPU 回归中，Ops、Framework 兼容性与 LJ、生命周期三组分别通过 406、327、52 项，跳过 52、69、18 项。合并树与测试分支树一致。

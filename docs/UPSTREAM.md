@@ -1,5 +1,12 @@
 # 上游锁定与导入依据
 
+## S9.1 · 定胞 L-BFGS 状态构造
+
+在 [S9 契约](S9_LBFGS_CONTRACT.md) 下维护两个平台适配点，沿用现有上游锁。同步时用 Ops Torch 绑定复核字段顺序、初值和精度，并复跑无 Warp 隔离导入与后端清单测试。
+
+- Framework `dynamics/_ops/lbfgs.py` 延迟加载 Warp 入口，保留上游两个可打补丁的步进符号。`dynamics/optimizers/lbfgs.py` 的内部状态构造器接受预解析选择，按原子数分段。
+- Ops `_backend_catalog/dynamics.py` 登记定胞状态分配。新增 `lbfgs.py` 与 `lbfgs_reference.py` 对接通用执行器，默认请求调用原始 `torch/lbfgs.py`。
+
 ## 2026-12-28 · LP-108 至 LP-109 S7
 
 锁定版本不变。独立构建和流隔离验证见[验收约定](S7_DCU.md)与[验证报告](../reports/upstream-s7-2026-12.md)。
