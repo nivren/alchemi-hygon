@@ -577,7 +577,7 @@
       ],
       "contract": "docs/S9_LBFGS_CONTRACT.md",
       "dependencies": "NumPy for the CPU oracle. Upstream Torch bindings require Warp. Target is Hygon Torch without Warp.",
-      "backend": "Upstream Warp. Explicit torch_reference planned.",
+      "backend": "Explicit torch_reference for fixed-cell Ops. Framework public selection planned. Upstream Warp default.",
       "gradient": "Forward only, in-place",
       "status": "planned",
       "tests": [
@@ -591,7 +591,7 @@
         "scope": "S9.0 CPU FP64 mathematical examples and import boundary only",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "No Warp-free product step yet. Variable cell belongs to S9.4–5. No HIP, auto, gradients or compile admission.",
+      "limitations": "Public optimizer and batch lifecycle pending S9.3. Variable cell belongs to S9.4–5. Forward only.",
       "release_stage": "S9 M1"
     },
     {
@@ -622,7 +622,38 @@
         "scope": "CPU and single DCU caller stream FP32/FP64 allocation and ragged, empty and mixed segment layouts",
         "evidence": "docs/STATUS.md"
       },
-      "limitations": "State construction only. No coordinate step, variable cell, end-to-end optimizer, Warp parity, or auto admission.",
+      "limitations": "Allocation only. See S9-LBFGS-STEP-001 for the fixed-cell step.",
+      "release_stage": "S9 M1"
+    },
+    {
+      "id": "S9-LBFGS-STEP-001",
+      "scenario": "Fixed-cell in-place L-BFGS step on packed systems with separate history rings",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemiops.lbfgs.lbfgs_step_coord",
+        "nvalchemi.dynamics._ops.lbfgs.lbfgs_step_coord"
+      ],
+      "contract": "docs/S9_LBFGS_CONTRACT.md",
+      "dependencies": "Torch FP32/FP64 on CPU or CUDA/HIP. Warp required on legacy path.",
+      "backend": "torch_reference.lbfgs-step-coord-v1 (explicit), upstream Warp default",
+      "gradient": "Forward only, mutates positions and state",
+      "status": "implemented",
+      "tests": [
+        "packages/ops/test/torch/test_lbfgs_step.py",
+        "packages/ops/test/torch/test_lbfgs_oracle.py",
+        "packages/ops/test/torch/test_backend_registry.py",
+        "packages/framework/test/compatibility/test_optional_imports.py"
+      ],
+      "verification": {
+        "dcu_status": "partial",
+        "scope": "CPU FP32/FP64 dense inverse comparison and edge cases, single DCU non-default stream for seven ragged steps at history size two",
+        "evidence": "docs/STATUS.md"
+      },
+      "limitations": "Eager only. Batch validation synchronizes one scalar. Warp parity, public optimizer lifecycle, variable cell and performance pending.",
       "release_stage": "S9 M1"
     }
   ],

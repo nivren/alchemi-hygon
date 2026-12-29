@@ -1,5 +1,28 @@
 # 当前开发状态
 
+## S9.2 · 定胞 L-BFGS 坐标步进
+
+代码基线 `8045e5c`。显式选择 `torch_reference` 后，[Ops 步进](../packages/ops/nvalchemiops/lbfgs_reference.py)在原设备更新基点、曲率环、方向、限幅和坐标。状态与步进分别登记，Framework 的私有桥接传递预解析的步进选择。[算子契约](S9_LBFGS_CONTRACT.md)记录默认 Warp、张量校验及外部归约的行为。S9.3 将接入公开优化器、分组和冻结、退出与补位，并验收单卡批量弛豫。
+
+- 在项目环境隐藏设备后执行 `scripts/check_cpu_reference.sh`，退出码 0。Ops、Framework 兼容性和 LJ、生命周期分别通过 471、328、52 项，跳过 56、69、18 项。[步进测试](../packages/ops/test/torch/test_lbfgs_step.py)中 19 项在 CPU 通过，2 项在设备上复测。覆盖解析二次型、零力和非下降重启、阈值等号、满环拒绝、空批、并存的不同历史决策、外部归约、非法输入与后端冲突。[隔离导入测试](../packages/framework/test/compatibility/test_optional_imports.py)屏蔽 Warp，验证已解析选择经私有桥接更新坐标。
+- 以各体系独立的 [NumPy FP64 稠密逆 BFGS](../packages/ops/test/torch/test_lbfgs_oracle.py) 对照异构批次 `[1,0,4,2]`。CPU 两种精度分别用历史容量 1、2、6 跑 5、7、15 步。逐步核对位移、方向、步长、斜率、有效历史对和环指针。计数与槽位精确匹配。下表报告逐步最大绝对误差，CPU 行取三个容量中的最大值。
+
+| 设备 | 精度 | 位置 Å | 未缩放方向 | 步长系数 |
+|---|---|---:|---:|---:|
+| CPU | FP32 | 5.90e-8 | 3.07e-7 | 5.69e-9 |
+| CPU | FP64 | 1.12e-16 | 8.89e-16 | 1.39e-17 |
+| DCU | FP32 | 5.68e-8 | 3.07e-7 | 6.01e-9 |
+| DCU | FP64 | 6.94e-18 | 4.45e-16 | 6.94e-18 |
+
+- DTK 26.10、Torch 2.13.0、HIP 7.2，BW1000 64G gfx936。启动前 hy-smi 查询物理 4 号卡利用率和显存占用均为零，无 KFD 进程。设置 `HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`，仅逻辑 0 可见，限时 90 秒。项目 Python 先检查设备数，再以 `pytest.main` 运行下列用例，结束后执行 `torch.cuda.synchronize()`。非默认流上状态和步进各两种精度，4 项通过，退出码 0。步进容量 2、7 步，逐步读回作对照，无预热及计时。
+
+```bash
+source scripts/activate_hygon_env.sh project
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout 90 .venv/bin/python -m pytest -q -s --tb=short packages/ops/test/torch/test_lbfgs_step.py packages/ops/test/torch/test_lbfgs_state.py -k current_stream
+```
+
+当前环境缺少 Warp，默认入口的依赖错误已检查。上游 Warp 实机对照、变胞、真实晶体收敛和性能待验。Torch 前向参考每批读取一次索引和历史合法性标量，DCU 有一次主机同步。
+
 ## S9.1 · 定胞 L-BFGS 状态构造
 
 从 S9.0 的数学样例推进到[定胞状态构造](S9_LBFGS_CONTRACT.md)。显式 `torch_reference` 或已解析的 `BackendSelection` 经注册表与通用执行器分配 19 个张量。Framework 私有 `_build_state` 接受已解析的选择，沿用两层 Batch。默认及显式 Warp 路径保留上游依赖，原始 `nvalchemiops.torch.lbfgs` 绑定仍需 Warp。S9.2 将用独立 FP64 对照验收定胞坐标步进。完整优化器仍为 planned。

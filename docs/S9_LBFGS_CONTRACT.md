@@ -7,7 +7,7 @@ S9.0 基线为本地 develop `3925299`。框架与 Ops 分别以 [上游锁](UPS
 | 层级 | 来源、符号和责任 |
 |---|---|
 | Framework | [优化器](../packages/framework/nvalchemi/dynamics/optimizers/lbfgs.py) 中的 `LBFGS`、`LBFGSVariableCell`，负责状态分层、分组、Hook 兼容性和原位更新。定胞按体系或组维护历史。变胞按体系处理，拒绝分组。 |
-| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，定胞构造走 Ops 分发。上游步进和变胞绑定延迟加载。 |
+| 桥接 | [Framework Ops](../packages/framework/nvalchemi/dynamics/_ops/lbfgs.py) 转交状态构造与 `lbfgs_step_coord`、`lbfgs_step_coord_cell`。优化器延迟导入桥接，定胞构造与步进走 Ops 分发。上游步进和变胞绑定延迟加载。 |
 | 绑定 | [Ops Torch](../packages/ops/nvalchemiops/torch/lbfgs.py) 定义 `lbfgs_prepare_state`、`lbfgs_prepare_cell_state` 和两种步进、校验及可写参数。上游绑定直接导入 Warp、流辅助函数和 Warp 状态。 |
 | 算法 | [Ops 源码](../packages/ops/nvalchemiops/dynamics/optimizers/lbfgs.py) 的 `LBFGSState`、`LBFGSCellState`、归约、更新、步长、应用与变胞映射。依赖 Warp、分段归约、批索引和晶胞工具。分解见[计划](S9_AND_BEYOND_PLAN.md#底层计算拆分)。 |
 
@@ -27,7 +27,7 @@ S9.0 基线为本地 develop `3925299`。框架与 Ops 分别以 [上游锁](UPS
 | ss、gg、d0、dmax、dquad、alpha_step | [B]，范数平方、斜率、位移界和步长。 |
 | iteration、end、n_loop、history_count | [B] int32，分别为迭代号、待写槽、循环控制和有效历史数。 |
 
-初值 `iteration=-1`、`alpha_step=1`，其他字段为零。每次调用更新坐标和状态，保留外部存储别名。输入力、索引、不同可写缓冲区之间禁止重叠。调用前校验形状、精度、布局、设备和历史容量，非法输入明确报错。索引值在组装批次时校验。空定胞输入允许零位移，单独核对空段计数器。自备归约 `compute_reductions=False` 要求调用方已写入本步匹配的归约量。
+初值 `iteration=-1`、`alpha_step=1`，其他字段为零。每次调用更新坐标和状态，保留外部存储别名。输入力、索引、不同可写缓冲区之间禁止重叠。调用前校验形状、精度、布局、设备和历史容量，非法输入明确报错。调用方组装批次时校验索引值，步进再次校验范围和排序。空定胞输入允许零位移，单独核对空段计数器。自备归约 `compute_reductions=False` 要求调用方已写入本步匹配的归约量。
 
 同一设备使用调用方当前流，历史和中间量保留在设备。禁止逐体系主机同步。按体系隔离归约，浮点归约次序可变，计数和环槽以相同曲率判定为前提逐项精确比较。坐标沿连续轨迹更新，PBC 镜像由模型与邻居表处理。禁止步间包回坐标污染历史差值。优化器不读取邻居表，邻居半表、全表及截断由力模型确定。
 
@@ -60,7 +60,7 @@ S9.2 先核对每步方向、步长、位移、有效历史和环指针，再比
 
 入口为 `nvalchemiops.lbfgs.lbfgs_prepare_state(num_dofs, num_systems, *, dtype=torch.float64, device=None, history_size=6, backend=None, selection=None)`。Framework 的 `dynamics._ops.lbfgs` 暴露相同入口。Framework 可传入已解析的选择，Ops 校验操作、精度和设备。默认与显式 Warp 调用沿用上游 Torch 绑定。无 Warp 时默认请求报告缺失依赖。显式 Torch 请求在本机默认 Torch 设备或指定设备分配，所有初始化操作使用同一设备的当前流。
 
-仅登记 `lbfgs_prepare_state`，实现 ID 为 `torch_reference.lbfgs-prepare-state-v1`，支持 `fixed_cell`、`batch` 和 `heterogeneous`。N、B 为非负整数，N 是三维向量行数。N>0 时 B 须大于零，B 可大于 N，空段合法。构造时不需要原子分段索引，后续步进提供。m 必须为正整数，三个计数都拒绝布尔值。各次分配、各体系和各历史槽独立，无输入写入。空批保留所有维度。请求设备不可用时在该设备上报错。仅分配状态，步进和变胞接口仍按各自的验收阶段开放。
+S9.1 登记 `lbfgs_prepare_state`，实现 ID 为 `torch_reference.lbfgs-prepare-state-v1`，支持 `fixed_cell`、`batch` 和 `heterogeneous`。N、B 为非负整数，N 是三维向量行数。N>0 时 B 须大于零，B 可大于 N，空段合法。构造时不需要原子分段索引，后续步进提供。m 必须为正整数，三个计数都拒绝布尔值。各次分配、各体系和各历史槽独立，无输入写入。空批保留所有维度。请求设备不可用时在该设备上报错。该入口仅负责状态分配。定胞步进见下文 S9.2，变胞按 S9.4–5 验收。
 
 ### 注册与兼容性决定
 
@@ -86,3 +86,15 @@ state.validate()
 - 调用者同时提供显式后端和预解析选择时，两者必须指向同一系列或同一实现。Ops 复核请求的操作、精度、设备类型和梯度等级。设备序号由分配请求指定，注册表只匹配设备类型。
 - [状态布局测试](../packages/ops/test/torch/test_lbfgs_state.py)固定字段顺序、连续性、FP32/FP64、整数控制位、零长度、缓冲区独立性与非法请求。[注册表测试](../packages/ops/test/torch/test_backend_registry.py)检查惰性导入及精确登记清单。当前流测试在调用者提供的非默认流内分配并比对全部初值。
 - [Framework 隔离测试](../packages/framework/test/compatibility/test_optional_imports.py)屏蔽 Warp 导入，传入已解析的选择并检查两层状态。每体系段长取原子数，按原子打包向量与历史，按体系保留标量与控制位。负数、非整数、超过 int32 范围的段长和显式变胞请求在构造前报错。
+
+## S9.2 定胞原位步进
+
+`nvalchemiops.lbfgs.lbfgs_step_coord(positions, forces, state, batch_idx, *, maxstep=0.2, curvature_eps=None, compute_reductions=True, backend=None, selection=None)` 复用上游 Torch 绑定的前四个位置参数，返回 `None`。操作 `lbfgs_step_coord` 独立登记为 `torch_reference.lbfgs-step-coord-v1`。构造与步进分别解析同一后端系列的选择。Framework 私有桥接可直接转交步进选择。默认和显式 Warp 使用原始绑定。
+
+- 形状和单位按上表。要求连续、同设备、互不重叠的张量，力和索引只读。显式 Torch 仅支持前向，梯度输入在写入前报错。每批统一检查索引单调性和范围。两次调用之间由调用方保持原子顺序和体系归属。
+- `compute_reductions=False` 使用调用方填好的逐体系力平方和 `gg`。整批无原子时只清零 `gg`。批内空段参与体系控制更新，零方向且步长系数为 1。方向、基点、曲率历史、内积与控制位原位更新。两轮工作区保存未除以 `ys` 的内积，未参与计算的槽为零。
+- `maxstep` 为有限实数，非正值关闭限幅。`curvature_eps` 为非负有限实数或按精度取默认值。归约在张量所在设备的当前流完成，循环次数由历史容量决定。单步及多步对照采用上文规定的精度界限。
+
+输入检查合并索引和环指针的合法性，在非空批次开始时读取一个布尔标量。DCU 因此每批有一次主机同步。多原子内积按体系在设备上累加，浮点加法顺序可能变化。当前仅验收 eager 前向。在调用前发现索引或环指针越界时原位缓冲区保持调用前的值。
+
+[步进回归](../packages/ops/test/torch/test_lbfgs_step.py)以单体系稠密逆 BFGS 逐段核对位置、位移、方向、斜率、步长和各有效槽。用同一批次中接受、拒绝和零力重启的不同体系验证历史隔离。单卡证据见[状态记录](STATUS.md)。

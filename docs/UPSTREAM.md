@@ -1,5 +1,9 @@
 # 上游锁定与导入依据
 
+## S9.2 · 定胞 L-BFGS 原位步进
+
+Ops 在 S9.1 的分发器与 Torch 执行器中增加 `lbfgs_step_coord`，独立登记步进能力。Framework 的 `dynamics/_ops/lbfgs.py` 将已解析的步进选择传到 Ops。升级时按[定胞契约](S9_LBFGS_CONTRACT.md)复核原始绑定参数、曲率阈值、满环拒绝后的历史长度和非下降重启顺序，复跑[逐步对照](../packages/ops/test/torch/test_lbfgs_step.py)。
+
 ## S9.1 · 定胞 L-BFGS 状态构造
 
 在 [S9 契约](S9_LBFGS_CONTRACT.md) 下维护两个平台适配点，沿用现有上游锁。同步时用 Ops Torch 绑定复核字段顺序、初值和精度，并复跑无 Warp 隔离导入与后端清单测试。
