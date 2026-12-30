@@ -47,32 +47,64 @@ cae2dc0 和 Ops 88700b5。应用 d935c44 有既存改动。运行前两卡利用
 
 ## S10.3 周期等价端点复核
 
-用[锂迁移探针](../probes/neb_lithium.py)的 `--check-images` 在海光单卡检查
-S10.3 的 Li₂O 晶胞和相同 SHA256 的 FP64 MACE-MPA-0 medium 权重。先在原始输入上
-单独插值，保留末图坐标表示，只比较三个内部图像。每次从原始末态克隆出完整体系，
-再各做两次独立 L-BFGS，最大力阈值 0.01 eV/Å。该诊断只运行到端点优化。
+**更正：旧探针把两个不同的构型当成了同一构型。** 本节替代早前仅在海光上测得的
+周期像差异结论。实际迁移能垒和 S10.4 双路径测试均使用独立输入。
 
-- 正式路径 replica 的末端迁移 Li 分别平移 0、−a、a、−b、−c 和 −a−b−c，
-  a、b、c 为超胞基矢。内部图像坐标最大差 1.78e−15 Å，12 次端点弛豫均为 5 步，
-  能量约 −109.163635 eV，最大原子位移约 0.1972 Å。
-- 重建初始原胞中第二个 Li 的跳迁，首原子超胞分数坐标为 (1/8,1/8,1/8)。
-  末端 (3/8,3/8,3/8) 两次均 5 步，约 −109.163635 eV。改写为等价的
-  (−1/8,−1/8,−1/8) 后分别 42、43 步，能量 −107.897828 和 −107.897763 eV，
-  最大原子位移约 1.92 Å。相差约 **1.266 eV**，重现历史异常的量级。
-- 后一跳的未弛豫端点差在最小像选择边界。CPU FP64 两种表示给出相反 z 方向，
-  各自等效位移长度 4.030230 Å，海光内部坐标最大差 6.045344 Å。
-  这条路径与正式算例的 2.32685 Å 近邻跳迁不同。只做端点弛豫即可复现能量差，
-  模型、邻居构造及优化器各自的影响尚待定位。诊断限海光，保留 S10.3 的周期像限制。
+### 错误输入与上游复现
 
-在诊断脚本中交换首原子和索引 12 的 Li 后，从完整初态复制末态，再只移动首个 Li。
-早期诊断草稿交换了已移动的末态原子，产生重复占位。本节采用修正后的记录。
+旧版 [锂迁移探针](../probes/neb_lithium.py) 在 `origin` 中将首个 Li 从超胞分数坐标
+(3/8, 3/8, 3/8) 移至 (−1/8, −1/8, −1/8)。2×2×2 超胞中平移了半个基矢和，
+每个分量都差 1/2。按周期折回是 (7/8, 7/8, 7/8)，该位置已有索引 20 的 Li。
+设超胞基矢为 a、b、c，计算 ‖r₀−r₂₀+a+b+c‖ 得 8.88×10⁻¹⁶ Å。
+首颗 Li 的正确等价像之一为 (−5/8, −5/8, −5/8)。
+
+在双端使用同一份诊断脚本，记录模型前三次求值的坐标、带整数周期偏移的有向邻居、能量和力。
+海光用显式 torch_reference，远端使用干净上游默认 Warp，版本和设备见上节。
+两端均使用 S10.3 相同 SHA256 的 FP64 MACE-MPA-0 medium、普通 e3nn、零 skin，
+逐次重建 6 Å 邻居。L-BFGS 历史 6，最大步长 0.1 Å，最大力阈值 0.01 eV/Å。
+两个输入分别独立弛豫两次。
+
+| 备选路径末态 | 海光步数 | 上游步数 | 海光终能量 eV | 上游终能量 eV |
+|---|---|---|---|---|
+| 原空位 | 5、5 | 5、5 | −109.163635、−109.163635 | −109.163635、−109.163635 |
+| 旧探针重叠构型 | 36、42 | 42、30 | −107.897762、−107.897854 | −107.897840、−107.897822 |
+
+异常在优化器更新之前已经出现。两个后端均将重叠的 Li 对及其反向边送入模型，
+首轮能量约 1.13×10¹⁷ eV，最大力约 1.27×10³² eV/Å。两端均能复现约 1.266 eV
+的末态能差。这组能差不能用作周期等价性、端点收敛或迁移能垒的验收依据。
+旧输入插值误差 6.045344 Å 也源于比较了不同末态。上述诊断重建了旧探针输入，
+更早探索日志未保存全部初始坐标，无法逐坐标追溯。
+
+### 修正后的等价性检查
+
+`periodic_endpoint` 先求解位移在超胞基底下的系数，要求各分量距整数不超过 1e−12。
+[CPU 回归](../packages/framework/test/compatibility/test_neb_lithium_reference.py)检查
+整基矢平移、整对角平移、半对角拒绝和其余原子坐标。正式路径 replica 和备选路径
+origin 各自比较同一末态的整数平移。插值直接使用未弛豫输入，单独对原始末态执行弛豫。
+
+在双端的附加诊断中，replica 检查 0、−a，origin 检查 0、−a−b−c、−a、−b、−c。
+每种表示独立重复两次。首轮按 (源原子、目标原子、三个周期偏移) 比对，双端各次
+均与逐原子枚举 [−4,4]³ 的 2296 条非自身有向邻居一致。同一输入跨端首轮力分量
+最大绝对差 8.53e−15 eV/Å 以内。备选路径不同合法周期表示间，各端首轮力分量差
+均小于 6.4e−15 eV/Å。此处比较仅覆盖插值和端点弛豫，完整 NEB 证据见 [S10.3](s103-neb.md)。
+
+修正后的 `--check-images` 完整复跑含 replica 六种表示及 origin 五种表示，
+每种重复两次。两端各 22 次弛豫全部在第 5 步收敛，末态能量均为 −109.163635 eV。
+按路径、平移和重复次序配对，末态能量最大绝对差 4.27e−14 eV 以内，
+最大原子力标量差 1.45e−14 eV/Å 以内。内部三个图像对各自未平移输入的
+坐标最大绝对差为 1.78e−15 Å。原始输出为 `artifacts/s104-corrected-{hy,nv}.log`。
+端点和插值的结果支持这两组输入的周期等价性。正式路径完整 IDPP 和攀爬图像的
+验证仍以原坐标为准。
 
 ## 回归
+
+本次修正后锂迁移专项 CPU 3 项通过，1 项加速卡参数跳过，Ruff 与 git diff --check 通过。
+以下是 S10.4 交付时的门禁记录。
 
 海光单卡专项 102 项通过，包含 CPU 参数和原单路径回归。CPU 门禁 Ops 522 通过、
 58 跳过，Framework 兼容性及 LJ 396 通过、95 跳过，生命周期 52 通过、18 跳过，
 491 项被筛除。原始门禁和专项日志位于本地 artifacts/s104-gate.log、s104-hcu.log，
-周期诊断见 s104-equiv.log。
+本次双端追踪分别见 s104-img-{hy,nv}.log 和 s104-valid-{hy,nv}.log。
 
 ## 复跑
 
@@ -89,11 +121,13 @@ timeout -k 3 180 python -u probes/neb_multi.py > artifacts/s104-hy.log 2>&1
 ssh -p 34322 gxn75 "cd ~/codes/alchemi-app || exit 1
 CUDA_VISIBLE_DEVICES='${GPU_UUID:?}' PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout -k 3 275 .venv/bin/python -u - --upstream" < probes/neb_multi.py > artifacts/s104-nv.log 2>&1
 timeout -k 3 155 python -m pytest -q --tb=short packages/framework/test/compatibility/test_neb*reference.py packages/framework/test/dynamics/test_{paths,idpp}.py
-timeout -k 3 200 python -u probes/neb_lithium.py --check-images
+timeout -k 3 210 python -u probes/neb_lithium.py --check-images > artifacts/s104-corrected-hy.log 2>&1
+ssh -p 34322 gxn75 "cd ~/codes/alchemi-app || exit 1
+CUDA_VISIBLE_DEVICES='${GPU_UUID:?}' PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 timeout -k 3 270 .venv/bin/python -u - --upstream --check-images" < probes/neb_lithium.py > artifacts/s104-corrected-nv.log 2>&1
 bash scripts/check_cpu_reference.sh
 ```
 
-对照本地忽略目录内的两份原始日志。
+以下代码对照 S10.4 双路径日志。
 
 ```python
 import json

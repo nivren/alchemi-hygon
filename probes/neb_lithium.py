@@ -169,6 +169,16 @@ def run(model, options):
     }
 
 
+def periodic_endpoint(endpoint, shift):
+    """Translate only the moving Li by a lattice vector of the full supercell."""
+    fractional = torch.linalg.solve(endpoint.cell[0].T, shift)
+    if not torch.allclose(fractional, fractional.round(), atol=1e-12, rtol=0):
+        raise ValueError("Periodic images require integer supercell translations")
+    other = endpoint.clone()
+    other.positions[0] += shift
+    return other
+
+
 def check_periodic_images(model, options):
     """Separate the choice of periodic representative from endpoint relaxation."""
     start, end = endpoints("cuda")
@@ -177,8 +187,7 @@ def check_periodic_images(model, options):
     def compare(site, initial, final, shifts):
         direct = interpolate_paths(initial, final, IMAGES).positions.view(IMAGES, -1, 3)
         for shift in shifts:
-            other = final.clone()
-            other.positions[0] += shift
+            other = periodic_endpoint(final, shift)
             band = interpolate_paths(initial, other, IMAGES).positions.view_as(direct)
             interior_error = (band[1:-1] - direct[1:-1]).abs().max().item()
             print("interior", site, shift.tolist(), interior_error)
@@ -198,11 +207,11 @@ def check_periodic_images(model, options):
     )
 
     # Reconstruct the earlier hop from the second Li in the original cell.
-    # The missing site at fractional (3/8,3/8,3/8) is equivalent to (-1/8,)*3.
+    # Keep the vacancy fixed. Half the supercell sum would hit occupied Li 20.
     start.positions[[0, 12]] = start.positions[[12, 0]]
     end = start.clone()
     end.positions[0] = 0.375 * cell.sum(0)
-    compare("origin", start, end, (zero, -0.5 * cell.sum(0)))
+    compare("origin", start, end, (zero, -cell.sum(0), -cell[0], -cell[1], -cell[2]))
 
 
 def main():

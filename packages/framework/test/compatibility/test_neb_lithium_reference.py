@@ -41,7 +41,7 @@ def test_climbing_with_autograd_forces(device, monkeypatch):
 def test_vacancy_interpolation(monkeypatch):
     pytest.importorskip("ase")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4]))
-    from probes.neb_lithium import endpoints, interpolate_paths
+    from probes.neb_lithium import endpoints, interpolate_paths, periodic_endpoint
 
     start, end = endpoints("cpu")
     band = interpolate_paths(start, end, 5)
@@ -49,8 +49,15 @@ def test_vacancy_interpolation(monkeypatch):
     assert band.pbc.all()
     xyz = band.positions.view(5, 23, 3)
     torch.testing.assert_close(xyz[:, 1:], xyz[0, 1:].expand(5, -1, -1))
-    shifted = end.clone()
-    shifted.positions[0] -= end.cell[0, 0]
+    shifted = periodic_endpoint(end, -end.cell[0, 0])
+    diagonal = end.cell[0].sum(0)
+    translated = periodic_endpoint(end, -diagonal)
+    torch.testing.assert_close(translated.positions[0], end.positions[0] - diagonal)
+    torch.testing.assert_close(translated.positions[1:], end.positions[1:])
+    # Half the sum of the lattice vectors lands on the Li at (7/8, 7/8, 7/8).
+    torch.testing.assert_close(end.positions[0] + 0.5 * diagonal, end.positions[20])
+    with pytest.raises(ValueError, match="integer supercell"):
+        periodic_endpoint(end, -0.5 * diagonal)
     equivalent = interpolate_paths(start, shifted, 5).positions.view_as(xyz)
     torch.testing.assert_close(equivalent[1:-1], xyz[1:-1], atol=1e-12, rtol=0)
     torch.testing.assert_close(equivalent[-1], shifted.positions)
