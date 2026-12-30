@@ -802,6 +802,38 @@
       },
       "limitations": "One eager band, improved tangent. L-BFGS integration, streamed or distributed paths, real MLIP barriers and differentiated optimization pending.",
       "release_stage": "S10.1"
+    },
+    {
+      "id": "S10-NEB-IDPP-001",
+      "scenario": "Initialize a periodic band with IDPP and relax it with fixed atoms and a climbing image",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "A",
+      "symbols": [
+        "nvalchemi.dynamics.mep.interpolate_paths",
+        "nvalchemi.dynamics.mep.prepare_idpp_targets",
+        "nvalchemi.dynamics.mep.IDPPModel",
+        "nvalchemi.dynamics.mep.NEB"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Paired framework and ops sources. Torch eager. Warp required for the upstream default.",
+      "backend": "Upstream Torch IDPP and fixed-node hook with explicit torch_reference NEB and FIRE2.",
+      "gradient": "Analytical forces, forward only. Copy positions into a clean band between optimizers.",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_periodic_reference.py",
+        "packages/framework/test/dynamics/test_idpp.py",
+        "probes/neb_periodic.py"
+      ],
+      "verification": {
+        "scope": "FP64 five-image periodic two-atom band. Check fixed sites, trajectory, link lengths, barriers and convergence against upstream Warp.",
+        "evidence": "reports/s102-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "One orthogonal cell and analytical pair potential. Full pair storage scales quadratically. Real material barriers pending.",
+      "release_stage": "S10.2"
     }
   ],
   "features": [
