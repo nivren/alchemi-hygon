@@ -584,6 +584,11 @@
       "status": "implemented",
       "tests": [
         "packages/ops/test/torch/test_lbfgs_oracle.py",
+        "probes/lbfgs_direct.py",
+        "probes/check_lbfgs_direct.py",
+        "probes/lbfgs_replay.py",
+        "probes/check_lbfgs_replay.py",
+        "probes/rescore_lbfgs.py",
         "packages/framework/test/compatibility/test_lbfgs_reference.py",
         "packages/ops/test/dynamics/test_lbfgs.py",
         "packages/ops/test/dynamics/bindings/torch/test_lbfgs.py",
@@ -591,10 +596,11 @@
       ],
       "verification": {
         "dcu_status": "partial",
-        "scope": "CPU grouping, masking, hooks, permutation, restart, native admission, fused transitions. Single DCU FP32/FP64 harmonic relaxation and CPU trajectory parity, FP64 six-system refill.",
-        "evidence": "docs/STATUS.md"
+        "scope": "CPU grouping, masking, hooks, permutation, restart, native admission, fused transitions. Single DCU FP32/FP64 harmonic relaxation and CPU trajectory parity, FP64 six-system refill. Standalone FP32 MACE-OFF23 fixed-cell convergence on 32 crystals with 92 atoms each on both DCU and upstream Warp.",
+        "evidence": "reports/s96-direct.md",
+        "repeatability_and_replay": "reports/s96-replay.md"
       },
-      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. Warp parity, real-model long runs and performance pending. See S9-LBFGS-CELL-WORKFLOW-001 for the public variable-cell workflow.",
+      "limitations": "Fixed cell, eager, forward only. Restart assumes matching model, batch layout and configuration. FP32 terminal structures and update counts can differ across devices. See S9-LBFGS-CELL-WORKFLOW-001 for the public variable-cell workflow.",
       "release_stage": "S9 M1"
     },
     {
@@ -712,15 +718,22 @@
       "gradient": "Eager forward only, mutates positions, cells, scratch and history",
       "status": "implemented",
       "tests": [
+        "probes/lbfgs_mace_parity.py",
+        "probes/lbfgs_direct.py",
+        "probes/check_lbfgs_direct.py",
+        "probes/lbfgs_variable_cell_parity.py",
         "packages/framework/test/compatibility/test_lbfgs_variable_cell_reference.py",
         "packages/framework/test/compatibility/test_optional_imports.py"
       ],
       "verification": {
         "dcu_status": "partial",
-        "scope": "CPU analytic energy derivative, alignment, mixed stages, restore, permutation and refill. CPU and single DCU FP32/FP64 analytic relaxation and eight-step trajectory comparison with a non-default DCU stream.",
-        "evidence": "docs/STATUS.md"
+        "scope": "CPU analytic energy derivative, alignment, mixed stages, restore, permutation and refill. CPU and single DCU FP32/FP64 analytic relaxation and eight-step trajectory comparison with a non-default DCU stream. FP64 MACE-MPA-0 on 64 periodic crystals with 16 live slots and 48 replacements, paired with upstream Warp. Fixed 12-step FastEq and cuEq check and packed-history one-step replay on three crystals. Direct FP64 variable-cell convergence on three crystals and 64 lithium systems on both devices. Local two-process resume with pending replacements reproduces all 48 admissions.",
+        "evidence": "docs/STATUS.md",
+        "upstream_comparison": "reports/s95-gxn75.md",
+        "real_crystals": "reports/s96-gxn75.md",
+        "standalone_relaxation": "reports/s96-direct.md"
       },
-      "limitations": "Per system only. Requires aligned cells or a per-step AlignCellHook on periodic systems. Resume with matching topology and settings. Real crystals, sustained refill, Warp parity and performance pending.",
+      "limitations": "Per system only. Requires aligned cells or a per-step AlignCellHook on periodic systems. Resume with matching topology and settings. A probe saves and restores the live sampler and pending priming flags across two local processes for the same FP64 MACE-MPA-0 setup. Iteration counts can vary. No portable checkpoint or MLIP training claim.",
       "release_stage": "S9 M2"
     }
   ],

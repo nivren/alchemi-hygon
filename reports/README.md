@@ -7,6 +7,10 @@
 
 | 主题 | 当前摘要 | 主要限制 |
 |---|---|---|
+| S9.6 定胞差异 | [重复、重放与初始力干预](s96-replay.md) | FP32 双端各两轮、相同输入重放 32 步、四例末态 CPU FP64 复算 |
+| S9.6 独立 L-BFGS | [定胞与变胞对照](s96-direct.md) | 定胞 32 例、变胞 3 例与含锂 64 例、跨进程补位恢复和等步数计时 |
+| S9.6 阶段交接集成 | [MACE 双端对照](s96-gxn75.md) | FP64 组合工作流收敛、补位及固定工作量同步计时 |
+| S9.5 变胞阶段交接 | [上游解析势](s95-gxn75.md) | FP32/64 八步轨迹、阈值与计时 |
 | 参考版本候选交付检查（2026-11-07） | [交付清单与验收](reference-delivery-check-2026-11-07.md) | a365602 源码、wheel/sdist、新 reference 环境九例与 HCU 代表流程；默认安装仍缺 click/physicsnemo |
 | 合作方参考版本第一阶段集成（2026-11-06） | [partner-reference-stage1-integration-2026-11-06.md](partner-reference-stage1-integration-2026-11-06.md) | BFGS四提交纳入本地develop；CPU669/5skip、HCU六项smoke、Ops18/Framework24/原rocSOLVER39、11体系ASE通过；未推送，完整CSP/打包/性能未重跑 |
 | A–D 与补测集成收口 | [`g2-upstream-sync-v1-closure-2026-10-09.md`](g2-upstream-sync-v1-closure-2026-10-09.md) | 签名成果与CPU复验已集成本地develop；用户授权直接三处同步，精确SHA/退出码见交付核验；候选保持Candidate |
