@@ -16,62 +16,25 @@
 
 from __future__ import annotations
 
-import torch
-import warp as wp
-from nvalchemiops.torch._warp_op_helpers import (
-    register_noop_fake,
-    scoped_warp_stream,
-    torch_custom_op,
-)
+from importlib.util import find_spec
 
-from .paths import _get_path_energy_stats_overloads
+import torch
+from nvalchemiops.backend import BackendSelection, resolve_backend
+from nvalchemiops.executor import execute_selected
 
 __all__ = ["path_energy_stats"]
 
-_TORCH_TO_WP_SCALAR = {torch.float32: wp.float32, torch.float64: wp.float64}
-_PATH_ENERGY_TILE_DIM = 32
 
+# Register the original custom op before graph capture on Warp installations.
+if find_spec("warp") is not None:
+    from ._warp_paths import _path_energy_stats_out_op
+else:
 
-@torch_custom_op(
-    "nvalchemiops::path_energy_stats_out",
-    mutates_args=(
-        "endpoint_reference_energy",
-        "highest_interior_energy",
-        "highest_interior_image_idx",
-    ),
-)
-def _path_energy_stats_out_op(
-    image_energies: torch.Tensor,
-    path_ptr: torch.Tensor,
-    endpoint_reference_energy: torch.Tensor,
-    highest_interior_energy: torch.Tensor,
-    highest_interior_image_idx: torch.Tensor,
-) -> None:
-    """Launch path-energy reductions into caller-provided output buffers."""
-    scalar = _TORCH_TO_WP_SCALAR[image_energies.dtype]
-    args = [
-        wp.from_torch(image_energies, dtype=scalar, requires_grad=False),
-        wp.from_torch(path_ptr, dtype=wp.int32, requires_grad=False),
-        wp.from_torch(endpoint_reference_energy, dtype=scalar, requires_grad=False),
-        wp.from_torch(highest_interior_energy, dtype=scalar, requires_grad=False),
-        wp.from_torch(highest_interior_image_idx, dtype=wp.int32, requires_grad=False),
-    ]
-    num_paths = path_ptr.shape[0] - 1
-    if num_paths == 0:
-        return
-    device = args[0].device
-    kernel = _get_path_energy_stats_overloads()[scalar]
-    with scoped_warp_stream(image_energies.device):
-        wp.launch_tiled(
-            kernel,
-            dim=num_paths,
-            inputs=args,
-            block_dim=_PATH_ENERGY_TILE_DIM if device.is_cuda else 1,
-            device=device,
+    def _path_energy_stats_out_op(*args):
+        raise ImportError(
+            "path_energy_stats requires warp by default. "
+            "Select backend='torch_reference' for eager Torch."
         )
-
-
-register_noop_fake(_path_energy_stats_out_op)
 
 
 def path_energy_stats(
@@ -80,6 +43,9 @@ def path_energy_stats(
     endpoint_reference_energy: torch.Tensor,
     highest_interior_energy: torch.Tensor,
     highest_interior_image_idx: torch.Tensor,
+    *,
+    backend: str | None = None,
+    selection: BackendSelection | None = None,
 ) -> None:
     """Compute per-path endpoint and highest-interior energy statistics in place.
 
@@ -97,10 +63,14 @@ def path_energy_stats(
     highest_interior_image_idx : torch.Tensor, shape (num_paths,), dtype int32
         Output buffer receiving the packed index of the first interior image
         attaining ``highest_interior_energy``.
+    backend : str, optional
+        Explicit "torch_reference" selects eager path statistics without Warp.
+    selection : BackendSelection, optional
+        Choice pre-resolved at admission, mutually exclusive with backend.
     """
     if image_energies.ndim != 1 or path_ptr.ndim != 1:
         raise ValueError("image_energies and path_ptr must be one-dimensional")
-    if image_energies.dtype not in _TORCH_TO_WP_SCALAR:
+    if image_energies.dtype not in (torch.float32, torch.float64):
         raise ValueError("image_energies must have dtype float32 or float64")
     if path_ptr.dtype != torch.int32 or path_ptr.device != image_energies.device:
         raise ValueError("path_ptr must have dtype int32 on the image_energies device")
@@ -139,7 +109,34 @@ def path_energy_stats(
             "image_energies device"
         )
 
-    _path_energy_stats_out_op(
+    if selection is None and backend is None:
+        # Keep the upstream default trace free of registry resolution.
+        return _path_energy_stats_out_op(
+            image_energies,
+            path_ptr,
+            endpoint_reference_energy,
+            highest_interior_energy,
+            highest_interior_image_idx,
+        )
+    if selection is None:
+        selection = resolve_backend(
+            backend,
+            operation="path_energy_stats",
+            device=image_energies.device,
+            dtype=image_energies.dtype,
+        )
+    elif (
+        backend is not None
+        or selection.operation != "path_energy_stats"
+        or selection.device != image_energies.device.type
+        or selection.dtype != str(image_energies.dtype).removeprefix("torch.")
+    ):
+        raise ValueError("incompatible path_energy_stats selection")
+
+    execute_selected(
+        selection,
+        "path_energy_stats",
+        _path_energy_stats_out_op,
         image_energies,
         path_ptr,
         endpoint_reference_energy,

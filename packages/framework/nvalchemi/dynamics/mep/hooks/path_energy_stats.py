@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 import torch
+from nvalchemiops.backend import resolve_backend, validate_backend_request
 from torch import Tensor
 
 from nvalchemi.dynamics.base import DynamicsStage
@@ -69,15 +70,18 @@ class PathEnergyStatsHook:
     metadata, so compiled hooks must still be registered in execution order.
 
     The hook prepares its own int32 path offsets during ``ON_ADMISSION`` so it
-    can be used independently of path-force hooks.
+    can be used independently of path-force hooks. Pass backend="torch_reference"
+    for eager device-local energy statistics. Omission preserves Warp.
     """
 
     # Multi-stage dispatch is defined by `_runs_on_stage()`.
     stage = None
     frequency = 1
 
-    def __init__(self) -> None:
+    def __init__(self, *, backend: str | None = None) -> None:
         """Initialize an unprepared path-energy statistics hook."""
+        validate_backend_request(backend)
+        self.backend = backend
         self._stats: PathEnergyStats | None = None
         self._path_ptr: Tensor
         self._energy_update_token: tuple[Tensor, int, int] | None = None
@@ -103,6 +107,9 @@ class PathEnergyStatsHook:
         num_paths = batch.group_layout.num_groups
         dtype = batch.positions.dtype
         device = batch.device
+        self._selection = resolve_backend(
+            self.backend, operation="path_energy_stats", device=device, dtype=dtype
+        )
         self._stats = PathEnergyStats(
             endpoint_reference_energy=torch.empty(
                 num_paths, dtype=dtype, device=device
@@ -193,6 +200,7 @@ class PathEnergyStatsHook:
             stats.endpoint_reference_energy,
             stats.highest_interior_energy,
             stats.highest_interior_image_idx,
+            selection=self._selection,
         )
         # Tensor mutation versions are private eager metadata. Reading them while
         # compiling creates guards and prevents stable CUDA-graph replay.

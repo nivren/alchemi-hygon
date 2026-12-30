@@ -19,6 +19,17 @@ from nvalchemiops._backend_types import Implementation
 
 IMPLEMENTATIONS: tuple[Implementation, ...] = (
     Implementation(
+        implementation_id="torch_reference.path-energy-stats-v1",
+        operation="path_energy_stats",
+        family="torch_reference",
+        executor="nvalchemiops.neb_reference",
+        entrypoints=("path_energy_stats",),
+        executor_owner="ops",
+        default_strategy=True,
+        auto_enabled=False,
+        evidence="docs/S10_NEB_CONTRACT.md",
+    ),
+    Implementation(
         implementation_id="torch_reference.lbfgs-prepare-state-v1",
         operation="lbfgs_prepare_state",
         family="torch_reference",

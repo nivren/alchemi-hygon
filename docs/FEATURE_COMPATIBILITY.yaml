@@ -737,6 +737,41 @@
       "release_stage": "S9 M2"
     }
   ],
+  "candidate_s10": [
+    {
+      "id": "S10-NEB-PATH-001",
+      "scenario": "Validate and interpolate grouped images and reduce packed image energies before NEB force evaluation",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.mep.interpolate_paths",
+        "nvalchemi.dynamics.mep.hooks.PathEnergyStatsHook",
+        "nvalchemi.dynamics.mep.path_ops.torch_paths.path_energy_stats",
+        "nvalchemiops.neb_reference.path_energy_stats"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Paired framework and ops sources. Torch eager. Warp required for the upstream default.",
+      "backend": "Explicit torch_reference.path-energy-stats-v1 on the energy hook or path_energy_stats. Default and warp preserve upstream execution. No auto admission.",
+      "gradient": "Forward only, three preallocated outputs, no overlap",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_paths_reference.py",
+        "packages/framework/test/dynamics/test_paths.py",
+        "packages/framework/test/dynamics/test_idpp.py",
+        "probes/neb_path_stats.py"
+      ],
+      "verification": {
+        "scope": "Single-device batch interpolation and IDPP tests. Explicit energy stats for FP32/64 ragged paths and tied maxima checked against CPU and upstream Warp.",
+        "evidence": "reports/s100-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "Statistics on supplied energies only. Reference checks may synchronize. NEB default forces, climbing optimization, lithium barriers and distributed execution on DCU pending.",
+      "release_stage": "S10.0"
+    }
+  ],
   "features": [
     {
       "id": "data.atomic",

@@ -18,24 +18,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, Self, runtime_checkable
+from importlib.util import find_spec
+from typing import Any, Literal, Protocol, Self, runtime_checkable
 
 import torch
-import warp as wp
 from torch import Tensor
 
 from nvalchemi.data import Batch, GroupLayout
 from nvalchemi.dynamics.base import DynamicsStage
 from nvalchemi.dynamics.mep._geometry import PreparedMIC
-from nvalchemi.dynamics.mep.neb_equations import (
-    climbing_image_effective_force,
-    improved_tangent_weights,
-    neb_effective_force,
-)
-from nvalchemi.dynamics.mep.neb_ops.methods import (
-    prepare_neb_method_key,
-    resolve_neb_method,
-)
+
+if find_spec("warp") is not None:
+    import warp as wp
+
+    from nvalchemi.dynamics.mep.neb_equations import (
+        climbing_image_effective_force,
+        improved_tangent_weights,
+        neb_effective_force,
+    )
+    from nvalchemi.dynamics.mep.neb_ops.methods import prepare_neb_method_key
+
+    WarpFunction = wp.Function
+else:
+    WarpFunction = Any
+    improved_tangent_weights = None
+    neb_effective_force = None
+    climbing_image_effective_force = None
 
 __all__ = [
     "ConstantSpringConfig",
@@ -232,19 +240,21 @@ class NEBMethod:
         method = NEBMethod(tangent_weights_fn=central_tangent_weights)
     """
 
-    tangent_weights_fn: wp.Function = improved_tangent_weights
-    effective_force_fn: wp.Function = neb_effective_force
-    climbing_force_fn: wp.Function = climbing_image_effective_force
+    tangent_weights_fn: WarpFunction = improved_tangent_weights
+    effective_force_fn: WarpFunction = neb_effective_force
+    climbing_force_fn: WarpFunction = climbing_image_effective_force
 
     def __post_init__(self) -> None:
         """Validate the setup-time method configuration."""
+        if improved_tangent_weights is None:
+            raise ImportError("NEBMethod requires warp for custom kernel equations")
         for field_name in (
             "tangent_weights_fn",
             "effective_force_fn",
             "climbing_force_fn",
         ):
             value = getattr(self, field_name)
-            if not isinstance(value, wp.Function):
+            if not isinstance(value, WarpFunction):
                 raise TypeError(
                     f"{field_name} must be a function decorated with warp.func; "
                     f"got {type(value).__name__}"
@@ -278,6 +288,8 @@ class NEBMethod:
         NEBMethod
             Method using the imported equation functions.
         """
+        from .neb_ops.methods import resolve_neb_method
+
         equations = resolve_neb_method(key)
         return cls(
             tangent_weights_fn=equations.tangent_fn,

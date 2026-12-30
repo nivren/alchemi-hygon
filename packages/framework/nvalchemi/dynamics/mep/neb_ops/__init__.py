@@ -36,7 +36,17 @@ Planned toolkit-ops locations
 
 from __future__ import annotations
 
-from nvalchemi.dynamics.mep.neb_ops.methods import prepare_neb_method_key
-from nvalchemi.dynamics.mep.neb_ops.torch_ops import neb_forces
-
 __all__ = ["neb_forces", "prepare_neb_method_key"]
+
+
+def __getattr__(name: str):
+    """Keep mode constants available without loading Warp kernels."""
+    if name == "neb_forces":
+        from .torch_ops import neb_forces
+
+        return neb_forces
+    if name == "prepare_neb_method_key":
+        from .methods import prepare_neb_method_key
+
+        return prepare_neb_method_key
+    raise AttributeError(name)

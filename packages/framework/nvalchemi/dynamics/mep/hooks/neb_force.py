@@ -36,9 +36,15 @@ from nvalchemi.dynamics.mep.neb_configs import (
     TorchNEBMethod,
 )
 from nvalchemi.dynamics.mep.neb_ops.modes import ENDPOINT, REGULAR_NEB
-from nvalchemi.dynamics.mep.neb_ops.torch_ops import neb_forces
 from nvalchemi.dynamics.mep.validate import validate_paths
 from nvalchemi.hooks import DynamicsContext
+
+
+def neb_forces(**kwargs):
+    """Load the upstream binding only when executing a Warp method."""
+    from nvalchemi.dynamics.mep.neb_ops.torch_ops import neb_forces as launch
+
+    return launch(**kwargs)
 
 
 @dataclass
@@ -599,7 +605,6 @@ class NEBForceHook:
             workspace.effective_forces.copy_(effective_forces)
             workspace.link_lengths.copy_(link_lengths)
         else:
-            # Compute neb forces with Warp
             neb_forces(
                 positions=batch.positions.contiguous(),
                 physical_forces=batch.physical_forces.contiguous(),
