@@ -85,7 +85,7 @@ IDPP、普通 NEB 和攀爬阶段力阈值依次为 0.005、0.05 和 0.02，IDPP
 锁定版本的 validate_paths、NEBForceHook、ClimbingImageSelectionHook 与分组 FIRE2
 负责路径准入、端点与原子约束、攀爬和阶段切换。显式 torch_reference 支持静态批次。
 本阶段验证 P 条完整路径，每条 M ≥ 3 个图像，每图 A 个原子，按组连续。组内元素顺序、
-晶胞与周期标志一致。组间允许不同晶胞和 PBC。异形支持见 S10.5。采样补位和 compile 仍受限。
+晶胞与周期标志一致。组间允许不同晶胞和 PBC。异形支持见 S10.5。整路径补位见 S10.6。compile 仍受限。
 每条路径独立构造 M−1 个最小像位移，弹簧和返回段长按组连续排布，共 P(M−1) 项。
 沿用 S10.1 的单路径 Ops 前向契约、单位、设备、精度、流和梯度限制。输出顺序与输入相同，
 图像字段 forward_link_length 在各组末端补零。峰值取各组内部最高能量首个索引，
@@ -109,3 +109,17 @@ Aᵢ 描述输入。位置和力按组连续，共 Σ MᵢAᵢ 行，图像字�
 模型或分组若跨路径耦合，独立性结论需重新验证。本次限解析双阱、立即或分阶段攀爬及普通 NEB。
 
 [设备验证与复跑](../reports/s105-neb.md) · [混合路径探针](../probes/neb_multi.py) · [源路径对照测试](../packages/framework/test/compatibility/test_neb_multi_reference.py)
+
+## S10.6 整路径流式执行
+
+显式 `torch_reference` 在 eager 下复用锁定上游的 NEB.run、SizeAwareSampler、
+FusedStage.refill_check 和 HostMemory。每个数据集项含一条完整路径，采样器设
+`by_group=True`，按路径计数、按全部图像合计原子数和边数。沿用 S10.5 的分组、
+设备、流、精度、力和梯度约定。流式约束按节点传 neb_fixed_node_mask，缺省为 False。
+每次检查只移出全组结束的路径，保持组内图像顺序和 system_id，按 group_id 唯一写入结果。
+活动路径压紧后保留坐标、速度、FIRE2 状态、阶段和攀爬选择。补位路径从初始优化器
+状态和未选峰状态开始，首次重新求力时保持起始坐标。剩余容量不足时整条等待，
+单条超出总容量或部分图像单独退出时报错。全局步数用尽时返回活动批次。
+验收限单卡解析势、改进切线和 FIRE2，compile、断点恢复及真实模型流式计算另验。
+
+[双端验收](../reports/s106-neb.md) · [状态与独跑对照](../packages/framework/test/compatibility/test_neb_stream_reference.py) · [流式探针](../probes/neb_multi.py)

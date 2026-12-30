@@ -59,17 +59,7 @@ BANDS = (
 MIXED = (2, 0, 3)
 
 
-def optimize(
-    device,
-    ids=(0, 1),
-    climbing="immediate",
-    steps=250,
-    *,
-    upstream=False,
-    perturb=False,
-    trace=None,
-    history=None,
-):
+def prepare(device, ids, perturb=False):
     images = []
     groups = []
     fixed = {}
@@ -99,23 +89,13 @@ def optimize(
             images.append(image)
     path = Batch.from_data_list(images)
     path.set_group_layout(torch.tensor(groups, device=device))
-    model = DoubleWell().to(device).eval()
-    if trace is not None:
+    return path, fixed
 
-        def capture(module, args):
-            batch = args[0]
-            trace.append(batch.positions.clone())
-            if history is not None:
-                history.append(
-                    torch.stack((batch.status.flatten(), batch.force_mode.flatten()))
-                )
 
-        model.register_forward_pre_hook(capture)
-    neb = NEB(
-        model=model,
+def strategy(device, climbing, steps, upstream, **kwargs):
+    return NEB(
+        model=DoubleWell().to(device).eval(),
         n_steps=steps,
-        cache_engine=True,
-        fixed_atom_indices=fixed or None,
         climbing=(
             ClimbingImageConfig(regular_fmax=0.04)
             if climbing == "after_regular"
@@ -126,10 +106,164 @@ def optimize(
         spring=1.0,
         fmax=1e-5,
         optimizer_kwargs={"device_type": device},
+        **kwargs,
         **({} if upstream else {"backend": "torch_reference"}),
     )
+
+
+def optimize(
+    device,
+    ids=(0, 1),
+    climbing="immediate",
+    steps=250,
+    *,
+    upstream=False,
+    perturb=False,
+    trace=None,
+    history=None,
+):
+    path, fixed = prepare(device, ids, perturb)
+    neb = strategy(
+        device,
+        climbing,
+        steps,
+        upstream,
+        cache_engine=True,
+        fixed_atom_indices=fixed or None,
+    )
+    if trace is not None:
+
+        def capture(module, args):
+            batch = args[0]
+            trace.append(batch.positions.clone())
+            if history is not None:
+                history.append(
+                    torch.stack((batch.status.flatten(), batch.force_mode.flatten()))
+                )
+
+        neb.model.register_forward_pre_hook(capture)
     result = neb.run(path)
     return result, neb._engine.step_count
+
+
+class PreparedBands:
+    """One complete path per item, with optional fixed spectators."""
+
+    def __init__(self, device, ids):
+        self.paths = []
+        for source in ids:
+            path, fixed = prepare(device, (source,))
+            if fixed:
+                atoms = BANDS[source][1]
+                path.add_key(
+                    "neb_fixed_node_mask",
+                    [torch.arange(atoms, device=device) > 0 for _ in BANDS[source][0]],
+                    level="node",
+                )
+            self.paths.append(path)
+
+    def __len__(self):
+        return len(self.paths)
+
+    def get_metadata(self, index):
+        path = self.paths[index]
+        return path.num_nodes, path.num_edges
+
+    def __getitem__(self, index):
+        return self.paths[index], {}
+
+
+def stream_engine(device, ids, mode, budget, upstream=False, frequency=1):
+    from nvalchemi.dynamics.sampler import SizeAwareSampler
+    from nvalchemi.dynamics.sinks import HostMemory
+
+    sampler = SizeAwareSampler(
+        PreparedBands(device, ids),
+        by_group=True,
+        max_atoms=budget,
+        max_batch_size=2,
+        bin_width=100,
+    )
+    sink = HostMemory(50)
+    neb = strategy(device, mode, 300, upstream, refill_frequency=frequency)
+    return neb, sampler, sink
+
+
+def probe_stream(upstream):
+    """Capture refill order and mixed-size model inputs, then time a fixed run."""
+
+    def timed(mode, budget, steps, record):
+        torch.cuda.synchronize()
+        start = perf_counter()
+        neb, sampler, sink = stream_engine("cuda", MIXED, mode, budget, upstream)
+        frames = []
+        if record:
+
+            def capture(module, args):
+                batch = args[0]
+                frames.append(
+                    (
+                        batch.positions.clone(),
+                        torch.stack(
+                            [
+                                getattr(batch, key).flatten()
+                                for key in (
+                                    "group_id",
+                                    "system_id",
+                                    "status",
+                                    "force_mode",
+                                )
+                            ]
+                        ),
+                    )
+                )
+
+            neb.model.register_forward_pre_hook(capture)
+        engine = neb.build_engine(sampler=sampler, sinks=[sink])
+        remaining = engine.run(n_steps=steps)
+        torch.cuda.synchronize()
+        elapsed = (perf_counter() - start) * 1000
+        result = sink.read()
+        if steps == 300:
+            assert remaining is None and sampler.exhausted
+            assert sorted(result.system_id.flatten().tolist()) == list(range(15))
+            assert result.status.eq(2 if mode == "after_regular" else 1).all()
+            assert result.forces.norm(dim=1).max() < 1e-5
+        else:
+            assert remaining is not None and engine.step_count == steps
+            assert result.group_id.flatten().tolist() == [0] * 3
+            assert remaining.group_id.flatten().tolist() == [1] * 5 + [2] * 7
+        if record:
+            fields = [
+                "positions",
+                "forces",
+                "physical_forces",
+                "velocities",
+                "energy",
+                "status",
+                "forward_link_length",
+                "force_mode",
+                "group_id",
+                "system_id",
+                "neb_fixed_node_mask",
+            ]
+            state = {key: getattr(result, key).tolist() for key in fields}
+            state["steps"] = engine.step_count
+            state["frames"] = [xyz.tolist() for xyz, _ in frames]
+            state["history"] = [codes.tolist() for _, codes in frames]
+            state["barriers"] = []
+            for group in range(len(MIXED)):
+                energy = result.energy[result.group_id.flatten() == group].flatten()
+                peak = energy[1:-1].max()
+                state["barriers"].append((peak - energy[[0, -1]]).tolist())
+            print("state", mode, steps, json.dumps(state, allow_nan=False))
+        print("run", mode, budget, steps, engine.step_count, elapsed)
+        return elapsed
+
+    for mode, budget in ((None, 21), ("immediate", 31), ("after_regular", 31)):
+        timed(mode, budget, 300, True)
+    timed("immediate", 31, 12, False)
+    print("median ms", median(timed("immediate", 31, 12, False) for _ in range(5)))
 
 
 def main():
@@ -137,6 +271,9 @@ def main():
     parser.add_argument("--upstream", action="store_true")
     parser.add_argument(
         "--mixed", action="store_true", help="Run 3x1, 5x2 and 7x3 paths"
+    )
+    parser.add_argument(
+        "--stream", action="store_true", help="Stream mixed whole paths"
     )
     args = parser.parse_args()
     ids = MIXED if args.mixed else (0, 1)
@@ -154,6 +291,10 @@ def main():
             raise RuntimeError(f"expected imports from {expected}")
     assert torch.cuda.device_count() == 1
     print(torch.__version__, torch.version.hip, torch.cuda.get_device_name())
+
+    if args.stream:
+        probe_stream(args.upstream)
+        return
 
     def timed(mode, steps, record=True):
         frames = [] if record else None

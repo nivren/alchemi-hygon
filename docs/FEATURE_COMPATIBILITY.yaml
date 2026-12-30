@@ -800,7 +800,7 @@
         "evidence": "reports/s101-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "One eager band, improved tangent. See S10-NEB-MACE-001 for model gradients. L-BFGS band optimization, streaming and differentiated optimization pending.",
+      "limitations": "One eager band, improved tangent. See S10-NEB-MACE-001 for model gradients. See S10-NEB-STREAM-001 for streaming. L-BFGS band optimization and differentiated optimization pending.",
       "release_stage": "S10.1"
     },
     {
@@ -893,7 +893,7 @@
         "evidence": "reports/s104-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "Equal-shape evidence. Mixed static batches covered by S10-NEB-MIXED-001. Streaming pending.",
+      "limitations": "Equal-shape evidence. Mixed static batches covered by S10-NEB-MIXED-001. Streaming covered by S10-NEB-STREAM-001.",
       "release_stage": "S10.4"
     },
     {
@@ -923,8 +923,39 @@
         "evidence": "reports/s105-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "Static eager only. Streaming pending.",
+      "limitations": "Static eager only. Streaming covered by S10-NEB-STREAM-001.",
       "release_stage": "S10.5"
+    },
+    {
+      "id": "S10-NEB-STREAM-001",
+      "scenario": "Graduate, compact and refill whole mixed-size bands without changing resident FIRE2 or climbing state",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.mep.NEB.run",
+        "nvalchemi.dynamics.sampler.SizeAwareSampler",
+        "nvalchemi.dynamics.FusedStage.refill_check",
+        "nvalchemi.dynamics.sinks.HostMemory"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Grouped sampler, admission hooks, FIRE2 group state and S10-NEB-MIXED-001",
+      "backend": "Explicit torch_reference, improved tangent and FIRE2",
+      "gradient": "Forward only after physical forces are evaluated",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_stream_reference.py",
+        "probes/neb_multi.py"
+      ],
+      "verification": {
+        "scope": "Single-card FP64 double well, 21 and 31 atom budgets, whole-path writes, identity, fixed atoms, CI selection, staging, trajectory parity against solo runs and upstream Warp.",
+        "evidence": "reports/s106-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "Eager FIRE2 only. Analytic model and in-memory results. Checkpoint restore, multi-device admission and production workloads pending.",
+      "release_stage": "S10.6"
     }
   ],
   "features": [

@@ -186,7 +186,7 @@ class NEB(DynamicsStrategy):
     backend: Literal["torch_reference", "warp"] | None = Field(
         default=None,
         description=(
-            "Select 'torch_reference' for static eager path statistics, "
+            "Select 'torch_reference' for eager path statistics, "
             "improved tangent forces and default FIRE2. None preserves Warp."
         ),
     )
@@ -628,8 +628,8 @@ class NEB(DynamicsStrategy):
             "reprime_on_entry": True,
         }
         if self.backend == "torch_reference":
-            if self.compile or sampler is not None:
-                raise ValueError("torch_reference requires eager static-batch NEB")
+            if self.compile:
+                raise ValueError("torch_reference requires eager NEB")
             if self.optimizer is FIRE2:
                 optimizer_kwargs.setdefault("backend", self.backend)
         if self.climbing is not None and self.climbing.mode == "after_regular":

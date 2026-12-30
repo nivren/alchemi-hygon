@@ -197,8 +197,10 @@ def test_strategy_backend_and_limits(monkeypatch):
     from nvalchemi.dynamics.mep import NEB
     from nvalchemi.dynamics.mep.hooks import NEBForceHook
     from nvalchemi.dynamics.mep.neb_ops.reference import reference_neb_forces
+    from nvalchemi.dynamics.sampler import SizeAwareSampler
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4]))
+    from probes.neb_multi import PreparedBands
     from probes.neb_single import DoubleWell
 
     model = DoubleWell()
@@ -213,8 +215,10 @@ def test_strategy_backend_and_limits(monkeypatch):
     assert force.energy_stats_hook.backend == "torch_reference"
     with pytest.raises(ValueError, match="eager"):
         NEB(model=model, backend="torch_reference", compile=True).build_engine()
-    with pytest.raises(ValueError, match="static"):
-        strategy.build_engine(sampler=object())
+    with pytest.raises(ValueError, match="by_group"):
+        strategy.build_engine(
+            sampler=SizeAwareSampler(PreparedBands("cpu", (2,)), max_batch_size=1)
+        )
     with pytest.raises(ValueError, match="improved_tangent"):
         NEB(model=model, backend="torch_reference", method="unknown").build_engine()
     with pytest.raises(ValueError, match="backend"):
