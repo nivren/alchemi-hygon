@@ -893,8 +893,38 @@
         "evidence": "reports/s104-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "Static equal shape, eager only. Mixed sizes and streaming pending.",
+      "limitations": "Equal-shape evidence. Mixed static batches covered by S10-NEB-MIXED-001. Streaming pending.",
       "release_stage": "S10.4"
+    },
+    {
+      "id": "S10-NEB-MIXED-001",
+      "scenario": "Optimize packed bands of different lengths and atom counts with independent graduation and stage changes",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.mep.NEB",
+        "nvalchemi.dynamics.mep.neb_ops.reference.reference_neb_forces"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Framework group layout, prepared MIC, Ops neb_forces and path_energy_stats",
+      "backend": "Explicit torch_reference, improved tangent and FIRE2",
+      "gradient": "Forward only after physical forces are evaluated",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_forces_reference.py",
+        "packages/framework/test/compatibility/test_neb_multi_reference.py",
+        "probes/neb_multi.py"
+      ],
+      "verification": {
+        "scope": "FP64 mixed 3x1, 5x2 and 7x3 analytic bands with FIRE2. CPU and HCU isolated vs grouped trajectories, reordered and perturbed inputs, freeze, global step limit, CI status changes and paired H100 Warp runs.",
+        "evidence": "reports/s105-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "Static eager only. Streaming pending.",
+      "release_stage": "S10.5"
     }
   ],
   "features": [

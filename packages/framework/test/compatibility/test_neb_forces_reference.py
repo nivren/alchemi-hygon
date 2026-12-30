@@ -103,7 +103,7 @@ def test_single_path_fire2(device, climbing, monkeypatch):
         assert path.force_mode.tolist() == [0, 1, 1, 1, 0]
 
 
-def test_periodic_links_and_path_limit():
+def test_periodic_links_and_path_boundaries():
     from types import SimpleNamespace
 
     from nvalchemi.dynamics.mep._geometry import prepare_mic
@@ -114,10 +114,8 @@ def test_periodic_links_and_path_limit():
     path = SimpleNamespace(
         positions=torch.tensor([[9.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
         num_graphs=3,
-        num_nodes_per_graph=torch.ones(3, dtype=torch.long),
-        group_layout=SimpleNamespace(
-            num_groups=1, num_graphs_per_group=torch.tensor([3])
-        ),
+        batch_ptr=torch.arange(4),
+        group_layout=SimpleNamespace(group_ptr=torch.tensor([0, 3])),
         energy=torch.zeros(3, 1),
         force_mode=torch.tensor([0, 1, 0], dtype=torch.int32),
         physical_forces=torch.tensor(
@@ -135,9 +133,8 @@ def test_periodic_links_and_path_limit():
     torch.testing.assert_close(out, torch.ones_like(path.positions))
     # Same links, different cell. There must be no spring between images 2 and 3.
     path.num_graphs = 6
-    path.group_layout.num_groups = 2
-    path.group_layout.num_graphs_per_group = torch.tensor([3, 3])
-    path.num_nodes_per_graph = torch.ones(6, dtype=torch.long)
+    path.group_layout.group_ptr = torch.tensor([0, 3, 6])
+    path.batch_ptr = torch.arange(7)
     for key in ("positions", "energy", "physical_forces", "force_mode"):
         value = getattr(path, key)
         setattr(path, key, torch.cat((value, value)))
@@ -155,13 +152,45 @@ def test_periodic_links_and_path_limit():
     expected = torch.ones_like(path.positions)
     expected[4, 0] = 2
     torch.testing.assert_close(out, expected)
-    path.num_nodes_per_graph[3:] = 2
-    with pytest.raises(ValueError, match="equal"):
-        reference_neb_forces(path, **options)
-    path.num_nodes_per_graph.fill_(1)
-    path.group_layout.num_graphs_per_group = torch.tensor([3, 4])
-    with pytest.raises(ValueError, match="equal"):
-        reference_neb_forces(path, **options)
+
+
+@pytest.mark.parametrize("images, atoms", [(4, 1), (3, 2), (4, 2)])
+def test_mixed_spring_offsets(images, atoms):
+    """Only the image count affects the number of spring constants."""
+    from types import SimpleNamespace
+
+    from nvalchemi.dynamics.mep.neb_ops.reference import reference_neb_forces
+
+    # The moving atom has unit forward links in both bands. All additional
+    # atoms are stationary. Tension is just the within-band spring difference.
+    n = 3 + images
+    x = torch.zeros(images, atoms)
+    x[:, 0] = torch.arange(images)
+    xyz = torch.zeros(3 + images * atoms, 3)
+    xyz[:3, 0] = torch.arange(3)
+    xyz[3:, 0] = x.flatten() + 100
+    batch = SimpleNamespace(
+        group_layout=SimpleNamespace(group_ptr=torch.tensor([0, 3, n])),
+        batch_ptr=torch.cat((torch.arange(3), 3 + atoms * torch.arange(images + 1))),
+        positions=xyz,
+        physical_forces=torch.zeros_like(xyz),
+        energy=torch.arange(n, dtype=xyz.dtype),
+        force_mode=torch.tensor([0, 1, 0, 0] + [1] * (images - 2) + [0]),
+    )
+    projected, lengths = reference_neb_forces(
+        batch,
+        spring_constants=torch.tensor([1.0, 3.0, 11.0, 15.0, 23.0])[: n - 2],
+        path_energy_ref=torch.zeros(2),
+        path_energy_max=torch.zeros(2),
+        mic=None,
+    )
+    expected = torch.zeros_like(xyz)
+    expected[1, 0] = 2
+    expected[3 + atoms, 0] = 4
+    if images == 4:
+        expected[3 + 2 * atoms, 0] = 8
+    torch.testing.assert_close(projected, expected)
+    torch.testing.assert_close(lengths, torch.ones(n - 2))
 
 
 def test_strategy_backend_and_limits(monkeypatch):

@@ -186,7 +186,7 @@ class NEB(DynamicsStrategy):
     backend: Literal["torch_reference", "warp"] | None = Field(
         default=None,
         description=(
-            "Select 'torch_reference' for static equal-size eager path statistics, "
+            "Select 'torch_reference' for static eager path statistics, "
             "improved tangent forces and default FIRE2. None preserves Warp."
         ),
     )
