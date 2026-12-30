@@ -114,7 +114,10 @@ def test_periodic_links_and_path_limit():
     path = SimpleNamespace(
         positions=torch.tensor([[9.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
         num_graphs=3,
-        group_layout=SimpleNamespace(num_groups=1),
+        num_nodes_per_graph=torch.ones(3, dtype=torch.long),
+        group_layout=SimpleNamespace(
+            num_groups=1, num_graphs_per_group=torch.tensor([3])
+        ),
         energy=torch.zeros(3, 1),
         force_mode=torch.tensor([0, 1, 0], dtype=torch.int32),
         physical_forces=torch.tensor(
@@ -130,8 +133,34 @@ def test_periodic_links_and_path_limit():
     out, length = reference_neb_forces(path, **options)
     torch.testing.assert_close(length, torch.tensor([1.0, 2.0]))
     torch.testing.assert_close(out, torch.ones_like(path.positions))
+    # Same links, different cell. There must be no spring between images 2 and 3.
+    path.num_graphs = 6
     path.group_layout.num_groups = 2
-    with pytest.raises(ValueError, match="single path"):
+    path.group_layout.num_graphs_per_group = torch.tensor([3, 3])
+    path.num_nodes_per_graph = torch.ones(6, dtype=torch.long)
+    for key in ("positions", "energy", "physical_forces", "force_mode"):
+        value = getattr(path, key)
+        setattr(path, key, torch.cat((value, value)))
+    path.positions[3, 0] = 13
+    options.update(
+        mic=prepare_mic(
+            torch.cat((cell, 1.5 * cell)), torch.tensor([[True, False, False]] * 2)
+        ),
+        spring_constants=torch.tensor([1.0, 1.0, 2.0, 3.0]),
+        path_energy_ref=torch.zeros(2),
+        path_energy_max=torch.zeros(2),
+    )
+    out, length = reference_neb_forces(path, **options)
+    torch.testing.assert_close(length, torch.tensor([1.0, 2.0, 2.0, 2.0]))
+    expected = torch.ones_like(path.positions)
+    expected[4, 0] = 2
+    torch.testing.assert_close(out, expected)
+    path.num_nodes_per_graph[3:] = 2
+    with pytest.raises(ValueError, match="equal"):
+        reference_neb_forces(path, **options)
+    path.num_nodes_per_graph.fill_(1)
+    path.group_layout.num_graphs_per_group = torch.tensor([3, 4])
+    with pytest.raises(ValueError, match="equal"):
         reference_neb_forces(path, **options)
 
 
@@ -155,6 +184,8 @@ def test_strategy_backend_and_limits(monkeypatch):
     assert force.energy_stats_hook.backend == "torch_reference"
     with pytest.raises(ValueError, match="eager"):
         NEB(model=model, backend="torch_reference", compile=True).build_engine()
+    with pytest.raises(ValueError, match="static"):
+        strategy.build_engine(sampler=object())
     with pytest.raises(ValueError, match="improved_tangent"):
         NEB(model=model, backend="torch_reference", method="unknown").build_engine()
     with pytest.raises(ValueError, match="backend"):

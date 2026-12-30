@@ -49,6 +49,11 @@ def test_vacancy_interpolation(monkeypatch):
     assert band.pbc.all()
     xyz = band.positions.view(5, 23, 3)
     torch.testing.assert_close(xyz[:, 1:], xyz[0, 1:].expand(5, -1, -1))
+    shifted = end.clone()
+    shifted.positions[0] -= end.cell[0, 0]
+    equivalent = interpolate_paths(start, shifted, 5).positions.view_as(xyz)
+    torch.testing.assert_close(equivalent[1:-1], xyz[1:-1], atol=1e-12, rtol=0)
+    torch.testing.assert_close(equivalent[-1], shifted.positions)
     hop = (xyz[-1, 0] - xyz[0, 0]).norm()
     assert hop.item() == pytest.approx(2.32685, abs=1e-4)
     torch.testing.assert_close(

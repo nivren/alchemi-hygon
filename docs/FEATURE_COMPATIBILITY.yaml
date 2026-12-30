@@ -865,6 +865,36 @@
       },
       "limitations": "One single-device hop with a specified periodic representation. Other cells, saddle validation, path batching and differentiated optimization pending.",
       "release_stage": "S10.3"
+    },
+    {
+      "id": "S10-NEB-BATCH-001",
+      "scenario": "Optimize equal-size fixed bands with independent peaks, cells and fixed atoms",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.mep.NEB",
+        "nvalchemi.dynamics.mep.neb_ops.reference.reference_neb_forces"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Framework group layout, prepared MIC, Ops neb_forces and path_energy_stats",
+      "backend": "Explicit torch_reference, improved tangent and FIRE2",
+      "gradient": "Forward only after physical forces are evaluated",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_forces_reference.py",
+        "packages/framework/test/compatibility/test_neb_multi_reference.py",
+        "probes/neb_multi.py"
+      ],
+      "verification": {
+        "scope": "FP64 two five-image bands, regular, immediate and staged climbing",
+        "evidence": "reports/s104-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "Static equal shape, eager only. Mixed sizes and streaming pending.",
+      "release_stage": "S10.4"
     }
   ],
   "features": [

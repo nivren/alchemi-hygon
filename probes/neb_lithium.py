@@ -169,12 +169,49 @@ def run(model, options):
     }
 
 
+def check_periodic_images(model, options):
+    """Separate the choice of periodic representative from endpoint relaxation."""
+    start, end = endpoints("cuda")
+    cell = end.cell[0]
+
+    def compare(site, initial, final, shifts):
+        direct = interpolate_paths(initial, final, IMAGES).positions.view(IMAGES, -1, 3)
+        for shift in shifts:
+            other = final.clone()
+            other.positions[0] += shift
+            band = interpolate_paths(initial, other, IMAGES).positions.view_as(direct)
+            interior_error = (band[1:-1] - direct[1:-1]).abs().max().item()
+            print("interior", site, shift.tolist(), interior_error)
+            for trial in range(2):
+                image = other.clone()
+                before = image.positions.clone()
+                result = relax_endpoint(image, model, options)
+                drift = (image.positions - before).norm(dim=1).max().item()
+                print("endpoint", trial, result, drift)
+
+    zero = cell[0] * 0
+    compare(
+        "replica",
+        start,
+        end,
+        (zero, -cell[0], cell[0], -cell[1], -cell[2], -cell.sum(0)),
+    )
+
+    # Reconstruct the earlier hop from the second Li in the original cell.
+    # The missing site at fractional (3/8,3/8,3/8) is equivalent to (-1/8,)*3.
+    start.positions[[0, 12]] = start.positions[[12, 0]]
+    end = start.clone()
+    end.positions[0] = 0.375 * cell.sum(0)
+    compare("origin", start, end, (zero, -0.5 * cell.sum(0)))
+
+
 def main():
     from nvalchemi.models.mace import MACEWrapper
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", action="store_true")
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--check-images", action="store_true")
     args = parser.parse_args()
     if args.repeat < 0:
         parser.error("--repeat must be nonnegative")
@@ -211,6 +248,9 @@ def main():
     torch.cuda.synchronize()
     print("model load s", perf_counter() - t0, MODEL_SHA)
     options = {} if args.upstream else {"backend": "torch_reference"}
+    if args.check_images:
+        check_periodic_images(model, options)
+        return
     calls = 0
 
     def count(module, inputs, output):
