@@ -6,6 +6,8 @@
 
 2026-12-30 更新：S8 已纳入本地 develop。S9.6 的验收范围见[真实晶体报告](../reports/s96-direct.md)和[定胞差异定位](../reports/s96-replay.md)。按当前源码开发安排，S9.7 延至性能专项，S9.8 延至发行包验收。S10.0 已完成插值和能量统计，[S10.1](../reports/s101-neb.md) 已验证解析势单路径优化。[S10.2](../reports/s102-neb.md) 已验证跨周期单路径、IDPP 和固定原子。下文基线及原工期保留作审阅记录。
 
+[S10.3](../reports/s103-neb.md) 已完成 Li₂O 单空位、单路径的 MACE 攀爬图像对照。整路径批处理和补位待验。
+
 ## 1. 开发基线与审阅发现
 
 审阅时当前分支领先本地 develop 14 个提交，尚未合入。Framework 0.4.0+dcu、Ops 0.6.0+dcu 已完成无 Warp 成对安装验证。项目环境为海光 PyTorch 2.13、DTK 26.10，主要验证设备为单张 BW1000（gfx936）。详见[当前状态](STATUS.md)、[交接记录](PROJECT_HANDOFF.md)和[功能契约](FEATURE_COMPATIBILITY.yaml)。

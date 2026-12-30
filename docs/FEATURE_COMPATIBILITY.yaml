@@ -800,7 +800,7 @@
         "evidence": "reports/s101-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "One eager band, improved tangent. L-BFGS integration, streamed or distributed paths, real MLIP barriers and differentiated optimization pending.",
+      "limitations": "One eager band, improved tangent. See S10-NEB-MACE-001 for model gradients. L-BFGS band optimization, streaming and differentiated optimization pending.",
       "release_stage": "S10.1"
     },
     {
@@ -832,8 +832,39 @@
         "evidence": "reports/s102-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "One orthogonal cell and analytical pair potential. Full pair storage scales quadratically. Real material barriers pending.",
+      "limitations": "One orthogonal cell and analytical pair potential. Full pair storage scales quadratically. See S10-NEB-MACE-001 for a crystal.",
       "release_stage": "S10.2"
+    },
+    {
+      "id": "S10-NEB-MACE-001",
+      "scenario": "Relax two vacancy endpoints and compute directed Li migration barriers with MACE and climbing-image NEB",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.models.mace.MACEWrapper",
+        "nvalchemi.dynamics.LBFGS",
+        "nvalchemi.dynamics.mep.NEB",
+        "nvalchemi.dynamics.mep.neb_ops.reference.reference_neb_forces"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Paired framework and ops sources, ASE, mace-torch and local MPA-0 medium checkpoint.",
+      "backend": "Explicit torch_reference for neighbors, LBFGS, FIRE2, path statistics and forces. Eager e3nn model.",
+      "gradient": "MACE differentiates energy with respect to positions. Geometry and improved tangent projection under no_grad at the Framework adapter.",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_lithium_reference.py",
+        "probes/neb_lithium.py"
+      ],
+      "verification": {
+        "scope": "FP64 fixed-cell Li2O vacancy hop. Five images, 23 atoms each. Compare steps, modes, links, positions, forces, energies and both barriers to upstream Warp.",
+        "evidence": "reports/s103-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "One single-device hop with a specified periodic representation. Other cells, saddle validation, path batching and differentiated optimization pending.",
+      "release_stage": "S10.3"
     }
   ],
   "features": [

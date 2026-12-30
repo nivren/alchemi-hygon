@@ -8,6 +8,9 @@ from nvalchemiops.executor import load_entrypoint
 from nvalchemi.dynamics.mep._geometry import minimum_image_displacement
 
 
+# AFTER_COMPUTE can still hold the model's grad-enabled position leaves.
+# The projection consumes evaluated physical forces and is forward-only.
+@torch.no_grad()
 def reference_neb_forces(
     batch, *, spring_constants, path_energy_ref, path_energy_max, mic
 ):
