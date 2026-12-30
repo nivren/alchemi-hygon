@@ -51,6 +51,7 @@ from nvalchemi.dynamics.mep.neb_configs import (
     SpringConfig,
     TorchNEBMethod,
 )
+from nvalchemi.dynamics.mep.neb_ops.reference import reference_neb_forces
 from nvalchemi.dynamics.optimizers.fire2 import FIRE2
 from nvalchemi.dynamics.strategy import (
     DynamicsStrategy,
@@ -182,6 +183,13 @@ class NEB(DynamicsStrategy):
 
     model_config = ConfigDict(validate_assignment=True)
 
+    backend: Literal["torch_reference", "warp"] | None = Field(
+        default=None,
+        description=(
+            "Select 'torch_reference' for single-path eager statistics, "
+            "improved tangent forces and default FIRE2. None preserves Warp."
+        ),
+    )
     spring: float | SpringConfig = Field(
         default=0.1,
         description="Spring configuration used by the shared NEB force hook.",
@@ -513,7 +521,12 @@ class NEB(DynamicsStrategy):
 
     def _build_path_hooks(self, *, climbing_status: int | None) -> list[Hook]:
         """Build the shared ordered path hook stack."""
-        energy_stats = PathEnergyStatsHook()
+        method: str | NEBMethod | TorchNEBMethod = self.method
+        if self.backend == "torch_reference":
+            if method != "improved_tangent":
+                raise ValueError("torch_reference requires improved_tangent")
+            method = reference_neb_forces
+        energy_stats = PathEnergyStatsHook(backend=self.backend)
         hooks: list[Hook] = [energy_stats]
         if climbing_status is not None:
             config = self.climbing
@@ -532,7 +545,7 @@ class NEB(DynamicsStrategy):
             NEBForceHook(
                 energy_stats_hook=energy_stats,
                 spring=self.spring,
-                method=self.method,
+                method=method,
                 endpoint_mode=self.endpoint_mode,
                 fixed_atom_indices=self.fixed_atom_indices,
             )
@@ -614,6 +627,11 @@ class NEB(DynamicsStrategy):
             "by_group": True,
             "reprime_on_entry": True,
         }
+        if self.backend == "torch_reference":
+            if self.compile or sampler is not None:
+                raise ValueError("torch_reference requires eager single-path NEB")
+            if self.optimizer is FIRE2:
+                optimizer_kwargs.setdefault("backend", self.backend)
         if self.climbing is not None and self.climbing.mode == "after_regular":
             climbing_status = 1
             regular_fmax = (

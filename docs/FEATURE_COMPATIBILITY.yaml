@@ -768,8 +768,40 @@
         "evidence": "reports/s100-neb.md",
         "dcu_status": "partial"
       },
-      "limitations": "Statistics on supplied energies only. Reference checks may synchronize. NEB default forces, climbing optimization, lithium barriers and distributed execution on DCU pending.",
+      "limitations": "Statistics on supplied energies only. Reference checks may synchronize. Default Warp requires Warp. Single-path explicit forces covered by S10-NEB-FORCE-001.",
       "release_stage": "S10.0"
+    },
+    {
+      "id": "S10-NEB-FORCE-001",
+      "scenario": "Optimize one band with improved tangent NEB and optional climbing using FIRE2",
+      "upstream": {
+        "nvalchemi-toolkit": "613b499f97694a0db988fddcaa790568f5415187",
+        "nvalchemi-toolkit-ops": "a0900f6fafebefb32731a461fae12dec71905288"
+      },
+      "class": "B",
+      "symbols": [
+        "nvalchemi.dynamics.mep.NEB",
+        "nvalchemi.dynamics.mep.hooks.NEBForceHook",
+        "nvalchemi.dynamics.mep.neb_ops.reference.reference_neb_forces",
+        "nvalchemiops.neb_reference.neb_forces"
+      ],
+      "contract": "docs/S10_NEB_CONTRACT.md",
+      "dependencies": "Paired framework and ops sources. Torch eager. Warp required for the upstream default.",
+      "backend": "Explicit torch_reference.neb-forces-v1 and path statistics. FIRE2 inherits the explicit strategy request unless overridden. Default Warp equations retained.",
+      "gradient": "Forward only. New effective forces and link lengths from read-only tensors. Fixed masks and active writes owned by the force hook.",
+      "status": "implemented",
+      "tests": [
+        "packages/framework/test/compatibility/test_neb_forces_reference.py",
+        "packages/framework/test/dynamics/test_neb.py",
+        "probes/neb_single.py"
+      ],
+      "verification": {
+        "scope": "Single FP64 analytical band with fixed endpoints. Compare image positions, energies, projected forces, lengths, modes, status and iteration count with upstream Warp. FP32/64 force projections tested separately.",
+        "evidence": "reports/s101-neb.md",
+        "dcu_status": "partial"
+      },
+      "limitations": "One eager band, improved tangent. L-BFGS integration, streamed or distributed paths, real MLIP barriers and differentiated optimization pending.",
+      "release_stage": "S10.1"
     }
   ],
   "features": [

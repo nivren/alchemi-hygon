@@ -30,6 +30,17 @@ IMPLEMENTATIONS: tuple[Implementation, ...] = (
         evidence="docs/S10_NEB_CONTRACT.md",
     ),
     Implementation(
+        implementation_id="torch_reference.neb-forces-v1",
+        operation="neb_forces",
+        family="torch_reference",
+        executor="nvalchemiops.neb_reference",
+        entrypoints=("neb_forces",),
+        executor_owner="ops",
+        default_strategy=True,
+        auto_enabled=False,
+        evidence="docs/S10_NEB_CONTRACT.md",
+    ),
+    Implementation(
         implementation_id="torch_reference.lbfgs-prepare-state-v1",
         operation="lbfgs_prepare_state",
         family="torch_reference",
